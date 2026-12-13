@@ -396,8 +396,10 @@ pub fn prepare_material_meshlet_meshes_prepass(
                         .unwrap_or(meshlet_pipelines.meshlet_mesh_material.clone())
                 };
 
+                // The default meshlet material shader has two fragment entry points: `fragment`
+                // for the main pass and `prepass_fragment` for the prepasses.
                 let entry_point = if fragment_shader == meshlet_pipelines.meshlet_mesh_material {
-                    material_fragment.entry_point.clone()
+                    Some("prepass_fragment".into())
                 } else {
                     None
                 };

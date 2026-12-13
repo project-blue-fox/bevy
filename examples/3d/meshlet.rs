@@ -3,9 +3,13 @@
 // Note: This example showcases the meshlet API, but is not the type of scene that would benefit from using meshlets.
 
 use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
     camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
-    pbr::experimental::meshlet::{MeshletMesh3d, MeshletPlugin},
+    pbr::{
+        experimental::meshlet::{MeshletMesh3d, MeshletPlugin},
+        ScreenSpaceAmbientOcclusion,
+    },
     prelude::*,
     render::render_resource::AsBindGroup,
 };
@@ -41,6 +45,9 @@ fn setup(
         Camera3d::default(),
         Transform::from_translation(Vec3::new(1.8, 0.4, -0.1)).looking_at(Vec3::ZERO, Vec3::Y),
         Msaa::Off,
+        // Meshlets write normals and motion vectors into the prepass, so SSAO and TAA work with them.
+        ScreenSpaceAmbientOcclusion::default(),
+        TemporalAntiAliasing::default(),
         EnvironmentMapLight {
             diffuse_map: asset_server.load("environment_maps/pisa_diffuse_rgb9e5_zstd.ktx2"),
             specular_map: asset_server.load("environment_maps/pisa_specular_rgb9e5_zstd.ktx2"),
