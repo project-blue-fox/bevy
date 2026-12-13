@@ -1,5 +1,7 @@
-use super::{instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager};
-use crate::ShadowView;
+use super::{
+    instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager, NoMeshletRendering,
+};
+use crate::{LightEntity, ShadowView, ViewLightEntities};
 use bevy_camera::{visibility::RenderLayers, Camera3d};
 use bevy_core_pipeline::{
     mip_generation::experimental::depth::{self, ViewDepthPyramid},
@@ -7,8 +9,8 @@ use bevy_core_pipeline::{
 };
 use bevy_ecs::{
     component::Component,
-    entity::{Entity, EntityHashMap},
-    query::AnyOf,
+    entity::{Entity, EntityHashMap, EntityHashSet},
+    query::{AnyOf, With, Without},
     resource::Resource,
     system::{Commands, Query, Res, ResMut},
 };
@@ -508,12 +510,17 @@ pub struct MeshletViewBindGroups {
 pub fn prepare_meshlet_per_frame_resources(
     mut resource_manager: ResMut<ResourceManager>,
     mut instance_manager: ResMut<InstanceManager>,
-    views: Query<(
-        Entity,
-        &ExtractedView,
-        Option<&RenderLayers>,
-        AnyOf<(&Camera3d, &ShadowView)>,
-    )>,
+    views: Query<
+        (
+            Entity,
+            &ExtractedView,
+            Option<&RenderLayers>,
+            AnyOf<(&Camera3d, &ShadowView)>,
+            Option<&LightEntity>,
+        ),
+        Without<NoMeshletRendering>,
+    >,
+    meshlet_camera_lights: Query<&ViewLightEntities, (With<Camera3d>, Without<NoMeshletRendering>)>,
     mut texture_cache: ResMut<TextureCache>,
     render_queue: Res<RenderQueue>,
     render_device: Res<RenderDevice>,
@@ -554,7 +561,19 @@ pub fn prepare_meshlet_per_frame_resources(
         }
     };
 
-    for (view_entity, view, render_layers, (_, shadow_view)) in &views {
+    // Directional light cascades belong to one camera. Only those of cameras with meshlet rendering
+    // need meshlet resources; point and spot light shadow views are shared by all cameras.
+    let meshlet_cascades: EntityHashSet = meshlet_camera_lights
+        .iter()
+        .flat_map(|lights| lights.lights.iter().copied())
+        .collect();
+
+    for (view_entity, view, render_layers, (_, shadow_view), light_entity) in &views {
+        if matches!(light_entity, Some(LightEntity::Directional { .. }))
+            && !meshlet_cascades.contains(&view_entity)
+        {
+            continue;
+        }
         let not_shadow_view = shadow_view.is_none();
 
         let instance_visibility = instance_manager

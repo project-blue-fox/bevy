@@ -39,7 +39,8 @@ use self::{
     meshlet_mesh_manager::perform_pending_meshlet_mesh_writes,
     pipelines::*,
     resource_manager::{
-        prepare_meshlet_per_frame_resources, prepare_meshlet_view_bind_groups, ResourceManager,
+        prepare_meshlet_per_frame_resources, prepare_meshlet_view_bind_groups,
+        MeshletViewBindGroups, MeshletViewResources, ResourceManager,
     },
     visibility_buffer_raster_node::meshlet_visibility_buffer_raster,
 };
@@ -47,7 +48,10 @@ use crate::render::{per_view_shadow_pass, EARLY_SHADOW_PASS};
 use crate::{meshlet::meshlet_mesh_manager::init_meshlet_mesh_manager, PreviousGlobalTransform};
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, AssetApp, AssetId, Handle};
-use bevy_camera::visibility::{self, Visibility, VisibilityClass};
+use bevy_camera::{
+    visibility::{self, Visibility, VisibilityClass},
+    Camera,
+};
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
     prepass::{DeferredPrepass, MotionVectorPrepass, NormalPrepass},
@@ -57,7 +61,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    query::Has,
+    query::{Has, With, Without},
     reflect::ReflectComponent,
     schedule::IntoScheduleConfigs,
     system::{Commands, Query, Res},
@@ -65,6 +69,7 @@ use bevy_ecs::{
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
+    extract_component::{ExtractComponent, ExtractComponentPlugin},
     renderer::RenderDevice,
     settings::WgpuFeatures,
     view::{prepare_view_targets, Msaa},
@@ -96,7 +101,11 @@ use tracing::error;
 /// This plugin currently works only on the Vulkan and Metal backends.
 ///
 /// This plugin is not compatible with [`Msaa`]. Any camera rendering a [`MeshletMesh`] must have
-/// [`Msaa`] set to [`Msaa::Off`].
+/// [`Msaa`] set to [`Msaa::Off`]. This applies to every 3D camera without [`NoMeshletRendering`].
+///
+/// Every 3D camera runs the meshlet passes (culling, rasterization of the camera view and of all
+/// shadow views, and material shading), whether or not it sees a [`MeshletMesh3d`]. Add
+/// [`NoMeshletRendering`] to cameras that do not need meshlets, such as render-to-texture helper cameras.
 ///
 /// Mixing forward+prepass and deferred rendering for opaque materials is not currently supported when using this plugin.
 /// You must use one or the other by setting [`crate::DefaultOpaqueRendererMethod`].
@@ -152,7 +161,8 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "fill_counts.wesl");
 
         app.init_asset::<MeshletMesh>()
-            .register_asset_loader(MeshletMeshLoader);
+            .register_asset_loader(MeshletMeshLoader)
+            .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default());
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -225,6 +235,22 @@ fn check_meshlet_features(render_device: Res<RenderDevice>) {
     }
 }
 
+/// Excludes a camera from meshlet rendering.
+///
+/// By default, [`MeshletPlugin`] runs its passes on every 3D camera: instance and cluster culling,
+/// visibility buffer rasterization for the camera view and for every shadow view, and the material
+/// shading passes. Cameras with this component skip all of that, which saves the cost for cameras that
+/// do not need meshlets, such as render-to-texture helper cameras.
+///
+/// [`MeshletMesh3d`] entities are not drawn by a camera with this component, not even when they
+/// are in its view. The camera also does not render meshlet shadows; shadow maps are still rasterized
+/// by the cameras without this component. A camera with this component may use [`Msaa`].
+#[derive(Component, ExtractComponent, Clone, Copy, Debug, Default, Reflect)]
+#[extract_component_filter(With<Camera>)]
+#[extract_app(RenderApp)]
+#[reflect(Component, Default, Clone, Debug)]
+pub struct NoMeshletRendering;
+
 /// The meshlet mesh equivalent of [`bevy_mesh::Mesh3d`].
 #[derive(
     Component, FromTemplate, Clone, Debug, Default, Deref, DerefMut, Reflect, PartialEq, Eq, From,
@@ -247,15 +273,30 @@ impl From<&MeshletMesh3d> for AssetId<MeshletMesh> {
 }
 
 fn configure_meshlet_views(
-    mut views_3d: Query<(
-        Entity,
-        &Msaa,
-        Has<NormalPrepass>,
-        Has<MotionVectorPrepass>,
-        Has<DeferredPrepass>,
-    )>,
+    mut views_3d: Query<
+        (
+            Entity,
+            &Msaa,
+            Has<NormalPrepass>,
+            Has<MotionVectorPrepass>,
+            Has<DeferredPrepass>,
+        ),
+        Without<NoMeshletRendering>,
+    >,
+    excluded_views: Query<Entity, (With<NoMeshletRendering>, With<MeshletViewResources>)>,
     mut commands: Commands,
 ) {
+    // A view that got `NoMeshletRendering` after it was rendered with meshlets.
+    for entity in &excluded_views {
+        commands.entity(entity).remove::<(
+            MeshletViewResources,
+            MeshletViewBindGroups,
+            MeshletViewMaterialsMainOpaquePass,
+            MeshletViewMaterialsPrepass,
+            MeshletViewMaterialsDeferredGBufferPrepass,
+        )>();
+    }
+
     for (entity, msaa, normal_prepass, motion_vector_prepass, deferred_prepass) in &mut views_3d {
         if *msaa != Msaa::Off {
             error!("MeshletPlugin can't be used with MSAA. Add Msaa::Off to your camera to use this plugin.");

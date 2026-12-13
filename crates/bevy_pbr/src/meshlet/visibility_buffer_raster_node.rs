@@ -2,7 +2,7 @@ use super::{
     pipelines::MeshletPipelines,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
 };
-use crate::{LightEntity, ShadowView};
+use crate::{LightEntity, ShadowView, ViewLightEntities};
 use bevy_color::LinearRgba;
 use bevy_core_pipeline::prepass::PreviousViewUniformOffset;
 use bevy_ecs::prelude::*;
@@ -27,8 +27,10 @@ pub fn meshlet_visibility_buffer_raster(
         &PreviousViewUniformOffset,
         &MeshletViewBindGroups,
         &MeshletViewResources,
+        Option<&ViewLightEntities>,
     )>,
     view_light_query: Query<(
+        Entity,
         &ShadowView,
         &LightEntity,
         &ViewUniformOffset,
@@ -46,6 +48,7 @@ pub fn meshlet_visibility_buffer_raster(
         previous_view_offset,
         meshlet_view_bind_groups,
         meshlet_view_resources,
+        view_light_entities,
     ) = view.into_inner();
 
     let Some((
@@ -193,6 +196,7 @@ pub fn meshlet_visibility_buffer_raster(
     time_span.end(ctx.command_encoder());
 
     for (
+        shadow_view_entity,
         shadow_view,
         light_type,
         view_offset,
@@ -201,6 +205,15 @@ pub fn meshlet_visibility_buffer_raster(
         meshlet_view_resources,
     ) in view_light_query.iter()
     {
+        // Directional light cascades belong to one camera: rasterize only this camera's own.
+        // TODO: Point and spot light shadow views are shared, and still rasterized once per camera.
+        if let LightEntity::Directional { .. } = light_type
+            && !view_light_entities
+                .is_some_and(|lights| lights.lights.contains(&shadow_view_entity))
+        {
+            continue;
+        }
+
         let shadow_visibility_buffer_hardware_raster_pipeline =
             if let LightEntity::Directional { .. } = light_type {
                 visibility_buffer_hardware_raster_shadow_view_unclipped_pipeline
