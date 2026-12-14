@@ -4,7 +4,7 @@ use crate::{
     RenderMaterialInstances,
 };
 use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
-use bevy_camera::visibility::RenderLayers;
+use bevy_camera::visibility::{InheritedVisibility, RenderLayers};
 use bevy_ecs::{
     entity::{Entities, Entity, EntityHashMap},
     message::MessageReader,
@@ -205,6 +205,7 @@ pub fn extract_meshlet_mesh_entities(
                 Query<(
                     Entity,
                     &MeshletMesh3d,
+                    &InheritedVisibility,
                     &GlobalTransform,
                     Option<&PreviousGlobalTransform>,
                     Option<&RenderLayers>,
@@ -242,6 +243,7 @@ pub fn extract_meshlet_mesh_entities(
     for (
         instance,
         meshlet_mesh,
+        visibility,
         transform,
         previous_transform,
         render_layers,
@@ -249,6 +251,11 @@ pub fn extract_meshlet_mesh_entities(
         not_shadow_caster,
     ) in &instances_query
     {
+        // Skip hidden instances: the meshlet passes draw every instance that is extracted.
+        if !visibility.get() {
+            continue;
+        }
+
         // Skip instances with an unloaded MeshletMesh asset
         // TODO: This is a semi-expensive check
         if asset_server.is_managed(meshlet_mesh.id())

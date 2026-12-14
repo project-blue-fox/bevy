@@ -54,7 +54,7 @@ use bevy_camera::{
 };
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
-    prepass::{DeferredPrepass, MotionVectorPrepass, NormalPrepass},
+    prepass::{node::early_prepass, DeferredPrepass, MotionVectorPrepass, NormalPrepass},
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_derive::{Deref, DerefMut};
@@ -208,8 +208,12 @@ impl Plugin for MeshletPlugin {
             .add_systems(
                 Core3d,
                 (
+                    // Before the depth prepass too, so the prepass depth texture (forward
+                    // decals, soft particles) holds the meshlets and standard meshes are depth
+                    // tested against them.
                     meshlet_visibility_buffer_raster
-                        .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>),
+                        .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
+                        .before(early_prepass),
                     meshlet_prepass
                         .after(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
                         .in_set(Core3dSystems::Prepass),
