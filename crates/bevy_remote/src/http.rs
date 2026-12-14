@@ -7,6 +7,14 @@
 //!
 //! Clients are expected to `POST` JSON requests to the root URL; see the `client`
 //! example for a trivial example of use.
+//!
+//! The server only answers requests that a web page in the user's browser cannot forge:
+//! - the body must be sent as `Content-Type: application/json`, which browsers do not send
+//!   cross-origin without a CORS preflight;
+//! - a request with an `Origin` header (every browser `POST`) must come from an origin that the
+//!   `Access-Control-Allow-Origin` response header allows (see [`RemoteHttpPlugin::with_headers`]);
+//! - while the server listens on a loopback address, the `Host` header must name a loopback
+//!   address or `localhost`, so a DNS rebinding page cannot reach it under its own host name.
 
 #![cfg(not(target_family = "wasm"))]
 
@@ -22,7 +30,8 @@ use bevy_app::{App, Plugin, Startup};
 use bevy_ecs::resource::Resource;
 #[cfg(feature = "bevy_render")]
 use bevy_ecs::schedule::IntoScheduleConfigs as _;
-use bevy_ecs::system::Res;
+use bevy_ecs::system::{Res, ResMut};
+use bevy_log::error;
 #[cfg(feature = "bevy_render")]
 use bevy_render::{RenderApp, RenderStartup};
 use bevy_tasks::{futures_lite::StreamExt, IoTaskPool};
@@ -35,15 +44,17 @@ use core::{
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming},
-    header::{HeaderName, HeaderValue},
+    header::{self, HeaderName, HeaderValue},
+    http::uri::Authority,
     server::conn::http1,
-    service, Request, Response,
+    service, HeaderMap, Method, Request, Response, StatusCode,
 };
 use serde_json::Value;
 use smol_hyper::rt::{FuturesIo, SmolTimer};
 use std::{
     collections::HashMap,
     net::{TcpListener, TcpStream},
+    sync::{Mutex, PoisonError},
 };
 
 /// The default port that Bevy will listen on.
@@ -110,6 +121,7 @@ impl Default for Headers {
 /// - [`DEFAULT_PORT`] : 15702.
 /// - [`DEFAULT_RENDER_PORT`] : 15703. (when `bevy_render` is enabled)
 ///
+/// Which requests the server refuses is described in the [module docs](self).
 pub struct RemoteHttpPlugin {
     /// The address that Bevy will bind to.
     address: IpAddr,
@@ -119,6 +131,10 @@ pub struct RemoteHttpPlugin {
     render_port: u16,
     /// The headers that Bevy will include in its HTTP responses
     headers: Headers,
+    /// A listener bound before the app runs, used instead of binding `address` and `port`.
+    listener: Mutex<Option<TcpListener>>,
+    /// The same for the render subapp.
+    render_listener: Mutex<Option<TcpListener>>,
 }
 
 impl Default for RemoteHttpPlugin {
@@ -128,15 +144,29 @@ impl Default for RemoteHttpPlugin {
             port: DEFAULT_PORT,
             render_port: DEFAULT_RENDER_PORT,
             headers: Headers::new(),
+            listener: Mutex::new(None),
+            render_listener: Mutex::new(None),
         }
     }
 }
 
+/// Takes the listener out of the plugin; `build` runs once.
+fn take(listener: &Mutex<Option<TcpListener>>) -> HostListener {
+    HostListener(
+        listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(),
+    )
+}
+
 impl Plugin for RemoteHttpPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(HostAddress(self.address))
-            .insert_resource(HostPort(self.port))
+        let listener = take(&self.listener);
+        app.insert_resource(HostAddress(listener.address().unwrap_or(self.address)))
+            .insert_resource(HostPort(listener.port().unwrap_or(self.port)))
             .insert_resource(HostHeaders(self.headers.clone()))
+            .insert_resource(listener)
             .add_systems(Startup, start_http_server);
 
         #[cfg(feature = "bevy_render")]
@@ -147,10 +177,14 @@ impl Plugin for RemoteHttpPlugin {
                 return;
             };
 
+            let render_listener = take(&self.render_listener);
+            let address = render_listener.address().unwrap_or(self.address);
+            let render_port = render_listener.port().unwrap_or(self.render_port);
             render_app
-                .insert_resource(HostAddress(self.address))
-                .insert_resource(HostPort(self.render_port))
+                .insert_resource(HostAddress(address))
+                .insert_resource(HostPort(render_port))
                 .insert_resource(HostHeaders(self.headers.clone()))
+                .insert_resource(render_listener)
                 .add_systems(
                     RenderStartup,
                     start_http_server
@@ -210,6 +244,24 @@ impl RemoteHttpPlugin {
         self.headers = self.headers.insert(name, value);
         self
     }
+    /// Serve on a listener that is already bound, instead of binding the address and port when
+    /// the app starts. Bind it to port 0 to get a free port that no other process can take before
+    /// the server runs; [`HostAddress`] and [`HostPort`] then report the bound address.
+    #[must_use]
+    pub fn with_listener(self, listener: TcpListener) -> Self {
+        *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+        self
+    }
+    /// The same as [`Self::with_listener`] for the render subapp's server. It is unused without
+    /// the `bevy_render` feature or a render subapp.
+    #[must_use]
+    pub fn with_render_listener(self, listener: TcpListener) -> Self {
+        *self
+            .render_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(listener);
+        self
+    }
 }
 
 /// A resource containing the IP address that Bevy will host on.
@@ -231,51 +283,185 @@ pub struct HostPort(pub u16);
 #[derive(Debug, Resource)]
 struct HostHeaders(pub Headers);
 
+/// The listener given with [`RemoteHttpPlugin::with_listener`], until the server takes it.
+#[derive(Debug, Resource)]
+struct HostListener(Option<TcpListener>);
+
+impl HostListener {
+    fn address(&self) -> Option<IpAddr> {
+        self.0.as_ref()?.local_addr().ok().map(|a| a.ip())
+    }
+
+    fn port(&self) -> Option<u16> {
+        self.0.as_ref()?.local_addr().ok().map(|a| a.port())
+    }
+}
+
+/// What an admitted request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admit {
+    /// A JSON-RPC request or batch.
+    Request,
+    /// A CORS preflight from an allowed origin.
+    Preflight,
+}
+
+/// Why a request was refused, answered with this status before the app sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refusal {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, message: &'static str) -> Self {
+        Self { status, message }
+    }
+}
+
+/// Browser origins that may call the server.
+#[derive(Debug, Clone)]
+enum AllowedOrigins {
+    None,
+    Any,
+    Exactly(HeaderValue),
+}
+
+/// Which requests the server answers (see the module docs).
+#[derive(Debug, Clone)]
+struct RequestPolicy {
+    /// The server listens on loopback, so only loopback names may appear in `Host`.
+    loopback: bool,
+    /// From the `Access-Control-Allow-Origin` response header, if one is set.
+    origins: AllowedOrigins,
+}
+
+impl RequestPolicy {
+    fn new(address: IpAddr, headers: &Headers) -> Self {
+        let origins = match headers.headers.get(&header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+            None => AllowedOrigins::None,
+            Some(value) if value == "*" => AllowedOrigins::Any,
+            Some(value) => AllowedOrigins::Exactly(value.clone()),
+        };
+        Self {
+            loopback: address.is_loopback(),
+            origins,
+        }
+    }
+
+    fn check(&self, method: &Method, headers: &HeaderMap) -> Result<Admit, Refusal> {
+        if self.loopback
+            && let Some(host) = headers.get(header::HOST)
+            && !names_loopback(host)
+        {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "Host header does not name a local address",
+            ));
+        }
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            let allowed = match &self.origins {
+                AllowedOrigins::None => false,
+                AllowedOrigins::Any => true,
+                AllowedOrigins::Exactly(allowed) => origin == allowed,
+            };
+            if !allowed {
+                return Err(Refusal::new(StatusCode::FORBIDDEN, "Origin is not allowed"));
+            }
+        }
+        if method == Method::OPTIONS {
+            return Ok(Admit::Preflight);
+        }
+        if method != Method::POST {
+            return Err(Refusal::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Only POST is supported",
+            ));
+        }
+        let json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        if !json {
+            return Err(Refusal::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
+            ));
+        }
+        Ok(Admit::Request)
+    }
+}
+
+/// Whether a `Host` header names `localhost` or a loopback address, with or without a port.
+fn names_loopback(host: &HeaderValue) -> bool {
+    let Some(authority) = host.to_str().ok().and_then(|h| h.parse::<Authority>().ok()) else {
+        return false;
+    };
+    let name = authority.host();
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// A system that starts up the Bevy Remote Protocol HTTP server.
 fn start_http_server(
     request_sender: Res<BrpSender>,
     address: Res<HostAddress>,
     remote_port: Res<HostPort>,
     headers: Res<HostHeaders>,
+    mut listener: ResMut<HostListener>,
 ) {
+    let (address, port) = (address.0, remote_port.0);
+    let listener = listener.0.take();
+    let policy = RequestPolicy::new(address, &headers.0);
+    let request_sender = request_sender.clone();
+    let headers = headers.0.clone();
     IoTaskPool::get()
-        .spawn(server_main(
-            address.0,
-            remote_port.0,
-            request_sender.clone(),
-            headers.0.clone(),
-        ))
+        .spawn(async move {
+            if let Err(err) =
+                server_main(listener, address, port, request_sender, headers, policy).await
+            {
+                error!("Bevy Remote Protocol server on {address}:{port} stopped: {err}");
+            }
+        })
         .detach();
 }
 
 /// The Bevy Remote Protocol server main loop.
 async fn server_main(
+    listener: Option<TcpListener>,
     address: IpAddr,
     port: u16,
     request_sender: Sender<BrpMessage>,
     headers: Headers,
+    policy: RequestPolicy,
 ) -> AnyhowResult<()> {
-    listen(
-        Async::<TcpListener>::bind((address, port))?,
-        &request_sender,
-        &headers,
-    )
-    .await
+    let listener = match listener {
+        Some(listener) => Async::new(listener)?,
+        None => Async::<TcpListener>::bind((address, port))?,
+    };
+    listen(listener, &request_sender, &headers, &policy).await
 }
 
 async fn listen(
     listener: Async<TcpListener>,
     request_sender: &Sender<BrpMessage>,
     headers: &Headers,
+    policy: &RequestPolicy,
 ) -> AnyhowResult<()> {
     loop {
         let (client, _) = listener.accept().await?;
 
         let request_sender = request_sender.clone();
         let headers = headers.clone();
+        let policy = policy.clone();
         IoTaskPool::get()
             .spawn(async move {
-                let _ = handle_client(client, request_sender, headers).await;
+                let _ = handle_client(client, request_sender, headers, policy).await;
             })
             .detach();
     }
@@ -285,13 +471,14 @@ async fn handle_client(
     client: Async<TcpStream>,
     request_sender: Sender<BrpMessage>,
     headers: Headers,
+    policy: RequestPolicy,
 ) -> AnyhowResult<()> {
     http1::Builder::new()
         .timer(SmolTimer::new())
         .serve_connection(
             FuturesIo::new(client),
             service::service_fn(|request| {
-                process_request_batch(request, &request_sender, &headers)
+                process_request(request, &request_sender, &headers, &policy)
             }),
         )
         .await?;
@@ -299,12 +486,50 @@ async fn handle_client(
     Ok(())
 }
 
+/// Answers one HTTP request: refused ones and CORS preflights here, the rest by the app.
+async fn process_request(
+    request: Request<Incoming>,
+    request_sender: &Sender<BrpMessage>,
+    headers: &Headers,
+    policy: &RequestPolicy,
+) -> AnyhowResult<Response<BrpHttpBody>> {
+    let mut response = match policy.check(request.method(), request.headers()) {
+        Ok(Admit::Request) => process_request_batch(request, request_sender).await?,
+        Ok(Admit::Preflight) => {
+            let mut response = Response::new(BrpHttpBody::Complete(Full::default()));
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            response
+        }
+        Err(refusal) => {
+            let error = BrpResponse::new(
+                None,
+                Err(BrpError {
+                    code: error_codes::INVALID_REQUEST,
+                    message: refusal.message.to_string(),
+                    data: None,
+                }),
+            );
+            let body = Full::new(Bytes::from(serde_json::to_vec(&error)?));
+            let mut response = Response::new(BrpHttpBody::Complete(body));
+            *response.status_mut() = refusal.status;
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            response
+        }
+    };
+    for (key, value) in &headers.headers {
+        response.headers_mut().insert(key, value.clone());
+    }
+    Ok(response)
+}
+
 /// A helper function for the Bevy Remote Protocol server that handles a batch
 /// of requests coming from a client.
 async fn process_request_batch(
     request: Request<Incoming>,
     request_sender: &Sender<BrpMessage>,
-    headers: &Headers,
 ) -> AnyhowResult<Response<BrpHttpBody>> {
     let batch_bytes = request.into_body().collect().await?.to_bytes();
     let batch: Result<BrpBatch, _> = serde_json::from_slice(&batch_bytes);
@@ -355,13 +580,13 @@ async fn process_request_batch(
         }
     };
 
-    let mut response = match result {
+    let response = match result {
         BrpHttpResponse::Complete(serialized) => {
             let mut response = Response::new(BrpHttpBody::Complete(Full::new(Bytes::from(
                 serialized.as_bytes().to_owned(),
             ))));
             response.headers_mut().insert(
-                hyper::header::CONTENT_TYPE,
+                header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
             response
@@ -369,15 +594,12 @@ async fn process_request_batch(
         BrpHttpResponse::Stream(stream) => {
             let mut response = Response::new(BrpHttpBody::Stream(stream));
             response.headers_mut().insert(
-                hyper::header::CONTENT_TYPE,
+                header::CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream"),
             );
             response
         }
     };
-    for (key, value) in &headers.headers {
-        response.headers_mut().insert(key, value.clone());
-    }
     Ok(response)
 }
 
@@ -485,5 +707,129 @@ impl Body for BrpHttpBody {
             BrpHttpBody::Complete(body) => Body::poll_frame(Pin::new(body), cx),
             BrpHttpBody::Stream(body) => Body::poll_frame(Pin::new(body), cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::{header, HeaderMap, Method, StatusCode};
+
+    fn headers(pairs: &[(HeaderName, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(name.clone(), HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    fn json_post(host: &str) -> HeaderMap {
+        headers(&[
+            (header::HOST, host),
+            (header::CONTENT_TYPE, "application/json"),
+        ])
+    }
+
+    fn loopback() -> RequestPolicy {
+        RequestPolicy::new(DEFAULT_ADDR, &Headers::new())
+    }
+
+    #[test]
+    fn local_clients_are_admitted() {
+        let policy = loopback();
+        for host in [
+            "127.0.0.1:15702",
+            "localhost:15702",
+            "LOCALHOST",
+            "[::1]:15702",
+            "127.0.0.1",
+        ] {
+            assert_eq!(
+                policy.check(&Method::POST, &json_post(host)),
+                Ok(Admit::Request),
+                "{host}"
+            );
+        }
+        let charset = headers(&[(header::CONTENT_TYPE, "Application/JSON; charset=utf-8")]);
+        assert_eq!(policy.check(&Method::POST, &charset), Ok(Admit::Request));
+    }
+
+    #[test]
+    fn a_rebound_host_name_is_refused() {
+        let refused = loopback().check(&Method::POST, &json_post("attacker.example:15702"));
+        assert_eq!(refused.unwrap_err().status, StatusCode::FORBIDDEN);
+        let refused = loopback().check(&Method::POST, &json_post("127.0.0.1.attacker.example"));
+        assert_eq!(refused.unwrap_err().status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn any_host_name_is_admitted_off_loopback() {
+        let policy = RequestPolicy::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), &Headers::new());
+        assert_eq!(
+            policy.check(&Method::POST, &json_post("game.lan:15702")),
+            Ok(Admit::Request)
+        );
+    }
+
+    #[test]
+    fn browser_origins_are_refused_without_cors() {
+        let mut request = json_post("127.0.0.1:15702");
+        request.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://attacker.example"),
+        );
+        let refused = loopback().check(&Method::POST, &request);
+        assert_eq!(refused.unwrap_err().status, StatusCode::FORBIDDEN);
+        request.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        let refused = loopback().check(&Method::POST, &request);
+        assert_eq!(refused.unwrap_err().status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn cors_headers_decide_the_allowed_origins() {
+        let mut request = json_post("127.0.0.1:15702");
+        request.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        let any = Headers::new().insert("Access-Control-Allow-Origin", "*");
+        let any = RequestPolicy::new(DEFAULT_ADDR, &any);
+        assert_eq!(any.check(&Method::POST, &request), Ok(Admit::Request));
+        assert_eq!(any.check(&Method::OPTIONS, &request), Ok(Admit::Preflight));
+        let one = Headers::new().insert("Access-Control-Allow-Origin", "http://localhost:3000");
+        let one = RequestPolicy::new(DEFAULT_ADDR, &one);
+        assert_eq!(one.check(&Method::POST, &request), Ok(Admit::Request));
+        request.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:4000"),
+        );
+        assert_eq!(
+            one.check(&Method::POST, &request).unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn only_json_posts_reach_the_app() {
+        let policy = loopback();
+        for content_type in [
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+        ] {
+            let request = headers(&[(header::CONTENT_TYPE, content_type)]);
+            let refused = policy.check(&Method::POST, &request).unwrap_err();
+            assert_eq!(
+                refused.status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{content_type}"
+            );
+        }
+        let refused = policy.check(&Method::POST, &HeaderMap::new()).unwrap_err();
+        assert_eq!(refused.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let refused = policy
+            .check(&Method::GET, &json_post("127.0.0.1"))
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::METHOD_NOT_ALLOWED);
     }
 }
