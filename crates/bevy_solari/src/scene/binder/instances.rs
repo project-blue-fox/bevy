@@ -25,6 +25,7 @@ use bytemuck::{Pod, Zeroable};
 use core::{hash::Hash, num::NonZeroU32};
 use tracing::{info_span, warn};
 
+/// Length of the scene bind group's vertex and index slab binding arrays.
 pub const MAX_MESH_SLAB_COUNT: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
 #[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]

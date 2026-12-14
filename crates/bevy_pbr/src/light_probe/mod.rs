@@ -771,8 +771,8 @@ pub(crate) fn add_cubemap_texture_view<'a>(
 ///    accessed by uniform indices, that's not good enough, and we bail out.
 ///
 /// If binding arrays aren't usable, we disable reflection probes and limit the
-/// number of irradiance volumes in the scene to 1.
-pub(crate) fn binding_arrays_are_usable(
+/// number of irradiance volumes in the scene to 1 (the one nearest the view).
+pub fn binding_arrays_are_usable(
     render_device: &RenderDevice,
     render_adapter: &RenderAdapter,
 ) -> bool {

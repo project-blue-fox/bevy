@@ -6,12 +6,12 @@ mod lights;
 mod tlas;
 mod tlas_build;
 
-use self::assets::{AssetState, MAX_TEXTURE_COUNT};
+use self::assets::AssetState;
+pub use self::assets::MAX_TEXTURE_COUNT;
 pub use self::bind_group::prepare_raytracing_scene_bind_group;
 use self::bind_group::{BindGroupCacheState, GpuEnvironmentMapLight};
-use self::instances::{
-    ChangedInstanceFilter, InstanceInputs, InstanceQueryData, InstanceState, MAX_MESH_SLAB_COUNT,
-};
+pub use self::instances::MAX_MESH_SLAB_COUNT;
+use self::instances::{ChangedInstanceFilter, InstanceInputs, InstanceQueryData, InstanceState};
 use self::lights::LightState;
 use self::tlas::TlasState;
 pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};

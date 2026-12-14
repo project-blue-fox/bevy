@@ -6,7 +6,10 @@ mod types;
 use bevy_asset::embedded_asset;
 use bevy_shader::load_shader_library;
 pub use binder::prepare_raytracing_scene_resources;
-pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData};
+pub use binder::{
+    RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData, MAX_MESH_SLAB_COUNT,
+    MAX_TEXTURE_COUNT,
+};
 pub use types::RaytracingMesh3d;
 
 use crate::SolariPlugins;

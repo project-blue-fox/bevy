@@ -20,6 +20,7 @@ use bytemuck::{Pod, Zeroable};
 use core::num::NonZeroU32;
 use tracing::{info_span, warn};
 
+/// Length of the scene bind group's texture and sampler binding arrays.
 pub const MAX_TEXTURE_COUNT: NonZeroU32 = NonZeroU32::new(5_000).unwrap();
 const TEXTURE_MAP_NONE: u32 = u32::MAX;
 
