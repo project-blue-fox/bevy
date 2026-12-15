@@ -359,6 +359,10 @@ fn first_cull(
     first_meshlet_cull_pipeline: &ComputePipeline,
     remap_1d_to_2d_pipeline: Option<&ComputePipeline>,
 ) {
+    let max_compute_workgroups_per_dimension = ctx
+        .render_device()
+        .limits()
+        .max_compute_workgroups_per_dimension;
     let workgroups = meshlet_view_resources.scene_instance_count.div_ceil(128);
     cull_pass(
         "meshlet_first_instance_cull",
@@ -432,6 +436,7 @@ fn first_cull(
         pass,
         remap_1d_to_2d_pipeline,
         meshlet_view_bind_groups.remap_1d_to_2d_dispatch.as_ref(),
+        max_compute_workgroups_per_dimension,
     );
 }
 
@@ -446,6 +451,10 @@ fn second_cull(
     second_meshlet_cull_pipeline: &ComputePipeline,
     remap_1d_to_2d_pipeline: Option<&ComputePipeline>,
 ) {
+    let max_compute_workgroups_per_dimension = ctx
+        .render_device()
+        .limits()
+        .max_compute_workgroups_per_dimension;
     cull_pass(
         "meshlet_second_instance_cull",
         ctx,
@@ -500,6 +509,7 @@ fn second_cull(
         pass,
         remap_1d_to_2d_pipeline,
         meshlet_view_bind_groups.remap_1d_to_2d_dispatch.as_ref(),
+        max_compute_workgroups_per_dimension,
     );
 }
 
@@ -531,10 +541,15 @@ fn remap_1d_to_2d(
     mut pass: ComputePass,
     pipeline: Option<&ComputePipeline>,
     bind_group: Option<&BindGroup>,
+    max_compute_workgroups_per_dimension: u32,
 ) {
     if let (Some(pipeline), Some(bind_group)) = (pipeline, bind_group) {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        // The shader's only immediate. Not set, it read what the cluster cull pass had set (the
+        // rightmost slot, so no dispatch was ever remapped) or zero (always remapped), depending
+        // on the backend.
+        pass.set_immediates(0, &max_compute_workgroups_per_dimension.to_le_bytes());
         pass.dispatch_workgroups(1, 1, 1);
     }
 }
