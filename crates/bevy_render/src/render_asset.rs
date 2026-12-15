@@ -191,7 +191,8 @@ pub struct ExtractedAssets<A: RenderAsset> {
     /// These are assets that were either added or modified this frame.
     pub extracted: Vec<(AssetId<A::SourceAsset>, A::SourceAsset)>,
 
-    /// IDs of the assets that were removed this frame.
+    /// IDs of the assets that were removed this frame: unused ones, and modified ones whose
+    /// usage no longer contains [`RenderAssetUsages::RENDER_WORLD`].
     ///
     /// These assets will not be present in [`ExtractedAssets::extracted`].
     pub removed: HashSet<AssetId<A::SourceAsset>>,
@@ -364,6 +365,11 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
                             extracted_assets.extracted.push((id, asset.clone()));
                             extracted_assets.added.insert(id);
                         }
+                    } else if extracted_assets.modified.remove(&id) {
+                        // The asset no longer lives in the render world: its usage dropped
+                        // `RENDER_WORLD`. Free its GPU copy (and any upload still waiting),
+                        // the same as for an unused asset.
+                        extracted_assets.removed.insert(id);
                     }
                 }
             }
@@ -578,5 +584,167 @@ impl RenderAssetBytesPerFrameLimiter {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_asset::{AssetApp, AssetEvent, AssetPlugin};
+    use bevy_ecs::{
+        message::Messages,
+        system::{lifetimeless::SResMut, RunSystemOnce},
+        world::World,
+    };
+    use bevy_reflect::TypePath;
+
+    #[derive(Asset, TypePath, Clone)]
+    struct TestAsset {
+        usage: RenderAssetUsages,
+    }
+
+    struct GpuTestAsset;
+
+    #[derive(Resource, Default)]
+    struct Unloaded(Vec<AssetId<TestAsset>>);
+
+    impl RenderAsset for GpuTestAsset {
+        type SourceAsset = TestAsset;
+        type Param = SResMut<Unloaded>;
+
+        fn asset_usage(source_asset: &TestAsset) -> RenderAssetUsages {
+            source_asset.usage
+        }
+
+        fn prepare_asset(
+            _source_asset: TestAsset,
+            _asset_id: AssetId<TestAsset>,
+            _param: &mut SystemParamItem<Self::Param>,
+            _previous_asset: Option<&Self>,
+        ) -> Result<Self, PrepareAssetError<TestAsset>> {
+            Ok(GpuTestAsset)
+        }
+
+        fn byte_len(_source_asset: &TestAsset) -> Option<usize> {
+            Some(1)
+        }
+
+        fn unload_asset(id: AssetId<TestAsset>, unloaded: &mut SystemParamItem<Self::Param>) {
+            unloaded.0.push(id);
+        }
+    }
+
+    /// A main world with the asset type and a render world set up like `RenderAssetPlugin` does.
+    fn worlds() -> (World, World) {
+        let mut main = App::new();
+        main.add_plugins((bevy_app::TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<TestAsset>()
+            .init_resource::<CachedExtractRenderAssetSystemState<GpuTestAsset>>();
+        let main = core::mem::take(main.world_mut());
+        let mut render = World::new();
+        render.init_resource::<ExtractedAssets<GpuTestAsset>>();
+        render.init_resource::<RenderAssets<GpuTestAsset>>();
+        render.init_resource::<PrepareNextFrameAssets<GpuTestAsset>>();
+        render.init_resource::<RenderAssetBytesPerFrameLimiter>();
+        render.init_resource::<Unloaded>();
+        (main, render)
+    }
+
+    /// One frame: extract from `main`, then prepare.
+    fn frame(main: &mut World, render: &mut World) {
+        let mut main_world = MainWorld::default();
+        core::mem::swap(&mut *main_world, main);
+        render.insert_resource(main_world);
+        render
+            .run_system_once(extract_render_asset::<GpuTestAsset>)
+            .unwrap();
+        let mut main_world = render.remove_resource::<MainWorld>().unwrap();
+        core::mem::swap(&mut *main_world, main);
+        render
+            .run_system_once(prepare_assets::<GpuTestAsset>)
+            .unwrap();
+    }
+
+    fn set_usage(main: &mut World, id: AssetId<TestAsset>, usage: RenderAssetUsages) {
+        main.resource_mut::<Assets<TestAsset>>()
+            .get_mut_untracked(id)
+            .unwrap()
+            .usage = usage;
+        main.resource_mut::<Messages<AssetEvent<TestAsset>>>()
+            .write(AssetEvent::Modified { id });
+    }
+
+    #[test]
+    fn an_asset_whose_usage_drops_render_world_leaves_the_render_world() {
+        let (mut main, mut render) = worlds();
+        let handle = main.resource_mut::<Assets<TestAsset>>().add(TestAsset {
+            usage: RenderAssetUsages::default(),
+        });
+        let id = handle.id();
+        main.resource_mut::<Messages<AssetEvent<TestAsset>>>()
+            .write(AssetEvent::Added { id });
+        frame(&mut main, &mut render);
+        assert!(render
+            .resource::<RenderAssets<GpuTestAsset>>()
+            .get(id)
+            .is_some());
+
+        // Main world only from now on: the GPU copy goes, as for an unused asset.
+        set_usage(&mut main, id, RenderAssetUsages::MAIN_WORLD);
+        frame(&mut main, &mut render);
+        assert!(render
+            .resource::<RenderAssets<GpuTestAsset>>()
+            .get(id)
+            .is_none());
+        assert_eq!(render.resource::<Unloaded>().0, vec![id]);
+        assert!(
+            main.resource::<Assets<TestAsset>>().get(id).is_some(),
+            "the main world keeps it"
+        );
+
+        // Back in the render world: extracted again.
+        set_usage(&mut main, id, RenderAssetUsages::default());
+        frame(&mut main, &mut render);
+        assert!(render
+            .resource::<RenderAssets<GpuTestAsset>>()
+            .get(id)
+            .is_some());
+        assert_eq!(render.resource::<Unloaded>().0.len(), 1);
+    }
+
+    #[test]
+    fn an_asset_waiting_for_its_upload_is_dropped_when_its_usage_drops_render_world() {
+        let (mut main, mut render) = worlds();
+        let id = main
+            .resource_mut::<Assets<TestAsset>>()
+            .add(TestAsset {
+                usage: RenderAssetUsages::default(),
+            })
+            .id();
+        main.resource_mut::<Messages<AssetEvent<TestAsset>>>()
+            .write(AssetEvent::Added { id });
+        // No upload budget this frame: the asset waits for the next one.
+        render
+            .resource_mut::<RenderAssetBytesPerFrameLimiter>()
+            .max_bytes = Some(0);
+        frame(&mut main, &mut render);
+        assert!(render
+            .resource::<RenderAssets<GpuTestAsset>>()
+            .get(id)
+            .is_none());
+
+        set_usage(&mut main, id, RenderAssetUsages::MAIN_WORLD);
+        render
+            .resource_mut::<RenderAssetBytesPerFrameLimiter>()
+            .max_bytes = None;
+        frame(&mut main, &mut render);
+        assert!(render
+            .resource::<RenderAssets<GpuTestAsset>>()
+            .get(id)
+            .is_none());
+        assert!(render
+            .resource::<PrepareNextFrameAssets<GpuTestAsset>>()
+            .assets
+            .is_empty());
     }
 }

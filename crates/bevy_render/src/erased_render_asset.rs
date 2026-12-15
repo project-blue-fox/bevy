@@ -168,7 +168,8 @@ pub struct ExtractedAssets<A: ErasedRenderAsset> {
     /// These are assets that were either added or modified this frame.
     pub extracted: Vec<(AssetId<A::SourceAsset>, A::SourceAsset)>,
 
-    /// IDs of the assets that were removed this frame.
+    /// IDs of the assets that were removed this frame: unused ones, and modified ones whose
+    /// usage no longer contains [`RenderAssetUsages::RENDER_WORLD`].
     ///
     /// These assets will not be present in [`ExtractedAssets::extracted`].
     pub removed: HashSet<AssetId<A::SourceAsset>>,
@@ -343,6 +344,11 @@ pub(crate) fn extract_erased_render_asset<A: ErasedRenderAsset>(
                             extracted_assets.extracted.push((id, asset.clone()));
                             extracted_assets.added.insert(id);
                         }
+                    } else if extracted_assets.modified.remove(&id) {
+                        // The asset no longer lives in the render world: its usage dropped
+                        // `RENDER_WORLD`. Free its GPU copy (and any upload still waiting),
+                        // the same as for an unused asset.
+                        extracted_assets.removed.insert(id);
                     }
                 }
             }
