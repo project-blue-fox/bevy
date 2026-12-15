@@ -537,7 +537,7 @@ impl AssetServer {
     ///
     /// Returns the handle of the asset if one was retrieved by this function. Otherwise, may return
     /// [`None`].
-    async fn load_internal<'a>(
+    pub(crate) async fn load_internal<'a>(
         &self,
         input_handle: Option<UntypedHandle>,
         path: AssetPath<'a>,
@@ -660,14 +660,19 @@ impl AssetServer {
             return Ok(fetched_handle);
         }
 
-        // A label of a file whose load is already in flight: that load fills it. Wait for it
-        // instead of loading the file a second time, which would replace every asset of the first
-        // load (an `AssetEvent::Modified` for each). If the label is still not loaded afterwards
-        // (the file has no such label, or it failed), load it as before, which reports the error.
+        // A label of a file whose load is already in flight (or done): that load fills it. Wait
+        // for it instead of loading the file a second time, which would replace every asset of the
+        // first load (an `AssetEvent::Modified` for each). If the label is still not loaded
+        // afterwards (the file has no such label, or it failed), load it as before, which reports
+        // the error.
         if !force
             && path.label().is_some()
             && let Some(label_index) = asset_id
         {
+            // This task may only start after the file's load has filled the label.
+            if self.load_state(label_index).is_loaded() {
+                return Ok(fetched_handle);
+            }
             let base_in_flight = {
                 let infos = self.read_infos();
                 infos

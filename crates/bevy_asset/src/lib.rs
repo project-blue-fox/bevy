@@ -1659,6 +1659,53 @@ mod tests {
         assert!(asset_server.load_state(sub.id()).is_loaded());
     }
 
+    /// The task of a label requested while its file loaded can start only after that load has
+    /// filled the label (tasks wait in the pool). It must not load the file again then.
+    #[test]
+    fn label_task_that_starts_after_its_file_loaded_does_not_load_it_again() {
+        let a_path = "a.cool.ron";
+        let a_ron = r#"
+(
+    text: "a",
+    dependencies: [],
+    embedded_dependencies: [],
+    sub_texts: ["hello"],
+)"#;
+        let (mut app, dir) = create_app();
+        dir.insert_asset_text(Path::new(a_path), a_ron);
+        app.init_asset::<CoolText>()
+            .init_asset::<SubText>()
+            .register_asset_loader(CoolTextLoader)
+            .init_resource::<StoredSubTextEvents>()
+            .add_systems(Update, store_sub_text_events);
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let root: Handle<CoolText> = asset_server.load(a_path);
+        run_app_until(&mut app, |world| {
+            get::<CoolText>(world, root.id()).map(|_| ())
+        });
+        let sub = asset_server
+            .get_handle_untyped("a.cool.ron#hello")
+            .expect("the load filled the label");
+        // What the label's own load task does when it runs late.
+        block_on(asset_server.load_internal(
+            Some(sub.clone()),
+            "a.cool.ron#hello".into(),
+            false,
+            None,
+        ))
+        .unwrap();
+        for _ in 0..20 {
+            app.update();
+        }
+        let events = &app.world().resource::<StoredSubTextEvents>().0;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AssetEvent::Modified { .. })),
+            "{events:?}"
+        );
+    }
+
     /// A label that the file does not have still fails when requested while the file loads.
     #[test]
     fn missing_label_requested_while_its_file_loads_still_fails() {
