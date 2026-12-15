@@ -1611,6 +1611,87 @@ mod tests {
         assert_eq!(get_started_load_count(app.world()), 3);
     }
 
+    /// A file whose root is loading when one of its labels is requested is read once: the label
+    /// waits for the load in flight instead of starting a second one, whose results would replace
+    /// the first load's assets (`AssetEvent::Modified` for every sub-asset).
+    #[test]
+    fn label_requested_while_its_file_loads_does_not_load_it_again() {
+        let a_path = "a.cool.ron";
+        let a_ron = r#"
+(
+    text: "a",
+    dependencies: [],
+    embedded_dependencies: [],
+    sub_texts: ["hello"],
+)"#;
+        let dir = Dir::default();
+        dir.insert_asset_text(Path::new(a_path), a_ron);
+        let (mut app, gate_opener) = create_app_with_gate(dir);
+        app.init_asset::<CoolText>()
+            .init_asset::<SubText>()
+            .register_asset_loader(CoolTextLoader)
+            .init_resource::<StoredSubTextEvents>()
+            .add_systems(Update, store_sub_text_events);
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let root: Handle<CoolText> = asset_server.load(a_path);
+        app.update();
+        // The root is in flight (gated); now its label is requested.
+        let sub: Handle<SubText> = asset_server.load("a.cool.ron#hello");
+        app.update();
+        // Room for a second read, so a second load would get through and show.
+        gate_opener.open(a_path);
+        gate_opener.open(a_path);
+        run_app_until(&mut app, |world| {
+            get::<CoolText>(world, root.id())?;
+            get::<SubText>(world, sub.id())?;
+            Some(())
+        });
+        for _ in 0..10 {
+            app.update();
+        }
+        let events = &app.world().resource::<StoredSubTextEvents>().0;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AssetEvent::Modified { .. })),
+            "{events:?}"
+        );
+        assert!(asset_server.load_state(sub.id()).is_loaded());
+    }
+
+    /// A label that the file does not have still fails when requested while the file loads.
+    #[test]
+    fn missing_label_requested_while_its_file_loads_still_fails() {
+        let a_path = "a.cool.ron";
+        let dir = Dir::default();
+        dir.insert_asset_text(Path::new(a_path), &serialize_as_cool_text("a"));
+        let (mut app, gate_opener) = create_app_with_gate(dir);
+        app.init_asset::<CoolText>()
+            .init_asset::<SubText>()
+            .register_asset_loader(CoolTextLoader);
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let _root: Handle<CoolText> = asset_server.load(a_path);
+        app.update();
+        let sub: Handle<SubText> = asset_server.load("a.cool.ron#nope");
+        app.update();
+        // The file's own load, then the label's (which reports the missing label).
+        gate_opener.open(a_path);
+        gate_opener.open(a_path);
+        run_app_until(&mut app, |_| {
+            asset_server.load_state(sub.id()).is_failed().then_some(())
+        });
+    }
+
+    #[derive(Resource, Default)]
+    struct StoredSubTextEvents(Vec<AssetEvent<SubText>>);
+
+    fn store_sub_text_events(
+        mut reader: MessageReader<AssetEvent<SubText>>,
+        mut storage: ResMut<StoredSubTextEvents>,
+    ) {
+        storage.0.extend(reader.read().cloned());
+    }
+
     const SIMPLE_TEXT: &str = r#"
 (
     text: "dep",

@@ -660,6 +660,35 @@ impl AssetServer {
             return Ok(fetched_handle);
         }
 
+        // A label of a file whose load is already in flight: that load fills it. Wait for it
+        // instead of loading the file a second time, which would replace every asset of the first
+        // load (an `AssetEvent::Modified` for each). If the label is still not loaded afterwards
+        // (the file has no such label, or it failed), load it as before, which reports the error.
+        if !force
+            && path.label().is_some()
+            && let Some(label_index) = asset_id
+        {
+            let base_in_flight = {
+                let infos = self.read_infos();
+                infos
+                    .get_path_and_type_id_handle(&path.without_label(), loader.asset_type_id())
+                    .filter(|base| {
+                        base.try_into()
+                            .ok()
+                            .and_then(|index| infos.get(index))
+                            .is_some_and(|info| matches!(info.load_state, LoadState::Loading))
+                    })
+            };
+            if let Some(base) = base_in_flight {
+                // Errors of the file's dependencies do not matter here, only whether the label came.
+                let _ = self.wait_for_asset_id(base.id()).await;
+                drop(base);
+                if self.load_state(label_index).is_loaded() {
+                    return Ok(fetched_handle);
+                }
+            }
+        }
+
         // We don't actually need to use _base_handle, but we do need to keep the handle alive.
         // Dropping it would cancel the load of the base asset, which would make the load of this
         // subasset never complete.
