@@ -242,7 +242,12 @@ pub fn update_mesh_previous_global_transforms(
         commands.entity(entity).try_insert(new_previous_transform);
     }
     meshes.par_iter_mut().for_each(|(transform, mut previous)| {
-        if transform.is_changed_after(previous.last_changed()) {
+        // A `PreviousGlobalTransform` added to an entity that already has its transform (a required
+        // component of `MeshletMesh3d` inserted later, as when a mesh is converted to a meshlet mesh)
+        // starts as the identity, and the transform does not change after it. Start it at the
+        // current transform, or the meshlet first-pass occlusion test and motion vectors use the
+        // mesh at the world origin for as long as it does not move.
+        if previous.is_added() || transform.is_changed_after(previous.last_changed()) {
             *previous = PreviousGlobalTransform(transform.affine());
         }
     });
@@ -1617,3 +1622,36 @@ pub type DrawDepthOnlyPrepass = (
     SetPrepassEmptyMaterialBindGroup<3>,
     DrawMesh,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::App;
+    use bevy_math::Vec3;
+    use bevy_transform::components::GlobalTransform;
+
+    #[test]
+    fn a_previous_transform_added_with_the_mesh_starts_at_its_transform() {
+        let mut app = App::new();
+        app.add_systems(PreUpdate, update_mesh_previous_global_transforms);
+        app.world_mut()
+            .spawn((Camera::default(), Camera3d::default()));
+        // As `#[require(PreviousGlobalTransform)]` inserts it: the default, next to a transform that
+        // was set before and does not change afterwards.
+        let mesh = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                GlobalTransform::from_translation(Vec3::new(5.0, 0.0, -3.0)),
+                PreviousGlobalTransform::default(),
+            ))
+            .id();
+        app.update();
+        app.update();
+        let previous = app.world().get::<PreviousGlobalTransform>(mesh).unwrap();
+        assert_eq!(
+            Vec3::from(previous.0.translation),
+            Vec3::new(5.0, 0.0, -3.0)
+        );
+    }
+}
