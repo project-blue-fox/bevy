@@ -177,6 +177,12 @@ pub struct CompressedImageSaverSettings {
     /// Defaults to `true`. Mipmaps prevent aliasing when textures are minified and improve GPU
     /// cache locality, so they are almost always wanted for material textures.
     pub generate_mipmaps: bool,
+    /// How much encoding effort to spend (`compressed_image_saver` backend only).
+    ///
+    /// Defaults to [`CompressedImageQuality::Basic`], the preset used before this setting existed. Slower
+    /// presets give a smaller error at the same file size. The `compressed_image_saver_universal`
+    /// backend ignores it.
+    pub quality: CompressedImageQuality,
 }
 
 impl Default for CompressedImageSaverSettings {
@@ -186,8 +192,29 @@ impl Default for CompressedImageSaverSettings {
             input_alpha_mode: ImageCompressorAlphaMode::Straight,
             output_alpha_mode: ImageCompressorAlphaMode::Premultiplied,
             generate_mipmaps: true,
+            quality: CompressedImageQuality::Basic,
         }
     }
+}
+
+/// Encoder effort for [`CompressedImageSaver`], from fastest and lowest quality to slowest and highest.
+///
+/// Maps onto the quality presets of the `ctt` crate; each encoder translates them to its own effort levels.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CompressedImageQuality {
+    /// Fastest encode, lowest quality.
+    UltraFast,
+    /// Very fast encode, low quality.
+    VeryFast,
+    /// Fast encode, moderate quality.
+    Fast,
+    /// Balanced speed and quality (the default).
+    #[default]
+    Basic,
+    /// Slow encode, high quality.
+    Slow,
+    /// Slowest encode, highest quality.
+    VerySlow,
 }
 
 /// Alpha mode of an [`Image`] for use with [`CompressedImageSaver`].
