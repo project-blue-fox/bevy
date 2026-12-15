@@ -54,7 +54,10 @@ use bevy_camera::{
 };
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
-    prepass::{node::early_prepass, DeferredPrepass, MotionVectorPrepass, NormalPrepass},
+    prepass::{
+        node::{early_prepass, late_prepass},
+        DeferredPrepass, MotionVectorPrepass, NormalPrepass,
+    },
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_derive::{Deref, DerefMut};
@@ -214,11 +217,19 @@ impl Plugin for MeshletPlugin {
                     meshlet_visibility_buffer_raster
                         .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
                         .before(early_prepass),
+                    // After the early prepass: the first pass that uses a prepass texture in a
+                    // frame clears it. Without an order the early prepass's clear landed after
+                    // the meshlet draws and wiped the meshlet normals and motion vectors, so
+                    // SSAO or any NormalPrepass lit meshlets with one constant normal.
                     meshlet_prepass
                         .after(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
+                        .after(early_prepass)
                         .in_set(Core3dSystems::Prepass),
+                    // `late_prepass` runs after the early deferred prepass, which clears the
+                    // G-buffer.
                     meshlet_deferred_gbuffer_prepass
                         .after(meshlet_prepass)
+                        .after(late_prepass)
                         .in_set(Core3dSystems::Prepass),
                     meshlet_main_opaque_pass
                         .before(main_opaque_pass_3d)
