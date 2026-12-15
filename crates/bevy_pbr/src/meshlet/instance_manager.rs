@@ -287,17 +287,32 @@ pub fn extract_meshlet_mesh_entities(
 
 /// For each entity in the scene, record what material ID its material was assigned in the `prepare_material_meshlet_meshes` systems,
 /// and note that the material is used by at least one entity in the scene.
+///
+/// Also refreshes each instance's material bind group slot. Extraction took it from the material
+/// bindings of the previous frame, but preparing a material can move it to another slot (when its
+/// textures change, for example as they finish loading). The material pass binds the material's
+/// current bind group, and with the old slot it read another material's data, or past the end of
+/// the bind group's arrays.
 pub fn queue_material_meshlet_meshes(
     mut instance_manager: ResMut<InstanceManager>,
     render_material_instances: Res<RenderMaterialInstances>,
+    render_material_bindings: Res<RenderMaterialBindings>,
 ) {
     let instance_manager = instance_manager.deref_mut();
 
     for (i, (instance, _, _)) in instance_manager.instances.iter().enumerate() {
-        if let Some(material_instance) = render_material_instances.instances.get(instance)
-            && let Some(material_id) = instance_manager
-                .material_id_lookup
-                .get(&material_instance.asset_id)
+        let Some(material_instance) = render_material_instances.instances.get(instance) else {
+            continue;
+        };
+        if let Some(binding) = render_material_bindings.get(&material_instance.asset_id) {
+            let uniform = &mut instance_manager.instance_uniforms.get_mut()[i];
+            uniform.material_and_lightmap_bind_group_slot =
+                (uniform.material_and_lightmap_bind_group_slot & 0xffff_0000)
+                    | u32::from(binding.slot);
+        }
+        if let Some(material_id) = instance_manager
+            .material_id_lookup
+            .get(&material_instance.asset_id)
         {
             instance_manager
                 .material_ids_present_in_scene
