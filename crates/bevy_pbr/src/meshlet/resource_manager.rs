@@ -19,11 +19,11 @@ use bevy_math::{UVec2, Vec4Swizzles};
 use bevy_render::{
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
+    sync_world::MainEntity,
     texture::{CachedTexture, TextureCache},
     view::{ExtractedView, ViewUniform, ViewUniforms},
 };
 use binding_types::*;
-use core::iter;
 
 /// Manages per-view and per-cluster GPU resources for [`MeshletPlugin`](`super::MeshletPlugin`).
 #[derive(Resource)]
@@ -506,6 +506,27 @@ pub struct MeshletViewBindGroups {
     pub fill_counts: BindGroup,
 }
 
+/// One bit per instance, set when the instance is hidden in a view: its render layers do not
+/// intersect the view's, or the view is a shadow view and the instance casts no shadow.
+///
+/// Every instance gets a bit, hidden or not, so the buffer always covers all instance IDs. The
+/// meshlet shaders run without bounds checks: when the words stopped at the last hidden instance
+/// (an empty vector for a camera that hides nothing), instance culling read past the end of the
+/// buffer, and the bits it found there hid random instances, the same ones frame after frame.
+fn instance_visibility_words(
+    instances: &[(MainEntity, RenderLayers, bool)],
+    view_layers: &RenderLayers,
+    shadow_view: bool,
+) -> Vec<u32> {
+    let mut words = vec![0u32; instances.len().div_ceil(32).max(1)];
+    for (index, (_, layers, not_shadow_caster)) in instances.iter().enumerate() {
+        if !view_layers.intersects(layers) || (shadow_view && *not_shadow_caster) {
+            words[index / 32] |= 1 << (index % 32);
+        }
+    }
+    words
+}
+
 // TODO: Cache things per-view and skip running this system / optimize this system
 pub fn prepare_meshlet_per_frame_resources(
     mut resource_manager: ResMut<ResourceManager>,
@@ -584,25 +605,11 @@ pub fn prepare_meshlet_per_frame_resources(
                 buffer.set_label(Some("meshlet_view_instance_visibility"));
                 buffer
             });
-        for (instance_index, (_, layers, not_shadow_caster)) in
-            instance_manager.instances.iter().enumerate()
-        {
-            // If either the layers don't match the view's layers or this is a shadow view
-            // and the instance is not a shadow caster, hide the instance for this view
-            if !render_layers
-                .unwrap_or(&RenderLayers::default())
-                .intersects(layers)
-                || (shadow_view.is_some() && *not_shadow_caster)
-            {
-                let vec = instance_visibility.get_mut();
-                let index = instance_index / 32;
-                let bit = instance_index - index * 32;
-                if vec.len() <= index {
-                    vec.extend(iter::repeat_n(0, index - vec.len() + 1));
-                }
-                vec[index] |= 1 << bit;
-            }
-        }
+        *instance_visibility.get_mut() = instance_visibility_words(
+            &instance_manager.instances,
+            render_layers.unwrap_or(&RenderLayers::default()),
+            shadow_view.is_some(),
+        );
         instance_visibility.write_buffer(&render_device, &render_queue);
         let instance_visibility = instance_visibility.buffer().unwrap().clone();
 
@@ -1248,5 +1255,55 @@ pub fn prepare_meshlet_view_bind_groups(
             remap_1d_to_2d_dispatch,
             fill_counts,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::entity::Entity;
+
+    fn instances(
+        layers: &[RenderLayers],
+        not_shadow_caster: &[bool],
+    ) -> Vec<(MainEntity, RenderLayers, bool)> {
+        layers
+            .iter()
+            .zip(not_shadow_caster)
+            .map(|(l, n)| (MainEntity::from(Entity::PLACEHOLDER), l.clone(), *n))
+            .collect()
+    }
+
+    #[test]
+    fn every_instance_has_a_visibility_bit_even_when_none_is_hidden() {
+        // 70 instances on the default layer: a camera hides none, but the shader reads the word of
+        // every instance ID, so the buffer must hold ceil(70 / 32) = 3 words, all zero.
+        let all = instances(&vec![RenderLayers::default(); 70], &[false; 70]);
+        assert_eq!(
+            instance_visibility_words(&all, &RenderLayers::default(), false),
+            vec![0, 0, 0]
+        );
+        assert_eq!(
+            instance_visibility_words(&[], &RenderLayers::default(), false),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn hidden_instances_set_their_bit() {
+        let mut layers = vec![RenderLayers::default(); 40];
+        layers[33] = RenderLayers::layer(5);
+        let mut not_caster = vec![false; 40];
+        not_caster[2] = true;
+        let all = instances(&layers, &not_caster);
+        // The camera hides the instance on another layer, a shadow view also the non-caster.
+        assert_eq!(
+            instance_visibility_words(&all, &RenderLayers::default(), false),
+            vec![0, 1 << 1]
+        );
+        assert_eq!(
+            instance_visibility_words(&all, &RenderLayers::default(), true),
+            vec![1 << 2, 1 << 1]
+        );
     }
 }
