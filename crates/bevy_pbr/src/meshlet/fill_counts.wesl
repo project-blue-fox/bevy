@@ -27,6 +27,8 @@ fn fill_counts() {
     @else
     meshlet_previous_raster_counts[0] += meshlet_software_raster_indirect_args.x;
     meshlet_software_raster_indirect_args.x = 0;
+    // A remapped first pass set y; the second pass may not be remapped and must start 1D again.
+    meshlet_software_raster_indirect_args.y = 1;
 
     meshlet_previous_raster_counts[1] += meshlet_hardware_raster_indirect_args.instance_count;
     meshlet_hardware_raster_indirect_args.instance_count = 0;

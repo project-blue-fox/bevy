@@ -14,11 +14,14 @@ var<immediate> max_compute_workgroups_per_dimension: u32;
 @workgroup_size(1, 1, 1)
 fn remap_dispatch() {
     let cluster_count = meshlet_software_raster_indirect_args.x;
+    // Always: the software raster pass skips workgroups at or past this count, and `fill_counts`
+    // adds it to the previous counts. Written only for remapped dispatches, it kept the value of an
+    // earlier pass (another view, another frame).
+    meshlet_software_raster_cluster_count = cluster_count;
 
     if cluster_count > max_compute_workgroups_per_dimension {
         let n = u32(ceil(sqrt(f32(cluster_count))));
         meshlet_software_raster_indirect_args.x = n;
         meshlet_software_raster_indirect_args.y = n;
-        meshlet_software_raster_cluster_count = cluster_count;
     }
 }
