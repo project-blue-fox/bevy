@@ -26,7 +26,6 @@ use bevy_render::{
     view::ExtractedView,
 };
 use bevy_utils::default;
-use core::any::TypeId;
 
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_main_opaque_pass`](`super::meshlet_main_opaque_pass`).
 #[derive(Component, Deref, DerefMut, Default)]
@@ -37,7 +36,10 @@ pub struct MeshletViewMaterialsMainOpaquePass(pub Vec<(u32, CachedRenderPipeline
 pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     resource_manager: ResMut<ResourceManager>,
     mut instance_manager: ResMut<InstanceManager>,
-    mut cache: Local<HashMap<(MeshPipelineKey, TypeId), CachedRenderPipelineId>>,
+    // Keyed by the whole material pipeline key: materials of one type can need different shader defs
+    // (e.g. `StandardMaterial` with and without a normal map), so the first material of a type must not
+    // decide the pipeline for all others.
+    mut cache: Local<HashMap<ErasedMaterialPipelineKey, CachedRenderPipelineId>>,
     pipeline_cache: Res<PipelineCache>,
     material_pipeline: Res<MaterialPipeline>,
     mesh_pipeline: Res<MeshPipeline>,
@@ -180,20 +182,20 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 continue;
             };
 
-            let pipeline_id = if let Some(&id) = cache.get(&(view_key, type_id)) {
+            let erased_key = ErasedMaterialPipelineKey {
+                mesh_key: ErasedMeshPipelineKey::new(view_key),
+                material_key: material.properties.material_key.clone(),
+                type_id,
+            };
+            let pipeline_id = if let Some(&id) = cache.get(&erased_key) {
                 id
             } else {
-                let erased_key = ErasedMaterialPipelineKey {
-                    mesh_key: ErasedMeshPipelineKey::new(view_key),
-                    material_key: material.properties.material_key.clone(),
-                    type_id,
-                };
                 let material_pipeline_specializer = MaterialPipelineSpecializer {
                     pipeline: material_pipeline.clone(),
                     properties: material.properties.clone(),
                 };
-                let Ok(material_pipeline_descriptor) =
-                    material_pipeline_specializer.specialize(erased_key, fake_vertex_buffer_layout)
+                let Ok(material_pipeline_descriptor) = material_pipeline_specializer
+                    .specialize(erased_key.clone(), fake_vertex_buffer_layout)
                 else {
                     continue;
                 };
@@ -249,7 +251,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 };
 
                 let pipeline_id = pipeline_cache.queue_render_pipeline(pipeline_descriptor);
-                cache.insert((view_key, type_id), pipeline_id);
+                cache.insert(erased_key, pipeline_id);
                 pipeline_id
             };
 
@@ -283,7 +285,10 @@ pub struct MeshletViewMaterialsDeferredGBufferPrepass(
 pub fn prepare_material_meshlet_meshes_prepass(
     resource_manager: ResMut<ResourceManager>,
     mut instance_manager: ResMut<InstanceManager>,
-    mut cache: Local<HashMap<(MeshPipelineKey, TypeId), CachedRenderPipelineId>>,
+    // Keyed by the whole material pipeline key: materials of one type can need different shader defs
+    // (e.g. `StandardMaterial` with and without a normal map), so the first material of a type must not
+    // decide the pipeline for all others.
+    mut cache: Local<HashMap<ErasedMaterialPipelineKey, CachedRenderPipelineId>>,
     pipeline_cache: Res<PipelineCache>,
     prepass_pipeline: Res<PrepassPipeline>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
@@ -356,20 +361,20 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 continue;
             }
 
-            let pipeline_id = if let Some(&id) = cache.get(&(view_key, type_id)) {
+            let erased_key = ErasedMaterialPipelineKey {
+                mesh_key: ErasedMeshPipelineKey::new(view_key),
+                material_key: material.properties.material_key.clone(),
+                type_id,
+            };
+            let pipeline_id = if let Some(&id) = cache.get(&erased_key) {
                 id
             } else {
-                let erased_key = ErasedMaterialPipelineKey {
-                    mesh_key: ErasedMeshPipelineKey::new(view_key),
-                    material_key: material.properties.material_key.clone(),
-                    type_id,
-                };
                 let material_pipeline_specializer = PrepassPipelineSpecializer {
                     pipeline: prepass_pipeline.clone(),
                     properties: material.properties.clone(),
                 };
-                let Ok(material_pipeline_descriptor) =
-                    material_pipeline_specializer.specialize(erased_key, fake_vertex_buffer_layout)
+                let Ok(material_pipeline_descriptor) = material_pipeline_specializer
+                    .specialize(erased_key.clone(), fake_vertex_buffer_layout)
                 else {
                     continue;
                 };
@@ -443,7 +448,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 };
 
                 let pipeline_id = pipeline_cache.queue_render_pipeline(pipeline_descriptor);
-                cache.insert((view_key, type_id), pipeline_id);
+                cache.insert(erased_key, pipeline_id);
                 pipeline_id
             };
 
