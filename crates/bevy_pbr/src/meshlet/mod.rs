@@ -55,7 +55,7 @@ use bevy_camera::{
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
     prepass::{
-        node::{early_prepass, late_prepass},
+        node::early_prepass,
         DeferredPrepass, MotionVectorPrepass, NormalPrepass,
     },
     schedule::{Core3d, Core3dSystems},
@@ -217,19 +217,22 @@ impl Plugin for MeshletPlugin {
                     meshlet_visibility_buffer_raster
                         .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
                         .before(early_prepass),
-                    // After the early prepass: the first pass that uses a prepass texture in a
-                    // frame clears it. Without an order the early prepass's clear landed after
-                    // the meshlet draws and wiped the meshlet normals and motion vectors, so
-                    // SSAO or any NormalPrepass lit meshlets with one constant normal.
+                    // Before the standard prepasses, as the meshlet raster pass: the first pass
+                    // that uses a prepass texture in a frame clears it, so the meshlet passes
+                    // clear and the standard prepasses load. Standard meshes are then depth
+                    // tested against the meshlet depth and overwrite the meshlet normals, motion
+                    // vectors and G-buffer where they are nearer. Run after the standard
+                    // prepasses instead, the fullscreen meshlet passes (only tested against the
+                    // material depth) overwrote nearer standard meshes: a scan buried under
+                    // standard ground gave the ground its normals, and SSAO drew it through.
                     meshlet_prepass
-                        .after(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
-                        .after(early_prepass)
+                        .after(meshlet_visibility_buffer_raster)
+                        .before(early_prepass)
                         .in_set(Core3dSystems::Prepass),
-                    // `late_prepass` runs after the early deferred prepass, which clears the
-                    // G-buffer.
                     meshlet_deferred_gbuffer_prepass
                         .after(meshlet_prepass)
-                        .after(late_prepass)
+                        // `early_prepass` is chained before the early deferred prepass.
+                        .before(early_prepass)
                         .in_set(Core3dSystems::Prepass),
                     meshlet_main_opaque_pass
                         .before(main_opaque_pass_3d)
