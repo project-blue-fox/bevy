@@ -89,6 +89,12 @@ struct VertexOutput {
     uv: vec2<f32>,
     ddx_uv: vec2<f32>,
     ddy_uv: vec2<f32>,
+    // Screen-space derivatives of `world_position` (per pixel, analytic like `ddx_uv`): what
+    // `dpdx`/`dpdy` would give on a rasterized triangle. Materials that compute UVs from the world
+    // position (triplanar, world-space tiling) need them to pick mips; fragment derivatives are
+    // meaningless in this fullscreen pass.
+    ddx_world_position: vec3<f32>,
+    ddy_world_position: vec3<f32>,
     world_tangent: vec4<f32>,
     mesh_flags: u32,
     cluster_id: u32,
@@ -166,6 +172,8 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     out.uv = uv;
     out.ddx_uv = ddx_uv;
     out.ddy_uv = ddy_uv;
+    out.ddx_world_position = ddx_world_position;
+    out.ddy_world_position = ddy_world_position;
     out.world_tangent = world_tangent;
     out.mesh_flags = instance_uniform.flags;
     out.cluster_id = instance_id ^ meshlet_id;

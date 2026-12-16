@@ -134,10 +134,18 @@ fn pbr_input_from_standard_material(
 @if(VERTEX_UVS)
 pbr_input.material.uv_transform = uv_transform;
 
+@if(MESHLET_MESH_MATERIAL_PASS && VERTEX_UVS) {
+    // The meshlet resolve gives the derivatives of the mesh UVs; the textures are sampled at the
+    // transformed UVs, so their derivatives go through the transform's linear part (chain rule).
+    // Without this a tiling material (`uv_transform` scale s) samples log2(s) mip levels too sharp.
+    let uv_linear = mat2x2<f32>(uv_transform[0].xy, uv_transform[1].xy);
+    bias.ddx_uv = uv_linear * bias.ddx_uv;
+    bias.ddy_uv = uv_linear * bias.ddy_uv;
+}
+
 @if(VERTEX_UVS && VERTEX_UVS_A)
     var uv = (uv_transform * vec3(in.uv, 1.0)).xy;
 
-// TODO: Transforming UVs mean we need to apply derivative chain rule for meshlet mesh material pass
 @if(VERTEX_UVS && VERTEX_UVS_B)
     var uv_b = (uv_transform * vec3(in.uv_b, 1.0)).xy;
 @elif(VERTEX_UVS)
