@@ -3,6 +3,7 @@ use bevy_asset::AssetId;
 use bevy_ecs::{
     resource::Resource,
     system::{Res, ResMut},
+    world::{Mut, World},
 };
 use bevy_mesh::{Indices, Mesh};
 use bevy_platform::collections::HashMap;
@@ -158,10 +159,19 @@ pub fn prepare_raytracing_blas(
     render_queue.submit([command_encoder.finish()]);
 }
 
-pub fn compact_raytracing_blas(
-    mut blas_manager: ResMut<BlasManager>,
-    render_queue: Res<RenderQueue>,
-) {
+/// Compacts finished BLAS, a few per frame.
+///
+/// An exclusive system: wgpu-core 30's `Queue::compact_blas` holds the queue's pending-writes lock
+/// while it takes the device's command-index lock, and `Queue::submit` takes them the other way
+/// round. Run next to a system that submits (the mesh slab allocator, image uploads, meshlet buffer
+/// writes all do in `PrepareAssets`), the two threads deadlocked and the app froze.
+pub fn compact_raytracing_blas(world: &mut World) {
+    world.resource_scope(|world, mut blas_manager: Mut<BlasManager>| {
+        compact_some(&mut blas_manager, world.resource::<RenderQueue>());
+    });
+}
+
+fn compact_some(blas_manager: &mut BlasManager, render_queue: &RenderQueue) {
     let queue_size = blas_manager.compaction_queue.len();
     let mut meshes_processed = 0;
     let mut vertices_compacted = 0;

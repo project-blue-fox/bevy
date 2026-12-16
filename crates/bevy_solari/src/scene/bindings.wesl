@@ -159,8 +159,10 @@ fn skip_stand_in_hit(hit: RayIntersection, ray_origin: vec3<f32>, ray_direction:
         return false;
     }
     let ids = geometry_ids[hit.instance_custom_data];
-    // Negative: not a stand-in, drawn as traced.
-    if ids.stand_in_error < 0.0 {
+    // Negative: not a stand-in, drawn as traced. The instance data is this frame's: a hit in the
+    // previous frame's TLAS can name a slot that now holds another mesh, so the triangle is checked
+    // against this mesh's count before its vertices are read (Solari itself never resolves those hits).
+    if ids.stand_in_error < 0.0 || hit.primitive_index >= ids.triangle_count {
         return false;
     }
     var affine = transforms[hit.instance_custom_data];
