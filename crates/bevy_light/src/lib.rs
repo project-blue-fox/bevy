@@ -48,7 +48,9 @@ pub mod cascade;
 mod caster_changes;
 use cascade::build_directional_light_cascades;
 pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, StaggeredCascades};
-pub use caster_changes::{collect_shadow_caster_changes, ShadowCasterChanges, WorldBox};
+pub use caster_changes::{
+    collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
+};
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,

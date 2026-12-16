@@ -48,13 +48,8 @@ impl WorldBox {
         }
     }
 
-    /// Whether this box can cast a shadow into the map of a cascade with `clip_from_world`.
-    ///
-    /// Cascades use a reversed-depth orthographic projection: clip depth is 1 at the plane nearest
-    /// the light and 0 at the far plane, and casters between the light and the near plane are
-    /// clamped onto it. So the box matters when it overlaps the map in x and y and is not
-    /// entirely beyond the far plane.
-    pub fn touches_cascade(&self, clip_from_world: &Mat4) -> bool {
+    /// The box's bounds in a light's space (`light_from_world`, rotation only).
+    pub fn light_bounds(&self, light_from_world: &Mat4) -> (Vec3A, Vec3A) {
         let mut min = Vec3A::splat(f32::MAX);
         let mut max = Vec3A::splat(f32::MIN);
         for i in 0..8 {
@@ -63,12 +58,26 @@ impl WorldBox {
                 if i & 2 == 0 { self.min.y } else { self.max.y },
                 if i & 4 == 0 { self.min.z } else { self.max.z },
             );
-            let clip = clip_from_world.transform_point3a(corner);
-            min = min.min(clip);
-            max = max.max(clip);
+            let p = light_from_world.transform_point3a(corner);
+            min = min.min(p);
+            max = max.max(p);
         }
-        min.x <= 1.0 && max.x >= -1.0 && min.y <= 1.0 && max.y >= -1.0 && max.z >= 0.0
+        (min, max)
     }
+}
+
+/// Whether a caster with light-space bounds `caster` can shade a receiver in a cascade's slice
+/// of the view with light-space bounds `slice` (both from the same `light_from_world`).
+///
+/// The light looks along -z, so a caster shades a receiver when it lies over it in x and y and is
+/// nearer the light (larger z). The slice is where the cascade is sampled: a caster whose shadow
+/// falls only where another cascade is used does not matter to this one.
+pub fn shades_slice(caster: (Vec3A, Vec3A), slice: (Vec3A, Vec3A)) -> bool {
+    caster.0.x <= slice.1.x
+        && caster.1.x >= slice.0.x
+        && caster.0.y <= slice.1.y
+        && caster.1.y >= slice.0.y
+        && caster.1.z >= slice.0.z
 }
 
 /// Shadow casters that changed this frame, as world-space boxes (both where a moved caster was and
@@ -87,11 +96,12 @@ pub struct ShadowCasterChanges {
 }
 
 impl ShadowCasterChanges {
-    /// Whether a changed caster touches the map of a cascade with `clip_from_world`.
-    pub fn touch(&self, clip_from_world: &Mat4) -> bool {
+    /// Whether a changed caster can shade a receiver in a cascade's slice of the view, given as
+    /// light-space bounds (see [`shades_slice`]).
+    pub fn shade_slice(&self, light_from_world: &Mat4, slice: (Vec3A, Vec3A)) -> bool {
         self.boxes
             .iter()
-            .any(|b| b.touches_cascade(clip_from_world))
+            .any(|b| shades_slice(b.light_bounds(light_from_world), slice))
     }
 }
 
@@ -120,31 +130,70 @@ fn band(range: &VisibilityRange, distance: f32) -> u32 {
     }
 }
 
+/// Whether a step change of `range`'s band, from `old` to `new`, changes the caster's shadow at
+/// once. Crossing into or out of a fade band does not: a fade starts fully dithered in or ends
+/// fully dithered out, and in between the dither moves with the camera's distance, which a kept
+/// cascade shows with at most its interval of lag. Only an abrupt boundary (a margin of zero
+/// width, so the band jumps over its fade band) switches the shadow in one frame.
+fn band_step_switches(old: u32, new: u32) -> bool {
+    old != new && !matches!(old, 1 | 3) && !matches!(new, 1 | 3)
+}
+
+/// The cameras whose distance decides visibility ranges (at most 8 are tracked).
+fn eyes(cameras: &Query<(&Camera, &GlobalTransform)>) -> Vec<Vec3A> {
+    cameras
+        .iter()
+        .filter(|(camera, _)| camera.is_active)
+        .map(|(_, transform)| transform.translation_vec3a())
+        .take(8)
+        .collect()
+}
+
+/// The position a [`VisibilityRange`] measures from.
+fn range_position(range: &VisibilityRange, transform: &GlobalTransform, aabb: &Aabb) -> Vec3A {
+    if range.use_aabb {
+        transform.affine().transform_point3a(aabb.center)
+    } else {
+        transform.translation_vec3a()
+    }
+}
+
+/// Whether a caster with `range` is drawn at all for some camera (in its range or fading).
+fn in_range(range: &VisibilityRange, position: Vec3A, eyes: &[Vec3A]) -> bool {
+    eyes.is_empty()
+        || eyes
+            .iter()
+            .any(|eye| matches!(band(range, eye.distance(position)), 1..=3))
+}
+
 /// Fills [`ShadowCasterChanges`] with the casters that changed since the last frame. Runs only
 /// while some light has [`StaggeredCascades`](crate::StaggeredCascades).
+///
+/// A caster counts while it casts: visible, without [`NotShadowCaster`], and, with a
+/// [`VisibilityRange`], within or fading at that range for some camera. A change of a caster that
+/// does not count before or after (a chunk spawned beyond its draw distance) changes no shadow.
 pub fn collect_shadow_caster_changes(
     mut changes: ResMut<ShadowCasterChanges>,
     mut record: Local<CasterRecord>,
     changed: Query<
+        Entity,
         (
-            Entity,
-            &GlobalTransform,
-            &Aabb,
-            Option<&InheritedVisibility>,
-            Has<NotShadowCaster>,
+            With<Aabb>,
+            Or<(
+                Changed<GlobalTransform>,
+                Changed<Aabb>,
+                Changed<InheritedVisibility>,
+                Changed<Mesh3d>,
+                Changed<VisibilityRange>,
+                Added<NotShadowCaster>,
+            )>,
         ),
-        Or<(
-            Changed<GlobalTransform>,
-            Changed<Aabb>,
-            Changed<InheritedVisibility>,
-            Changed<Mesh3d>,
-            Added<NotShadowCaster>,
-        )>,
     >,
     casters: Query<(
         &GlobalTransform,
         &Aabb,
         Option<&InheritedVisibility>,
+        Option<&VisibilityRange>,
         Has<NotShadowCaster>,
     )>,
     mut stopped_hiding: RemovedComponents<NotShadowCaster>,
@@ -154,70 +203,66 @@ pub fn collect_shadow_caster_changes(
 ) {
     changes.boxes.clear();
     let CasterRecord { casting, bands } = &mut *record;
+    let eyes = eyes(&cameras);
 
-    let mut seen = EntityHashSet::default();
-    let mut update = |changes: &mut ShadowCasterChanges, entity: Entity, now: Option<WorldBox>| {
+    let mut todo: EntityHashSet = changed.iter().collect();
+    todo.extend(stopped_hiding.read());
+    todo.extend(removed.read());
+
+    // Visibility ranges switch with the camera's distance, not with a component change.
+    for (entity, transform, aabb, range) in &ranged {
+        let position = range_position(range, transform, aabb);
+        let key = eyes.iter().enumerate().fold(0u32, |key, (i, eye)| {
+            key | band(range, eye.distance(position)) << (3 * i)
+        });
+        let Some(old) = bands.insert(entity, key) else {
+            continue;
+        };
+        let switched =
+            (0..eyes.len()).any(|i| band_step_switches((old >> (3 * i)) & 7, (key >> (3 * i)) & 7));
+        if switched {
+            changes.boxes.push(WorldBox::from_aabb(aabb, transform));
+        }
+        // Entering or leaving the range changes whether the caster counts.
+        if old != key {
+            todo.insert(entity);
+        }
+    }
+    bands.retain(|entity, _| ranged.contains(*entity));
+
+    for entity in todo {
+        let now = casters.get(entity).ok().and_then(
+            |(transform, aabb, visibility, range, not_caster)| {
+                let casts = !not_caster
+                    && visibility.is_none_or(|v| v.get())
+                    && range.is_none_or(|range| {
+                        in_range(range, range_position(range, transform, aabb), &eyes)
+                    });
+                casts.then(|| WorldBox::from_aabb(aabb, transform))
+            },
+        );
         let before = match now {
             Some(b) => casting.insert(entity, b),
             None => casting.remove(&entity),
         };
-        if before != now {
-            changes.boxes.extend(before);
-            changes.boxes.extend(now);
-        }
-    };
-    let casting_box = |transform: &GlobalTransform,
-                       aabb: &Aabb,
-                       visibility: Option<&InheritedVisibility>,
-                       not_caster: bool| {
-        (!not_caster && visibility.is_none_or(|v| v.get()))
-            .then(|| WorldBox::from_aabb(aabb, transform))
-    };
-
-    for (entity, transform, aabb, visibility, not_caster) in &changed {
-        seen.insert(entity);
-        update(
-            &mut changes,
-            entity,
-            casting_box(transform, aabb, visibility, not_caster),
-        );
-    }
-    for entity in stopped_hiding.read().chain(removed.read()) {
-        if !seen.insert(entity) {
+        if before == now {
             continue;
         }
-        let now = casters
-            .get(entity)
-            .ok()
-            .and_then(|(t, a, v, n)| casting_box(t, a, v, n));
-        update(&mut changes, entity, now);
-    }
-
-    // Visibility ranges (LOD levels, distance fades) switch with the camera's distance, not with a
-    // component change: a caster whose band changed for some camera changed its shadow.
-    let eyes: Vec<Vec3A> = cameras
-        .iter()
-        .filter(|(camera, _)| camera.is_active)
-        .map(|(_, transform)| transform.translation_vec3a())
-        .take(8)
-        .collect();
-    if eyes.is_empty() {
-        return;
-    }
-    for (entity, transform, aabb, range) in &ranged {
-        let position = if range.use_aabb {
-            transform.affine().transform_point3a(aabb.center)
-        } else {
-            transform.translation_vec3a()
-        };
-        let key = eyes.iter().enumerate().fold(0u32, |key, (i, eye)| {
-            key | band(range, eye.distance(position)) << (3 * i)
-        });
-        if bands.insert(entity, key).is_some_and(|old| old != key) {
-            changes.boxes.push(WorldBox::from_aabb(aabb, transform));
+        // A caster that starts or stops counting only through its range does so while fully
+        // dithered out: no step in its shadow. Every other difference is one.
+        let range_only = before.is_some() != now.is_some()
+            && casters
+                .get(entity)
+                .is_ok_and(|(_, _, v, range, not_caster)| {
+                    range.is_some() && !not_caster && v.is_none_or(|v| v.get())
+                })
+            && !changed.contains(entity);
+        if range_only {
+            continue;
         }
+        changes.boxes.extend(before);
+        changes.boxes.extend(now);
     }
-    bands.retain(|entity, _| ranged.contains(*entity));
 }
 
 #[cfg(test)]
@@ -260,5 +305,12 @@ mod tests {
             .map(|&d| band(&range, d))
             .collect();
         assert_eq!(bands, [0, 1, 2, 3, 4]);
+        // Fades start and end dithered out: only an abrupt boundary switches a shadow at once.
+        assert!(!band_step_switches(2, 3));
+        assert!(!band_step_switches(3, 4));
+        assert!(!band_step_switches(0, 1));
+        assert!(band_step_switches(2, 4));
+        assert!(band_step_switches(0, 2));
+        assert!(!band_step_switches(2, 2));
     }
 }

@@ -361,10 +361,19 @@ pub fn build_directional_light_cascades(
                     else {
                         return fresh;
                     };
+                    let caster_changed = caster_changes.as_ref().is_some_and(|changes| {
+                        !changes.boxes.is_empty()
+                            && changes.shade_slice(
+                                &light_from_world,
+                                slice_light_bounds(
+                                    &corners,
+                                    &light_view_from_camera,
+                                    StaggeredCascades::COVERAGE_BORDER_TEXELS * fresh.texel_size,
+                                ),
+                            )
+                    });
                     if !staggered.is_due(cascade_index, frame_index)
-                        && !caster_changes
-                            .as_ref()
-                            .is_some_and(|changes| changes.touch(&old.clip_from_world))
+                        && !caster_changed
                         && old_cascade_still_valid(
                             old,
                             &fresh,
@@ -386,6 +395,23 @@ pub fn build_directional_light_cascades(
             cascades.cascades.insert(view_entity, view_cascades);
         }
     }
+}
+
+/// The light-space bounds of a view's frustum slice, widened in x and y by `border`.
+fn slice_light_bounds(
+    frustum_corners: &[Vec3A; 8],
+    light_from_camera: &Mat4,
+    border: f32,
+) -> (Vec3A, Vec3A) {
+    let mut min = Vec3A::splat(f32::MAX);
+    let mut max = Vec3A::splat(f32::MIN);
+    for &corner in frustum_corners {
+        let p = light_from_camera.transform_point3a(corner);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    let border = Vec3A::new(border, border, 0.0);
+    (min - border, max + border)
 }
 
 /// Whether a cascade kept from an earlier frame can still be used instead of `fresh`, the cascade
@@ -825,23 +851,30 @@ mod tests {
 
     #[test]
     fn a_caster_crossing_its_visibility_range_redraws_its_cascade() {
-        let mut scene = Scene::new(Some(StaggeredCascades::default()));
-        let caster = spawn_caster(&mut scene, AHEAD_60M);
-        scene
-            .world
-            .entity_mut(caster)
-            .insert(bevy_camera::visibility::VisibilityRange {
-                start_margin: 0.0..0.0,
-                end_margin: 70.0..80.0,
-                use_aabb: false,
-            });
-        for _ in 0..8 {
-            scene.frame();
-        }
-        // The camera backs off by 15 m: the caster (now ~75 m away) starts fading out.
-        scene.set_camera(Transform::from_xyz(3.0, 2.0, 16.0));
-        let flags = refreshed(&scene.frame());
-        assert!(flags[3], "{flags:?}");
+        // `end` is the range's end margin; the camera backs off by 3 m in frame 8, which puts the
+        // caster (60 m ahead) at 63 m.
+        let run = |end: core::ops::Range<f32>| {
+            let mut scene = Scene::new(Some(StaggeredCascades::default()));
+            let caster = spawn_caster(&mut scene, AHEAD_60M);
+            scene
+                .world
+                .entity_mut(caster)
+                .insert(bevy_camera::visibility::VisibilityRange {
+                    start_margin: 0.0..0.0,
+                    end_margin: end,
+                    use_aabb: false,
+                });
+            for _ in 0..8 {
+                scene.frame();
+            }
+            scene.set_camera(Transform::from_xyz(3.0, 2.0, 4.0));
+            refreshed(&scene.frame())
+        };
+        // An abrupt end at 62 m: the caster's shadow is gone at once.
+        let abrupt = run(62.0..62.0);
+        assert!(abrupt[3], "{abrupt:?}");
+        // A fade from 62 to 72 m starts fully dithered in: nothing to redraw yet.
+        assert_eq!(run(62.0..72.0), [true, false, false, false]);
     }
 
     #[test]
