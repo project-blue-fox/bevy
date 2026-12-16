@@ -1,6 +1,7 @@
 //! Render high-poly 3d meshes using an efficient GPU-driven method. See [`MeshletPlugin`] and [`MeshletMesh`] for details.
 
 mod asset;
+mod capacity;
 #[cfg(feature = "meshlet_processor")]
 mod from_mesh;
 mod instance_manager;
@@ -24,6 +25,7 @@ pub(crate) use self::{
 pub use self::asset::{
     MeshletMesh, MeshletMeshLoader, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
+pub use self::capacity::{MeshletCapacity, MeshletCapacityReport};
 #[cfg(feature = "meshlet_processor")]
 pub use self::from_mesh::{
     MeshToMeshletMeshConversionError, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
@@ -64,14 +66,14 @@ use bevy_ecs::{
     entity::Entity,
     query::{Has, With, Without},
     reflect::ReflectComponent,
-    schedule::IntoScheduleConfigs,
+    schedule::{common_conditions::resource_exists, IntoScheduleConfigs},
     system::{Commands, Query, Res},
     template::FromTemplate,
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
-    renderer::RenderDevice,
+    renderer::{RenderDevice, RenderGraph, RenderGraphSystems},
     settings::WgpuFeatures,
     view::{prepare_view_targets, Msaa},
     ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
@@ -161,8 +163,10 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "remap_1d_to_2d_dispatch.wesl");
         embedded_asset!(app, "fill_counts.wesl");
 
+        let capacity_report = MeshletCapacityReport::default();
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
+            .insert_resource(capacity_report.clone())
             .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
             .add_systems(
                 bevy_app::PostUpdate,
@@ -192,6 +196,16 @@ impl Plugin for MeshletPlugin {
 
         render_app
             .insert_resource(InstanceManager::new())
+            .insert_resource(capacity_report)
+            .add_systems(
+                RenderGraph,
+                (
+                    capacity::copy_meshlet_capacity_stats
+                        .after(RenderGraphSystems::Render)
+                        .before(RenderGraphSystems::Submit),
+                    capacity::map_meshlet_capacity_stats.in_set(RenderGraphSystems::Finish),
+                ),
+            )
             .add_systems(
                 RenderStartup,
                 (
@@ -212,6 +226,9 @@ impl Plugin for MeshletPlugin {
                         .after(prepare_view_targets)
                         .in_set(RenderSystems::PrepareViews),
                     prepare_meshlet_per_frame_resources.in_set(RenderSystems::PrepareResources),
+                    capacity::prepare_meshlet_capacity_stats
+                        .in_set(RenderSystems::PrepareResources)
+                        .run_if(resource_exists::<ResourceManager>),
                     prepare_meshlet_view_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
                     prepare_material_meshlet_meshes_main_opaque_pass

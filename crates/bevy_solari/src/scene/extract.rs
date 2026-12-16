@@ -64,7 +64,10 @@ pub fn extract_raytracing_scene_structural(
 /// detection like any other change.
 pub fn extract_raytracing_stand_ins(
     changed: Extract<
-        Query<(RenderEntity, &RaytracingStandIn), (Changed<RaytracingStandIn>, With<RaytracingMesh3d>)>,
+        Query<
+            (RenderEntity, &RaytracingStandIn),
+            (Changed<RaytracingStandIn>, With<RaytracingMesh3d>),
+        >,
     >,
     mut removed: Extract<RemovedComponents<RaytracingStandIn>>,
     render_entities: Extract<Query<RenderEntity, With<RaytracingMesh3d>>>,

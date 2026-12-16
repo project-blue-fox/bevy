@@ -17,6 +17,11 @@ import package::meshlet::bindings::{
     meshlet_second_pass_bvh_count,
     meshlet_second_pass_bvh_dispatch,
     meshlet_second_pass_bvh_queue,
+    queue_write_fits,
+    CAPACITY_BVH_FRONT,
+    CAPACITY_BVH_BACK,
+    CAPACITY_CLUSTER_CULL_FRONT,
+    CAPACITY_CLUSTER_CULL_BACK,
 };
 import package::meshlet::cull_shared::{
     lod_error_is_imperceptible,
@@ -33,6 +38,9 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let subnode = dispatch_id & 7u;
     if node >= meshlet_bvh_cull_count_read { return; }
 
+    // A count past the queue's capacity (its writes were refused) reads nothing; from the back the
+    // index wraps around.
+    if node > constants.rightmost_slot { return; }
     node = select(node, constants.rightmost_slot - node, constants.read_from_front == 0u);
     let instanced_offset = meshlet_bvh_cull_queue[node];
     let instance_id = instanced_offset.instance_id;
@@ -60,16 +68,22 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         @if(MESHLET_FIRST_CULLING_PASS)
         if child_count == 255u {
             let id = atomicAdd(&meshlet_second_pass_bvh_count, 1u);
-            meshlet_second_pass_bvh_queue[id] = value;
+            if queue_write_fits(id < arrayLength(&meshlet_second_pass_bvh_queue), CAPACITY_BVH_FRONT, id + 1u) {
+                meshlet_second_pass_bvh_queue[id] = value;
+            }
             if ((id & 15u) == 0u) {
                 atomicAdd(&meshlet_second_pass_bvh_dispatch.x, 1u);
             }
         } else {
             let base = atomicAdd(&meshlet_meshlet_cull_count_late, child_count);
-            let start = constants.rightmost_slot - base;
-            for (var i = start; i > start - child_count; i--) {
-                meshlet_meshlet_cull_queue[i] = value;
-                value.offset += 1u;
+            // From the back: slots rightmost_slot - base down to rightmost_slot - base - child_count + 1.
+            if queue_write_fits(base + child_count <= constants.rightmost_slot + 1u, CAPACITY_CLUSTER_CULL_BACK, base + child_count) {
+                let start = constants.rightmost_slot - base;
+                // Counted down from `start`; `start - child_count` wraps around for the last slot.
+                for (var k = 0u; k < child_count; k++) {
+                    meshlet_meshlet_cull_queue[start - k] = value;
+                    value.offset += 1u;
+                }
             }
             let req = (base + child_count + 127u) >> 7u;
             atomicMax(&meshlet_meshlet_cull_dispatch_late.x, req);
@@ -81,7 +95,10 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     if child_count == 255u {
         let id = atomicAdd(&meshlet_bvh_cull_count_write, 1u);
         let index = select(constants.rightmost_slot - id, id, constants.read_from_front == 0u);
-        meshlet_bvh_cull_queue[index] = value;
+        let side = select(CAPACITY_BVH_BACK, CAPACITY_BVH_FRONT, constants.read_from_front == 0u);
+        if queue_write_fits(id <= constants.rightmost_slot, side, id + 1u) {
+            meshlet_bvh_cull_queue[index] = value;
+        }
         if ((id & 15u) == 0u) {
             atomicAdd(&meshlet_bvh_cull_dispatch.x, 1u);
         }
@@ -89,18 +106,23 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 @if(MESHLET_FIRST_CULLING_PASS) {
         let base = atomicAdd(&meshlet_meshlet_cull_count_early, child_count);
         let end = base + child_count;
-        for (var i = base; i < end; i++) {
-            meshlet_meshlet_cull_queue[i] = value;
-            value.offset += 1u;
+        if queue_write_fits(end <= constants.rightmost_slot + 1u, CAPACITY_CLUSTER_CULL_FRONT, end) {
+            for (var i = base; i < end; i++) {
+                meshlet_meshlet_cull_queue[i] = value;
+                value.offset += 1u;
+            }
         }
         let req = (end + 127u) >> 7u;
         atomicMax(&meshlet_meshlet_cull_dispatch_early.x, req);
 } @else {
         let base = atomicAdd(&meshlet_meshlet_cull_count_late, child_count);
-        let start = constants.rightmost_slot - base;
-        for (var i = start; i > start - child_count; i--) {
-            meshlet_meshlet_cull_queue[i] = value;
-            value.offset += 1u;
+        if queue_write_fits(base + child_count <= constants.rightmost_slot + 1u, CAPACITY_CLUSTER_CULL_BACK, base + child_count) {
+            let start = constants.rightmost_slot - base;
+            // Counted down from `start`; `start - child_count` wraps around for the last slot.
+            for (var k = 0u; k < child_count; k++) {
+                meshlet_meshlet_cull_queue[start - k] = value;
+                value.offset += 1u;
+            }
         }
         let req = (base + child_count + 127u) >> 7u;
         atomicMax(&meshlet_meshlet_cull_dispatch_late.x, req);

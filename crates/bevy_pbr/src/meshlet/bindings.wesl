@@ -117,6 +117,42 @@ var<immediate> constants: Constants;
 @group(0) @binding(11) var<storage, read> meshlet_second_pass_instance_candidates: array<u32>;
 }
 
+// Capacity statistics of the culling queues, see `MeshletCapacity` (the last binding of each culling pass).
+@if(MESHLET_INSTANCE_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@if(MESHLET_INSTANCE_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
+@group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@if(MESHLET_BVH_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
+@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@if(MESHLET_BVH_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
+@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@if(MESHLET_CLUSTER_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
+@group(0) @binding(11) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+
+// Indices into `meshlet_capacity_stats` (keep in step with `MeshletCapacity::from_stats`).
+const CAPACITY_REFUSED_WRITES = 0u;
+const CAPACITY_INSTANCE_CANDIDATES = 1u;
+const CAPACITY_BVH_FRONT = 2u;
+const CAPACITY_BVH_BACK = 3u;
+const CAPACITY_CLUSTER_CULL_FRONT = 4u;
+const CAPACITY_CLUSTER_CULL_BACK = 5u;
+const CAPACITY_RASTER_FRONT = 6u;
+const CAPACITY_RASTER_BACK = 7u;
+
+// Whether a queue write at a slot fits: `needed` slots of the queue in use from `stat`'s end. A write
+// that does not fit is counted and must be skipped; Bevy's shaders run without bounds checks, so it
+// would land in whatever buffer follows the queue.
+@if(MESHLET_INSTANCE_CULLING_PASS || MESHLET_BVH_CULLING_PASS || MESHLET_CLUSTER_CULLING_PASS)
+fn queue_write_fits(fits: bool, stat: u32, needed: u32) -> bool {
+    atomicMax(&meshlet_capacity_stats[stat], needed);
+    if !fits {
+        atomicAdd(&meshlet_capacity_stats[CAPACITY_REFUSED_WRITES], 1u);
+    }
+    return fits;
+}
+
 @if(MESHLET_BVH_CULLING_PASS)
 struct Constants { read_from_front: u32, rightmost_slot: u32 }
 @if(MESHLET_BVH_CULLING_PASS) {

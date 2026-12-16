@@ -43,6 +43,9 @@ fn rasterize_cluster(
 }
 
     let cluster_id = workgroup_id_1d + meshlet_previous_raster_counts[0];
+    // Clusters past the buffer's capacity were not written (`queue_write_fits`); the whole workgroup
+    // leaves together.
+    if cluster_id >= arrayLength(&meshlet_raster_clusters) { return; }
     let instanced_offset = meshlet_raster_clusters[cluster_id];
     var meshlet = meshlets[instanced_offset.offset];
 

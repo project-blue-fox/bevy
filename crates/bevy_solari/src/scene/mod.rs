@@ -32,8 +32,8 @@ use blas::{compact_raytracing_blas, delete_raytracing_blas, prepare_raytracing_b
 use extract::{
     extract_raytracing_environment_map_light, extract_raytracing_material_assets,
     extract_raytracing_scene_meshes_and_materials, extract_raytracing_scene_structural,
-    extract_raytracing_stand_ins,
-    extract_raytracing_scene_transforms, ExtractedEnvironmentMapLight, StandardMaterialAssets,
+    extract_raytracing_scene_transforms, extract_raytracing_stand_ins,
+    ExtractedEnvironmentMapLight, StandardMaterialAssets,
 };
 use tracing::warn;
 

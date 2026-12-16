@@ -1,0 +1,227 @@
+//! Capacity statistics of the meshlet culling queues.
+//!
+//! The culling shaders append to queues at indices taken from atomic counters. Every such write
+//! checks its slot against the queue's capacity (`queue_write_fits` in `bindings.wesl`): a write
+//! that does not fit is skipped and counted instead of landing in whatever buffer follows the queue
+//! (Bevy's shaders run without bounds checks). The shaders also record how many slots of each queue
+//! were needed. The numbers are read back one or more frames late and published as
+//! [`MeshletCapacity`] through [`MeshletCapacityReport`], which the main world can read.
+
+use alloc::sync::Arc;
+use bevy_ecs::{
+    resource::Resource,
+    system::{Res, ResMut},
+};
+use bevy_platform::sync::Mutex;
+use bevy_reflect::Reflect;
+use bevy_render::{
+    render_resource::{Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, MapMode},
+    renderer::{PendingCommandBuffers, RenderDevice, RenderQueue},
+};
+use core::sync::atomic::{AtomicU8, Ordering};
+use tracing::warn;
+
+use super::resource_manager::ResourceManager;
+
+/// Number of statistics the shaders write (see the `CAPACITY_*` constants in `bindings.wesl`).
+const STATS: usize = 8;
+const STATS_SIZE: u64 = (STATS * size_of::<u32>()) as u64;
+
+/// How much of each meshlet culling queue the busiest view of a frame needed, against its capacity.
+///
+/// The queues that hold clusters have [`MeshletPlugin::cluster_buffer_slots`](super::MeshletPlugin)
+/// slots each and are filled from both ends; a sum over that capacity means the two ends met. When
+/// [`Self::refused_writes`] is not zero, some clusters or instances were not drawn that frame: raise
+/// `cluster_buffer_slots`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub struct MeshletCapacity {
+    /// Slots of each cluster queue (`MeshletPlugin::cluster_buffer_slots`).
+    pub cluster_slots: u32,
+    /// Slots of the second-pass instance candidate queue (one per instance in the scene).
+    pub instance_candidate_slots: u32,
+    /// Instances queued for the second culling pass.
+    pub instance_candidates: u32,
+    /// BVH nodes queued at once, both ends of the queue together.
+    pub bvh_nodes: u32,
+    /// Clusters queued for culling, early and late together.
+    pub cluster_candidates: u32,
+    /// Clusters queued for rasterization, software and hardware together.
+    pub raster_clusters: u32,
+    /// Queue writes skipped because they did not fit.
+    pub refused_writes: u32,
+}
+
+impl MeshletCapacity {
+    fn from_stats(stats: &[u32; STATS], cluster_slots: u32, instance_candidate_slots: u32) -> Self {
+        Self {
+            cluster_slots,
+            instance_candidate_slots,
+            instance_candidates: stats[1],
+            bvh_nodes: stats[2].saturating_add(stats[3]),
+            cluster_candidates: stats[4].saturating_add(stats[5]),
+            raster_clusters: stats[6].saturating_add(stats[7]),
+            refused_writes: stats[0],
+        }
+    }
+
+    /// Whether a queue ran out of slots, or both ends of a cluster queue met.
+    pub fn exceeded(&self) -> bool {
+        self.refused_writes > 0
+            || self.instance_candidates > self.instance_candidate_slots
+            || [
+                self.bvh_nodes,
+                self.cluster_candidates,
+                self.raster_clusters,
+            ]
+            .iter()
+            .any(|&n| n > self.cluster_slots)
+    }
+}
+
+/// The last [`MeshletCapacity`] read back from the GPU, shared between the main and the render world
+/// (`None` until the first readback). `MeshletPlugin` inserts it into both.
+#[derive(Resource, Clone, Default)]
+pub struct MeshletCapacityReport(Arc<Mutex<Option<MeshletCapacity>>>);
+
+impl MeshletCapacityReport {
+    /// The numbers of the last frame read back.
+    pub fn get(&self) -> Option<MeshletCapacity> {
+        *self.0.lock().unwrap()
+    }
+
+    fn set(&self, capacity: MeshletCapacity) {
+        *self.0.lock().unwrap() = Some(capacity);
+    }
+}
+
+const IDLE: u8 = 0;
+const COPIED: u8 = 1;
+const MAPPING: u8 = 2;
+const MAPPED: u8 = 3;
+
+/// The statistics buffer the culling shaders write, and its readback.
+pub(crate) struct CapacityStats {
+    pub(crate) stats: Buffer,
+    readback: Buffer,
+    state: Arc<AtomicU8>,
+}
+
+impl CapacityStats {
+    pub(crate) fn new(render_device: &RenderDevice) -> Self {
+        Self {
+            stats: render_device.create_buffer(&BufferDescriptor {
+                label: Some("meshlet_capacity_stats"),
+                size: STATS_SIZE,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            readback: render_device.create_buffer(&BufferDescriptor {
+                label: Some("meshlet_capacity_stats_readback"),
+                size: STATS_SIZE,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            state: Arc::new(AtomicU8::new(IDLE)),
+        }
+    }
+}
+
+/// Publishes a finished readback and zeroes the statistics for this frame's culling passes.
+pub(crate) fn prepare_meshlet_capacity_stats(
+    mut resource_manager: ResMut<ResourceManager>,
+    report: Res<MeshletCapacityReport>,
+    render_queue: Res<RenderQueue>,
+) {
+    let cluster_slots = resource_manager.cull_queue_rightmost_slot() + 1;
+    let instance_candidate_slots = resource_manager.second_pass_candidate_slots();
+    let capacity = &mut resource_manager.capacity;
+    if capacity.state.load(Ordering::Acquire) == MAPPED {
+        let stats: Option<[u32; STATS]> = capacity
+            .readback
+            .slice(..)
+            .get_mapped_range()
+            .ok()
+            .map(|view| bytemuck::pod_read_unaligned(&view[..STATS_SIZE as usize]));
+        capacity.readback.unmap();
+        capacity.state.store(IDLE, Ordering::Release);
+        let Some(stats) = stats else {
+            render_queue.write_buffer(&capacity.stats, 0, &[0; STATS_SIZE as usize]);
+            return;
+        };
+        report.set(MeshletCapacity::from_stats(
+            &stats,
+            cluster_slots,
+            instance_candidate_slots,
+        ));
+    }
+    render_queue.write_buffer(&capacity.stats, 0, &[0; STATS_SIZE as usize]);
+}
+
+/// After this frame's passes: copies the statistics to the readback buffer, unless it is still busy.
+pub(crate) fn copy_meshlet_capacity_stats(
+    resource_manager: Option<Res<ResourceManager>>,
+    render_device: Res<RenderDevice>,
+    mut pending: ResMut<PendingCommandBuffers>,
+) {
+    let Some(resource_manager) = resource_manager else {
+        return;
+    };
+    let capacity = &resource_manager.capacity;
+    if capacity
+        .state
+        .compare_exchange(IDLE, COPIED, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("meshlet_capacity_stats_copy"),
+    });
+    encoder.copy_buffer_to_buffer(&capacity.stats, 0, &capacity.readback, 0, STATS_SIZE);
+    pending.push_encoder(encoder, "meshlet_capacity_stats_copy");
+}
+
+/// After submission: maps the copied statistics; `prepare_meshlet_capacity_stats` reads them once mapped.
+pub(crate) fn map_meshlet_capacity_stats(resource_manager: Option<Res<ResourceManager>>) {
+    let Some(resource_manager) = resource_manager else {
+        return;
+    };
+    let capacity = &resource_manager.capacity;
+    if capacity
+        .state
+        .compare_exchange(COPIED, MAPPING, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let state = capacity.state.clone();
+    capacity
+        .readback
+        .slice(..)
+        .map_async(MapMode::Read, move |result| match result {
+            Ok(()) => state.store(MAPPED, Ordering::Release),
+            Err(error) => {
+                warn!("Failed to read back the meshlet capacity statistics: {error}");
+                state.store(IDLE, Ordering::Release);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_ends_of_a_queue_add_up() {
+        let stats = [0, 10, 300, 200, 700, 400, 50, 60];
+        let numbers = MeshletCapacity::from_stats(&stats, 1024, 64);
+        assert_eq!(numbers.bvh_nodes, 500);
+        assert_eq!(numbers.cluster_candidates, 1100);
+        assert_eq!(numbers.raster_clusters, 110);
+        assert!(numbers.exceeded(), "the cluster cull queue's ends met");
+        let fine = MeshletCapacity::from_stats(&[0, 10, 1, 1, 1, 1, 1, 1], 1024, 64);
+        assert!(!fine.exceeded());
+        let refused = MeshletCapacity::from_stats(&[3, 0, 0, 0, 0, 0, 0, 0], 1024, 64);
+        assert!(refused.exceeded());
+    }
+}

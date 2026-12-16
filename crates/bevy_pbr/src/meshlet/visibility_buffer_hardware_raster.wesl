@@ -28,6 +28,8 @@ struct VertexOutput {
 @vertex
 fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let cluster_in_draw = meshlet_previous_raster_counts[1] + instance_index;
+    // Clusters past the buffer's capacity were not written (`queue_write_fits`).
+    if cluster_in_draw > meshlet_raster_cluster_rightmost_slot { return dummy_vertex(); }
     let cluster_id = meshlet_raster_cluster_rightmost_slot - cluster_in_draw;
     let instanced_offset = meshlet_raster_clusters[cluster_id];
     var meshlet = meshlets[instanced_offset.offset];

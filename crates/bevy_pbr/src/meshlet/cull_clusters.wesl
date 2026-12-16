@@ -14,6 +14,10 @@ import package::meshlet::bindings::{
     meshlet_meshlet_cull_count_write,
     meshlet_meshlet_cull_dispatch,
     meshlet_meshlet_cull_queue,
+    queue_write_fits,
+    CAPACITY_CLUSTER_CULL_BACK,
+    CAPACITY_RASTER_FRONT,
+    CAPACITY_RASTER_BACK,
 };
 import package::meshlet::cull_shared::{
     ScreenAabb,
@@ -28,6 +32,8 @@ import bevy_render::maths::affine3_to_square;
 @workgroup_size(128, 1, 1) // 1 cluster per thread
 fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     if global_invocation_id.x >= meshlet_meshlet_cull_count_read { return; }
+    // A count past the queue's capacity (its writes were refused) reads nothing.
+    if global_invocation_id.x > constants.rightmost_slot { return; }
 
     @if(MESHLET_FIRST_CULLING_PASS)
     let meshlet_id = global_invocation_id.x;
@@ -51,7 +57,9 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
 @if(MESHLET_FIRST_CULLING_PASS) {
         let id = atomicAdd(&meshlet_meshlet_cull_count_write, 1u);
         let value = InstancedOffset(instance_id, instanced_offset.offset);
-        meshlet_meshlet_cull_queue[constants.rightmost_slot - id] = value;
+        if queue_write_fits(id <= constants.rightmost_slot, CAPACITY_CLUSTER_CULL_BACK, id + 1u) {
+            meshlet_meshlet_cull_queue[constants.rightmost_slot - id] = value;
+        }
         if ((id & 127u) == 0) {
             atomicAdd(&meshlet_meshlet_cull_dispatch.x, 1u);
         }
@@ -78,15 +86,20 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
     }
 
     var buffer_slot: u32;
+    var fits: bool;
     if sw_raster {
         // Append this cluster to the list for software rasterization
         buffer_slot = atomicAdd(&meshlet_software_raster_indirect_args.x, 1u);
         buffer_slot += meshlet_previous_raster_counts[0];
+        fits = queue_write_fits(buffer_slot <= constants.rightmost_slot, CAPACITY_RASTER_FRONT, buffer_slot + 1u);
     } else {
         // Append this cluster to the list for hardware rasterization
         buffer_slot = atomicAdd(&meshlet_hardware_raster_indirect_args.instance_count, 1u);
         buffer_slot += meshlet_previous_raster_counts[1];
+        fits = queue_write_fits(buffer_slot <= constants.rightmost_slot, CAPACITY_RASTER_BACK, buffer_slot + 1u);
         buffer_slot = constants.rightmost_slot - buffer_slot;
     }
-    meshlet_raster_clusters[buffer_slot] = InstancedOffset(instance_id, instanced_offset.offset);
+    if fits {
+        meshlet_raster_clusters[buffer_slot] = InstancedOffset(instance_id, instanced_offset.offset);
+    }
 }

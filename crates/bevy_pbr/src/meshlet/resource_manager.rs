@@ -43,6 +43,8 @@ pub struct ResourceManager {
 
     /// Second pass instance candidates
     second_pass_candidates: Option<Buffer>,
+    /// How much of each culling queue was needed, written by the culling shaders
+    pub(crate) capacity: super::capacity::CapacityStats,
     /// Sampler for a depth pyramid
     depth_pyramid_sampler: Sampler,
     /// Dummy texture view for binding depth pyramids with less than the maximum amount of mips
@@ -73,6 +75,18 @@ pub struct ResourceManager {
 }
 
 impl ResourceManager {
+    /// Rightmost slot index of the cluster queues (their capacity minus one).
+    pub(crate) fn cull_queue_rightmost_slot(&self) -> u32 {
+        self.cull_queue_rightmost_slot
+    }
+
+    /// Slots of the second-pass instance candidate queue.
+    pub(crate) fn second_pass_candidate_slots(&self) -> u32 {
+        self.second_pass_candidates
+            .as_ref()
+            .map_or(0, |b| (b.size() / size_of::<u32>() as u64) as u32)
+    }
+
     pub fn new(cluster_buffer_slots: u32, render_device: &RenderDevice) -> Self {
         let needs_dispatch_remap =
             cluster_buffer_slots > render_device.limits().max_compute_workgroups_per_dimension;
@@ -123,6 +137,7 @@ impl ResourceManager {
             cull_queue_rightmost_slot: cluster_buffer_slots - 1,
 
             second_pass_candidates: None,
+            capacity: super::capacity::CapacityStats::new(render_device),
             depth_pyramid_sampler: render_device.create_sampler(&SamplerDescriptor {
                 label: Some("meshlet_depth_pyramid_sampler"),
                 ..SamplerDescriptor::default()
@@ -168,6 +183,8 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
+                        // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
                     ),
                 ),
             ),
@@ -188,6 +205,8 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
                     ),
                 ),
             ),
@@ -213,6 +232,8 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
+                        // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
                     ),
                 ),
             ),
@@ -235,6 +256,8 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
+                        // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
                     ),
                 ),
             ),
@@ -256,6 +279,8 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
+                        // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
                     ),
                 ),
             ),
@@ -275,6 +300,8 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
                     ),
                 ),
             ),
@@ -879,6 +906,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 view_resources.second_pass_count.as_entire_binding(),
                 view_resources.second_pass_dispatch.as_entire_binding(),
                 view_resources.second_pass_candidates.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 
@@ -903,6 +931,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 view_resources.second_bvh_cull_queue.as_entire_binding(),
                 view_resources.second_pass_count.as_entire_binding(),
                 view_resources.second_pass_candidates.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 
@@ -940,6 +969,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     .second_bvh_cull_dispatch_front
                     .as_entire_binding(),
                 view_resources.second_bvh_cull_queue.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 
@@ -977,6 +1007,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     .second_bvh_cull_dispatch_front
                     .as_entire_binding(),
                 view_resources.second_bvh_cull_queue.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 
@@ -1009,6 +1040,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     .back_meshlet_cull_dispatch
                     .as_entire_binding(),
                 view_resources.meshlet_cull_queue.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 
@@ -1041,6 +1073,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     .back_meshlet_cull_dispatch
                     .as_entire_binding(),
                 view_resources.meshlet_cull_queue.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 
@@ -1072,6 +1105,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     .back_meshlet_cull_dispatch
                     .as_entire_binding(),
                 view_resources.meshlet_cull_queue.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 
@@ -1099,6 +1133,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     .as_entire_binding(),
                 view_resources.back_meshlet_cull_count.as_entire_binding(),
                 view_resources.meshlet_cull_queue.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
 

@@ -10,6 +10,9 @@ import package::meshlet::bindings::{
     meshlet_second_pass_instance_count,
     meshlet_second_pass_instance_dispatch,
     meshlet_second_pass_instance_candidates,
+    queue_write_fits,
+    CAPACITY_INSTANCE_CANDIDATES,
+    CAPACITY_BVH_FRONT,
 };
 import package::meshlet::cull_shared::{
     aabb_in_frustum,
@@ -43,6 +46,8 @@ fn cull_instances(@builtin(global_invocation_id) global_invocation_id: vec3<u32>
     // Calculate the instance ID for this thread
     let dispatch_id = global_invocation_id.x;
     if dispatch_id >= instance_count() { return; }
+    @if(!MESHLET_FIRST_CULLING_PASS)
+    if dispatch_id >= arrayLength(&meshlet_second_pass_instance_candidates) { return; }
 
     let instance_id = map_instance_id(dispatch_id);
     let aabb = meshlet_instance_aabbs[instance_id];
@@ -56,7 +61,9 @@ fn cull_instances(@builtin(global_invocation_id) global_invocation_id: vec3<u32>
     if should_occlusion_cull_aabb(aabb, instance_id) {
 @if(MESHLET_FIRST_CULLING_PASS) {
         let id = atomicAdd(&meshlet_second_pass_instance_count, 1u);
-        meshlet_second_pass_instance_candidates[id] = instance_id;
+        if queue_write_fits(id < arrayLength(&meshlet_second_pass_instance_candidates), CAPACITY_INSTANCE_CANDIDATES, id + 1u) {
+            meshlet_second_pass_instance_candidates[id] = instance_id;
+        }
         if ((id & 127u) == 0u) {
             atomicAdd(&meshlet_second_pass_instance_dispatch.x, 1u);
         }
@@ -67,7 +74,9 @@ fn cull_instances(@builtin(global_invocation_id) global_invocation_id: vec3<u32>
     // If we pass, push the instance's root node to BVH cull
     let root_node = meshlet_instance_bvh_root_nodes[instance_id];
     let id = atomicAdd(&meshlet_bvh_cull_count_write, 1u);
-    meshlet_bvh_cull_queue[id] = InstancedOffset(instance_id, root_node);
+    if queue_write_fits(id < arrayLength(&meshlet_bvh_cull_queue), CAPACITY_BVH_FRONT, id + 1u) {
+        meshlet_bvh_cull_queue[id] = InstancedOffset(instance_id, root_node);
+    }
     if ((id & 15u) == 0u) {
         atomicAdd(&meshlet_bvh_cull_dispatch.x, 1u);
     }
