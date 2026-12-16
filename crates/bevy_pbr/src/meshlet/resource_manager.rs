@@ -1,7 +1,7 @@
 use super::{
     instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager, NoMeshletRendering,
 };
-use crate::{LightEntity, ShadowView, ViewLightEntities};
+use crate::{CachedShadowView, LightEntity, ShadowView, ViewLightEntities};
 use bevy_camera::{visibility::RenderLayers, Camera3d};
 use bevy_core_pipeline::{
     mip_generation::experimental::depth::{self, ViewDepthPyramid},
@@ -10,7 +10,7 @@ use bevy_core_pipeline::{
 use bevy_ecs::{
     component::Component,
     entity::{Entity, EntityHashMap, EntityHashSet},
-    query::{AnyOf, With, Without},
+    query::{AnyOf, Has, With, Without},
     resource::Resource,
     system::{Commands, Query, Res, ResMut},
 };
@@ -538,6 +538,7 @@ pub fn prepare_meshlet_per_frame_resources(
             Option<&RenderLayers>,
             AnyOf<(&Camera3d, &ShadowView)>,
             Option<&LightEntity>,
+            Has<CachedShadowView>,
         ),
         Without<NoMeshletRendering>,
     >,
@@ -589,10 +590,18 @@ pub fn prepare_meshlet_per_frame_resources(
         .flat_map(|lights| lights.lights.iter().copied())
         .collect();
 
-    for (view_entity, view, render_layers, (_, shadow_view), light_entity) in &views {
+    for (view_entity, view, render_layers, (_, shadow_view), light_entity, cached) in &views {
         if matches!(light_entity, Some(LightEntity::Directional { .. }))
             && !meshlet_cascades.contains(&view_entity)
         {
+            continue;
+        }
+        // A cascade whose map is kept from an earlier frame is not rasterized: drop last frame's
+        // per-frame resources, and keep its previous depth pyramid for when it is drawn again.
+        if cached {
+            commands
+                .entity(view_entity)
+                .remove::<(MeshletViewResources, MeshletViewBindGroups)>();
             continue;
         }
         let not_shadow_view = shadow_view.is_none();

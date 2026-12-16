@@ -2,7 +2,7 @@ use super::{
     pipelines::MeshletPipelines,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
 };
-use crate::{LightEntity, ShadowView, ViewLightEntities};
+use crate::{CachedShadowView, LightEntity, ShadowView, ViewLightEntities};
 use bevy_color::LinearRgba;
 use bevy_core_pipeline::prepass::PreviousViewUniformOffset;
 use bevy_ecs::prelude::*;
@@ -29,15 +29,18 @@ pub fn meshlet_visibility_buffer_raster(
         &MeshletViewResources,
         Option<&ViewLightEntities>,
     )>,
-    view_light_query: Query<(
-        Entity,
-        &ShadowView,
-        &LightEntity,
-        &ViewUniformOffset,
-        &PreviousViewUniformOffset,
-        &MeshletViewBindGroups,
-        &MeshletViewResources,
-    )>,
+    view_light_query: Query<
+        (
+            Entity,
+            &ShadowView,
+            &LightEntity,
+            &ViewUniformOffset,
+            &PreviousViewUniformOffset,
+            &MeshletViewBindGroups,
+            &MeshletViewResources,
+        ),
+        Without<CachedShadowView>,
+    >,
     resource_manager: Res<ResourceManager>,
     mut ctx: RenderContext,
 ) {

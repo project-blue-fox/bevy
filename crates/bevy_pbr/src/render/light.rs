@@ -1000,6 +1000,55 @@ pub struct ShadowView {
     pub pass_name: String,
 }
 
+/// Marks a directional light cascade's shadow view whose map is kept from an earlier frame (see
+/// [`bevy_light::StaggeredCascades`]). The view keeps its phases and queues, but nothing draws into
+/// its layer this frame.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct CachedShadowView;
+
+/// What a layer of the directional shadow map texture holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShadowLayerContent {
+    view: RetainedViewEntity,
+    clip_from_world: Mat4,
+}
+
+/// Remembers which cascade was last drawn into each directional shadow map layer, so that a
+/// cascade that is not refreshed this frame is only skipped while its layer still holds it.
+#[derive(Default)]
+pub struct DirectionalShadowLayers {
+    texture: Option<TextureId>,
+    layers: Vec<Option<ShadowLayerContent>>,
+}
+
+impl DirectionalShadowLayers {
+    /// Starts a frame: forgets everything when the texture changed, and the layers from
+    /// `cascade_layers` on, which spot lights draw into.
+    fn begin_frame(&mut self, texture: TextureId, cascade_layers: usize) {
+        if self.texture != Some(texture) {
+            self.texture = Some(texture);
+            self.layers.clear();
+        }
+        self.layers.resize(cascade_layers, None);
+    }
+
+    /// Whether `cascade` must be drawn into `layer` for `view`; records it if so.
+    fn needs_draw(&mut self, layer: usize, view: RetainedViewEntity, cascade: &Cascade) -> bool {
+        let content = Some(ShadowLayerContent {
+            view,
+            clip_from_world: cascade.clip_from_world,
+        });
+        let Some(slot) = self.layers.get_mut(layer) else {
+            return true;
+        };
+        let draw = cascade.refresh || *slot != content;
+        if draw {
+            *slot = content;
+        }
+        draw
+    }
+}
+
 #[derive(Component)]
 pub struct ViewShadowBindings {
     pub point_light_depth_texture: Texture,
@@ -1075,11 +1124,13 @@ pub fn prepare_lights(
         mut max_rect_lights_warning_emitted,
         mut max_cascades_per_light_warning_emitted,
         mut live_shadow_mapping_lights,
+        mut directional_shadow_layers,
     ): (
         Local<bool>,
         Local<bool>,
         Local<bool>,
         Local<HashSet<RetainedViewEntity>>,
+        Local<DirectionalShadowLayers>,
     ),
     (
         mut point_lights,
@@ -1573,6 +1624,11 @@ pub fn prepare_lights(
                 array_layer_count: None,
             });
 
+    directional_shadow_layers.begin_frame(
+        directional_light_depth_texture.texture.id(),
+        num_directional_cascades_enabled,
+    );
+
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
     // TODO: this should select lights based on relevance to the view instead of the first ones that show up in a query
@@ -1980,6 +2036,18 @@ pub fn prepare_lights(
                     None,
                 );
 
+                let retained_view_entity = RetainedViewEntity::new(
+                    *light_main_entity,
+                    Some(camera_main_entity.into()),
+                    cascade_index as u32,
+                );
+                // A cascade that is not refreshed keeps its map while its layer still holds it.
+                let cached = !directional_shadow_layers.needs_draw(
+                    directional_depth_texture_array_index as usize,
+                    retained_view_entity,
+                    cascade,
+                );
+
                 directional_depth_texture_array_index += 1;
 
                 let mut frustum = *frustum;
@@ -1988,12 +2056,6 @@ pub fn prepare_lights(
                     frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX]
                         .normal()
                         .extend(f32::INFINITY),
-                );
-
-                let retained_view_entity = RetainedViewEntity::new(
-                    *light_main_entity,
-                    Some(camera_main_entity.into()),
-                    cascade_index as u32,
                 );
 
                 commands.entity(view_light_entity).insert((
@@ -2029,6 +2091,13 @@ pub fn prepare_lights(
                 if !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling) {
                     commands.entity(view_light_entity).insert(NoIndirectDrawing);
                 }
+                if cached {
+                    commands.entity(view_light_entity).insert(CachedShadowView);
+                } else {
+                    commands
+                        .entity(view_light_entity)
+                        .remove::<CachedShadowView>();
+                }
 
                 view_lights.push(view_light_entity);
 
@@ -2041,7 +2110,10 @@ pub fn prepare_lights(
                             depth_texture_size: directional_light_shadow_map.size as u32,
                         },
                     ));
-                    view_occlusion_culling_lights.push(view_light_entity);
+                    // A kept map was not drawn, so there is no new depth to build a pyramid from.
+                    if !cached {
+                        view_occlusion_culling_lights.push(view_light_entity);
+                    }
                 }
 
                 // Subsequent views with the same light entity will **NOT** reuse the same shadow map
@@ -2946,14 +3018,17 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
 pub fn per_view_shadow_pass<const IS_LATE: bool>(
     world: &World,
     view: ViewQuery<&ViewLightEntities>,
-    view_light_query: Query<(
-        &ShadowView,
-        &ExtractedView,
-        Has<OcclusionCulling>,
-        Has<PreprocessBindGroups>,
-        Has<SkipGpuPreprocess>,
-        Has<NoIndirectDrawing>,
-    )>,
+    view_light_query: Query<
+        (
+            &ShadowView,
+            &ExtractedView,
+            Has<OcclusionCulling>,
+            Has<PreprocessBindGroups>,
+            Has<SkipGpuPreprocess>,
+            Has<NoIndirectDrawing>,
+        ),
+        Without<CachedShadowView>,
+    >,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
@@ -3160,5 +3235,66 @@ pub fn extract_shadow_lod_origin(
             render_shadow_lod_origin.0 = global_transform.translation();
         }
         None => render_shadow_lod_origin.0 = Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::entity::Entity;
+
+    fn view(light: u32, camera: u32, cascade: u32) -> RetainedViewEntity {
+        RetainedViewEntity::new(
+            MainEntity::from(Entity::from_raw_u32(light).unwrap()),
+            Some(MainEntity::from(Entity::from_raw_u32(camera).unwrap())),
+            cascade,
+        )
+    }
+
+    fn cascade(x: f32, refresh: bool) -> Cascade {
+        Cascade {
+            clip_from_world: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            refresh,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn kept_cascade_is_skipped_only_while_its_layer_holds_it() {
+        let texture = TextureId::new();
+        let mut layers = DirectionalShadowLayers::default();
+        let a = view(1, 10, 3);
+
+        layers.begin_frame(texture, 4);
+        assert!(layers.needs_draw(3, a, &cascade(1.0, false)), "empty layer");
+        layers.begin_frame(texture, 4);
+        assert!(!layers.needs_draw(3, a, &cascade(1.0, false)), "kept map");
+        assert!(layers.needs_draw(3, a, &cascade(1.0, true)), "refresh flag");
+
+        // A different matrix than the one drawn.
+        layers.begin_frame(texture, 4);
+        assert!(layers.needs_draw(3, a, &cascade(2.0, false)));
+        assert!(!layers.needs_draw(3, a, &cascade(2.0, false)));
+
+        // Another camera drew into the layer.
+        let b = view(1, 11, 3);
+        layers.begin_frame(texture, 4);
+        assert!(layers.needs_draw(3, b, &cascade(2.0, false)));
+        assert!(layers.needs_draw(3, a, &cascade(2.0, false)));
+
+        // A new texture forgets everything.
+        layers.begin_frame(TextureId::new(), 4);
+        assert!(layers.needs_draw(3, a, &cascade(2.0, false)));
+
+        // The layer became a spot light layer for a frame.
+        let mut spot = DirectionalShadowLayers::default();
+        spot.begin_frame(texture, 4);
+        spot.needs_draw(3, a, &cascade(2.0, false));
+        spot.begin_frame(texture, 3);
+        spot.begin_frame(texture, 4);
+        assert!(spot.needs_draw(3, a, &cascade(2.0, false)));
+
+        // Layers beyond the record are always drawn.
+        assert!(spot.needs_draw(9, a, &cascade(2.0, false)));
     }
 }
