@@ -79,7 +79,7 @@ use crate::{
     PreviousMeshInputUniform,
 };
 
-use super::{ShadowView, ViewLightEntities};
+use super::{CachedShadowView, ShadowView, ViewLightEntities};
 
 /// The GPU workgroup size.
 const WORKGROUP_SIZE: usize = 64;
@@ -589,7 +589,7 @@ impl Plugin for GpuMeshPreprocessPlugin {
 pub fn allocate_uniforms(
     current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
-    light_query: Query<&LightEntity>,
+    light_query: Query<&LightEntity, Without<CachedShadowView>>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
@@ -714,7 +714,7 @@ pub fn allocate_uniforms(
 pub fn unpack_bins(
     current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
-    light_query: Query<&LightEntity>,
+    light_query: Query<&LightEntity, Without<CachedShadowView>>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
@@ -799,7 +799,7 @@ pub fn early_gpu_preprocess(
         ),
         Without<SkipGpuPreprocess>,
     >,
-    light_query: Query<&LightEntity>,
+    light_query: Query<&LightEntity, Without<CachedShadowView>>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
@@ -980,10 +980,13 @@ pub fn early_gpu_preprocess(
 
 /// A helper function that returns all the shadow cascades that need to be
 /// rendered for the given view, as well as the view itself.
+///
+/// Cascades whose map is kept from an earlier frame ([`CachedShadowView`]) are
+/// left out: nothing draws them, so their meshes need no preprocessing.
 fn gather_shadow_cascades_for_view(
     view_entity: Entity,
     shadow_cascade_views: Option<&ViewLightEntities>,
-    light_query: &Query<&LightEntity>,
+    light_query: &Query<&LightEntity, Without<CachedShadowView>>,
 ) -> SmallVec<[Entity; 8]> {
     let mut all_views: SmallVec<[_; 8]> = SmallVec::new();
     all_views.push(view_entity);
