@@ -21,3 +21,22 @@ use derive_more::derive::From;
 #[reflect(Component, Default, Clone, PartialEq)]
 #[require(MeshMaterial3d<StandardMaterial>, Transform, SyncToRenderWorld)]
 pub struct RaytracingMesh3d(pub Handle<Mesh>);
+
+/// Marks a [`RaytracingMesh3d`] as a coarse stand-in for finer geometry that is drawn in its place,
+/// such as a simplified level of a virtual geometry (meshlet) mesh.
+///
+/// Rays that start on the drawn surface can begin inside the stand-in, where the drawn surface lies
+/// below the simplified one, and would then hit the stand-in's back face at once: the drawn surface
+/// shadows itself in blotches. With this component, a hit on this instance is skipped when it lies on
+/// the back of its triangle and closer to the ray's origin than `max_error`; the ray continues behind
+/// it. Front faces and hits farther away still count, so real occluders keep their shadows.
+///
+/// `max_error` is the largest distance between the stand-in and the drawn surface, in the mesh's own
+/// units; the instance's largest scale factor is applied on the GPU. `0.0` behaves as if the
+/// component was absent.
+#[derive(Component, Clone, Copy, Debug, Default, Reflect, PartialEq)]
+#[reflect(Component, Default, Clone, PartialEq)]
+pub struct RaytracingStandIn {
+    /// The largest distance between this mesh and the geometry it stands in for (local units).
+    pub max_error: f32,
+}

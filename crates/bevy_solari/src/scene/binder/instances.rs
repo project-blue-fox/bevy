@@ -4,6 +4,7 @@ use super::{
     lights::{GpuLightSource, LightSourceId, LightState},
     BlasManager, RaytracingMesh3d, RaytracingSceneBindings,
 };
+use crate::scene::RaytracingStandIn;
 use bevy_asset::AssetId;
 use bevy_ecs::{
     entity::{Entity, EntityHashMap, EntityHashSet},
@@ -36,6 +37,8 @@ pub struct GpuInstanceGeometryIds {
     index_buffer_id: u32,
     index_buffer_offset: u32,
     triangle_count: u32,
+    /// [`RaytracingStandIn::max_error`] (local units), 0 for meshes that are drawn as traced.
+    stand_in_error: f32,
 }
 
 /// A world-from-local affine transform, stored transposed as three rows.
@@ -75,6 +78,7 @@ struct Instance {
     slot: u32,
     mesh: AssetId<Mesh>,
     material: AssetId<StandardMaterial>,
+    stand_in_error: f32,
     buffers: Option<(BufferId, BufferId)>,
 }
 
@@ -140,6 +144,7 @@ pub type InstanceQueryData<'w> = (
     &'w MeshMaterial3d<StandardMaterial>,
     &'w GlobalTransform,
     &'w PreviousGlobalTransform,
+    Option<&'w RaytracingStandIn>,
 );
 
 pub type ChangedInstanceFilter = (
@@ -147,6 +152,7 @@ pub type ChangedInstanceFilter = (
     Or<(
         Changed<RaytracingMesh3d>,
         Changed<MeshMaterial3d<StandardMaterial>>,
+        Changed<RaytracingStandIn>,
     )>,
 );
 
@@ -239,7 +245,7 @@ impl InstanceState {
         inputs: &InstanceInputs,
         lights: &mut LightState,
         entity: Entity,
-        (mesh, material, transform, previous_frame_transform): InstanceQueryData,
+        (mesh, material, transform, previous_frame_transform, stand_in): InstanceQueryData,
     ) {
         let mesh_id = mesh.id();
         let material_id = material.id();
@@ -273,6 +279,7 @@ impl InstanceState {
             slot,
             mesh: mesh_id,
             material: material_id,
+            stand_in_error: stand_in.map_or(0.0, |s| s.max_error.max(0.0)),
             buffers: previous.and_then(|instance| instance.buffers),
         };
         let resolved = self.resolve_instance(inputs, lights, entity, &mut instance);
@@ -337,6 +344,7 @@ impl InstanceState {
                 index_buffer_id,
                 index_buffer_offset: index_slice.range.start,
                 triangle_count,
+                stand_in_error: instance.stand_in_error,
             },
         );
         self.material_ids.grow_and_set(slot, material_slot);

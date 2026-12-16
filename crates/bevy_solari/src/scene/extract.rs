@@ -1,4 +1,4 @@
-use super::{RaytracingMesh3d, RaytracingSceneBindings};
+use super::{RaytracingMesh3d, RaytracingSceneBindings, RaytracingStandIn};
 use bevy_asset::{AssetEvent, AssetId, Assets, Handle};
 use bevy_camera::Camera;
 use bevy_ecs::{
@@ -28,6 +28,7 @@ pub fn extract_raytracing_scene_structural(
                 &MeshMaterial3d<StandardMaterial>,
                 &GlobalTransform,
                 Option<&PreviousGlobalTransform>,
+                Option<&RaytracingStandIn>,
             ),
             Added<RaytracingMesh3d>,
         >,
@@ -43,7 +44,9 @@ pub fn extract_raytracing_scene_structural(
         }
     }
 
-    for (render_entity, mesh, material, transform, previous_frame_transform) in &new_instances {
+    for (render_entity, mesh, material, transform, previous_frame_transform, stand_in) in
+        &new_instances
+    {
         commands.entity(render_entity).insert((
             mesh.clone(),
             material.clone(),
@@ -51,7 +54,35 @@ pub fn extract_raytracing_scene_structural(
             previous_frame_transform
                 .cloned()
                 .unwrap_or(PreviousGlobalTransform(transform.affine())),
+            stand_in.copied().unwrap_or_default(),
         ));
+    }
+}
+
+/// Copies changed and removed [`RaytracingStandIn`]s of existing raytracing instances into the render
+/// world. A removed one becomes the default (no error), so the instance is refreshed through change
+/// detection like any other change.
+pub fn extract_raytracing_stand_ins(
+    changed: Extract<
+        Query<(RenderEntity, &RaytracingStandIn), (Changed<RaytracingStandIn>, With<RaytracingMesh3d>)>,
+    >,
+    mut removed: Extract<RemovedComponents<RaytracingStandIn>>,
+    render_entities: Extract<Query<RenderEntity, With<RaytracingMesh3d>>>,
+    mut render_stand_ins: Query<&mut RaytracingStandIn>,
+) {
+    for main_entity in removed.read() {
+        if let Ok(render_entity) = render_entities.get(main_entity)
+            && let Ok(mut stand_in) = render_stand_ins.get_mut(render_entity)
+        {
+            *stand_in = RaytracingStandIn::default();
+        }
+    }
+    for (render_entity, new) in &changed {
+        if let Ok(mut stand_in) = render_stand_ins.get_mut(render_entity)
+            && *stand_in != *new
+        {
+            *stand_in = *new;
+        }
     }
 }
 

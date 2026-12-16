@@ -10,7 +10,7 @@ pub use binder::{
     RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData, MAX_MESH_SLAB_COUNT,
     MAX_TEXTURE_COUNT,
 };
-pub use types::RaytracingMesh3d;
+pub use types::{RaytracingMesh3d, RaytracingStandIn};
 
 use crate::SolariPlugins;
 use bevy_app::{App, Plugin};
@@ -32,6 +32,7 @@ use blas::{compact_raytracing_blas, delete_raytracing_blas, prepare_raytracing_b
 use extract::{
     extract_raytracing_environment_map_light, extract_raytracing_material_assets,
     extract_raytracing_scene_meshes_and_materials, extract_raytracing_scene_structural,
+    extract_raytracing_stand_ins,
     extract_raytracing_scene_transforms, ExtractedEnvironmentMapLight, StandardMaterialAssets,
 };
 use tracing::warn;
@@ -77,6 +78,7 @@ impl Plugin for RaytracingScenePlugin {
                     extract_raytracing_scene_structural,
                     extract_raytracing_scene_transforms,
                     extract_raytracing_scene_meshes_and_materials,
+                    extract_raytracing_stand_ins,
                     extract_raytracing_material_assets,
                     extract_raytracing_environment_map_light,
                 ),
