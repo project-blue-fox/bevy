@@ -56,9 +56,9 @@ pub fn meshlet_visibility_buffer_raster(
         view_light_entities,
         resolution_override,
     ) = view.into_inner();
-    // The main view's targets (visibility buffer, material depth) are sized to the main pass, so they
-    // take the camera's viewport only without an override; the view's depth is full size and takes
-    // the main pass's part of it.
+    // The visibility buffer (and the raster's dummy target) is sized to the main pass, so it takes the
+    // camera's viewport only without an override; the view's depth and the material depth are full
+    // size and take the main pass's part of them.
     let sized_viewport = if resolution_override.is_some() {
         None
     } else {
@@ -196,7 +196,7 @@ pub fn meshlet_visibility_buffer_raster(
         meshlet_view_bind_groups,
         resolve_material_depth_pipeline,
         MeshletPipelines::resolve_material_depth_stand_in_groups(world),
-        sized_viewport.as_ref(),
+        depth_viewport.as_ref(),
     );
     meshlet_view_resources
         .depth_pyramid

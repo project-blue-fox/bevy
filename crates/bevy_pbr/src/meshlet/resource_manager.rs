@@ -831,9 +831,11 @@ pub fn prepare_meshlet_per_frame_resources(
             .previous_depth_pyramids
             .insert(view_entity, (view_size, depth_pyramid.all_mips.clone()));
 
+        // Full size: the material shading passes draw into the view's full-size targets with the main
+        // pass's viewport, and this is their depth attachment.
         let material_depth = TextureDescriptor {
             label: Some("meshlet_material_depth"),
-            size: view_size.to_extents(),
+            size: view.viewport.zw().to_extents(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
