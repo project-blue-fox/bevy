@@ -1,6 +1,6 @@
 import bevy_render::view::View;
 import bevy_pbr::prepass::bindings::PreviousViewUniforms;
-import package::scene::sampling::{LightSample, NULL_LIGHT_ID};
+import package::scene::sampling::{is_finite3, LightSample, NULL_LIGHT_ID};
 
 enable wgpu_ray_query;
 
@@ -75,6 +75,14 @@ struct Reservoir {
     confidence_weight: f32,
     sample_point_world_normal: vec2<f32>,
     light_sample: LightSample,
+}
+
+// Whether a reservoir holds only finite numbers. Reuse multiplies and sums reservoirs over pixels and
+// frames, so a single NaN or infinity let in would spread until whole surfaces shade black.
+fn reservoir_is_finite(r: Reservoir) -> bool {
+    return is_finite3(r.sample_point_world_position) && is_finite3(r.radiance)
+        && is_finite3(vec3(r.unbiased_contribution_weight, r.confidence_weight, r.sample_point_world_normal.x))
+        && is_finite3(vec3(r.sample_point_world_normal.y, 0.0, 0.0));
 }
 
 fn empty_reservoir() -> Reservoir {

@@ -1,6 +1,7 @@
 import constants::WORLD_CACHE_SIZE;
 import bevy_pbr::render::utils::{rand_f, rand_vec2f};
 import bevy_render::maths::orthonormalize;
+import package::scene::sampling::is_finite3;
 import package::realtime::bindings::{
     world_cache,
     constants,
@@ -18,6 +19,11 @@ const WORLD_CACHE_EMPTY_CELL: u32 = 0u;
 
 @if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
 fn query_world_cache(world_position_in: vec3<f32>, world_normal: vec3<f32>, view_position: vec3<f32>, ray_t: f32, cell_lifetime: u32, rng: ptr<function, u32>) -> vec3<f32> {
+    // A cell made at a non-finite point would sample NaN light for as long as it lives and hand it to
+    // every query and reservoir that reads it.
+    if !is_finite3(world_position_in) || !is_finite3(world_normal) {
+        return vec3(0.0);
+    }
     var world_position = world_position_in;
     var cell_size = get_cell_size(world_position, view_position, ray_t, rng);
 

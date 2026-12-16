@@ -91,6 +91,11 @@ fn isnan(x: f32) -> bool {
     return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
 }
 
+// Whether no component is NaN or infinite (tested on the exponent bits, which fast math cannot fold away).
+fn is_finite3(v: vec3<f32>) -> bool {
+    return all((bitcast<vec3<u32>>(v) & vec3(0x7f800000u)) != vec3(0x7f800000u));
+}
+
 const NULL_LIGHT_ID = 0xFFFFFFFFu;
 
 struct LightSample {

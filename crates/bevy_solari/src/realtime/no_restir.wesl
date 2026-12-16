@@ -3,6 +3,7 @@ import package::realtime::gbuffer_utils::gpixel_resolve;
 import package::realtime::initial_path::generate_initial_path;
 import package::realtime::bindings::{constants, depth_buffer, gbuffer, view, view_output};
 import package::scene::bindings::RAY_T_MAX;
+import package::scene::sampling::is_finite3;
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
 enable wgpu_ray_query;
@@ -25,6 +26,10 @@ fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(gl
     var pixel_color = path.radiance;
     pixel_color += surface.material.emissive;
     pixel_color *= view.exposure;
+    // Later passes (temporal anti-aliasing, bloom) would spread a non-finite pixel: it goes black alone.
+    if !is_finite3(pixel_color) {
+        pixel_color = vec3(0.0);
+    }
     textureStore(view_output, global_id.xy, vec4(pixel_color, 1.0));
 
     @if(VISUALIZE_WORLD_CACHE)

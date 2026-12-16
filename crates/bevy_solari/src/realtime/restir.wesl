@@ -7,8 +7,8 @@ import bevy_render::utils::octahedral_decode;
 import package::scene::brdf::{brdf_pdf, evaluate_brdf, F_AB};
 import package::realtime::gbuffer_utils::{gpixel_resolve, permute_pixel, pixel_dissimilar};
 import package::realtime::initial_path::{generate_initial_path, InitialSamplingResult};
-import package::realtime::bindings::{depth_buffer, empty_reservoir, gbuffer, load_motion_vector, previous_depth_buffer, previous_gbuffer, previous_view, reservoirs_a, reservoirs_b, Reservoir, constants, view, view_output};
-import package::scene::sampling::{balance_heuristic, calculate_resolved_light_contribution, isinf, isnan, LightSample, NULL_LIGHT_ID, power_heuristic, resolve_light_sample, ResolvedLightSample, trace_visibility, trace_visibility_previous_frame};
+import package::realtime::bindings::{depth_buffer, empty_reservoir, gbuffer, reservoir_is_finite, load_motion_vector, previous_depth_buffer, previous_gbuffer, previous_view, reservoirs_a, reservoirs_b, Reservoir, constants, view, view_output};
+import package::scene::sampling::{balance_heuristic, calculate_resolved_light_contribution, is_finite3, isinf, isnan, LightSample, NULL_LIGHT_ID, power_heuristic, resolve_light_sample, ResolvedLightSample, trace_visibility, trace_visibility_previous_frame};
 import package::scene::bindings::{light_sources, LIGHT_NOT_PRESENT_THIS_FRAME, previous_frame_light_id_translations, RAY_T_MAX, RAY_T_MIN, ResolvedMaterial};
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
@@ -31,7 +31,14 @@ fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
 
-    let initial = generate_initial_path(surface.world_position, surface.world_normal, surface.material, workgroup_id.xy, global_id.xy, &rng);
+    var initial = generate_initial_path(surface.world_position, surface.world_normal, surface.material, workgroup_id.xy, global_id.xy, &rng);
+    // A non-finite new sample is dropped here, before reuse can spread it (see `reservoir_is_finite`).
+    if !is_finite3(initial.radiance) {
+        initial.radiance = vec3(0.0);
+    }
+    if !reservoir_is_finite(initial.reservoir) {
+        initial.reservoir = empty_reservoir();
+    }
     textureStore(view_output, global_id.xy, vec4(initial.radiance, 0.0));
 
     let temporal = load_temporal_reservoir(global_id.xy, depth, surface.world_position, surface.world_normal);
@@ -40,7 +47,24 @@ fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin
     let merge_result = merge_reservoirs(initial.reservoir, surface.world_position, surface.world_normal, surface.material,
         temporal.reservoir, temporal.world_position, temporal.world_normal, temporal.material, previous_camera_world_position, &rng);
 
-    reservoirs_b[pixel_index] = merge_result.merged_reservoir;
+    store_reservoir_b(pixel_index, merge_result.merged_reservoir);
+}
+
+// The merge of finite reservoirs can still overflow; what is stored for reuse is finite or empty.
+fn store_reservoir_b(pixel_index: u32, reservoir: Reservoir) {
+    if reservoir_is_finite(reservoir) {
+        reservoirs_b[pixel_index] = reservoir;
+    } else {
+        reservoirs_b[pixel_index] = empty_reservoir();
+    }
+}
+
+fn store_reservoir_a(pixel_index: u32, reservoir: Reservoir) {
+    if reservoir_is_finite(reservoir) {
+        reservoirs_a[pixel_index] = reservoir;
+    } else {
+        reservoirs_a[pixel_index] = empty_reservoir();
+    }
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -58,17 +82,24 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
 
-    let input_reservoir = reservoirs_b[pixel_index];
+    var input_reservoir = reservoirs_b[pixel_index];
+    if !reservoir_is_finite(input_reservoir) {
+        input_reservoir = empty_reservoir();
+    }
     let spatial = load_spatial_reservoir(global_id.xy, depth, surface.world_position, surface.world_normal, &rng);
     let merge_result = merge_reservoirs(input_reservoir, surface.world_position, surface.world_normal, surface.material,
         spatial.reservoir, spatial.world_position, spatial.world_normal, spatial.material, view.world_position, &rng);
 
-    reservoirs_a[pixel_index] = merge_result.merged_reservoir;
+    store_reservoir_a(pixel_index, merge_result.merged_reservoir);
 
     var pixel_color = merge_result.selected_sample_brdf_radiance * merge_result.merged_reservoir.unbiased_contribution_weight;
     pixel_color += surface.material.emissive;
     pixel_color += textureLoad(view_output, global_id.xy).rgb;
     pixel_color *= view.exposure;
+    // Later passes (temporal anti-aliasing, bloom) spread a non-finite pixel too: it goes black alone.
+    if !is_finite3(pixel_color) {
+        pixel_color = vec3(0.0);
+    }
     textureStore(view_output, global_id.xy, vec4(pixel_color, 1.0));
 
     @if(VISUALIZE_WORLD_CACHE)
@@ -103,6 +134,9 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
 
     let temporal_pixel_index = permuted_temporal_pixel_id.x + permuted_temporal_pixel_id.y * u32(view.main_pass_viewport.z);
     var temporal = NeighborInfo(reservoirs_a[temporal_pixel_index], temporal_surface.world_position, temporal_surface.world_normal, temporal_surface.material);
+    if !reservoir_is_finite(temporal.reservoir) {
+        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material());
+    }
 
     // Check if the light selected in the previous frame no longer exists in the current frame (e.g. entity despawned)
     if temporal.reservoir.light_sample.light_id != NULL_LIGHT_ID {
@@ -135,7 +169,10 @@ fn load_spatial_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3<
         }
 
         let spatial_pixel_index = spatial_pixel_id.x + spatial_pixel_id.y * u32(view.main_pass_viewport.z);
-        return NeighborInfo(reservoirs_b[spatial_pixel_index], spatial_surface.world_position, spatial_surface.world_normal, spatial_surface.material);
+        let spatial_reservoir = reservoirs_b[spatial_pixel_index];
+        if reservoir_is_finite(spatial_reservoir) {
+            return NeighborInfo(spatial_reservoir, spatial_surface.world_position, spatial_surface.world_normal, spatial_surface.material);
+        }
     }
 
     return NeighborInfo(empty_reservoir(), world_position, world_normal, empty_material());
