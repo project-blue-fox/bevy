@@ -37,7 +37,7 @@ pub struct GpuInstanceGeometryIds {
     index_buffer_id: u32,
     index_buffer_offset: u32,
     triangle_count: u32,
-    /// [`RaytracingStandIn::max_error`] (local units), 0 for meshes that are drawn as traced.
+    /// [`RaytracingStandIn::max_error`] (local units), negative for meshes that are drawn as traced.
     stand_in_error: f32,
 }
 
@@ -279,7 +279,8 @@ impl InstanceState {
             slot,
             mesh: mesh_id,
             material: material_id,
-            stand_in_error: stand_in.map_or(0.0, |s| s.max_error.max(0.0)),
+            // The render world's stand-in is negative for instances that are none (extract.rs).
+            stand_in_error: stand_in.map_or(-1.0, |s| s.max_error),
             buffers: previous.and_then(|instance| instance.buffers),
         };
         let resolved = self.resolve_instance(inputs, lights, entity, &mut instance);

@@ -54,14 +54,13 @@ pub fn extract_raytracing_scene_structural(
             previous_frame_transform
                 .cloned()
                 .unwrap_or(PreviousGlobalTransform(transform.affine())),
-            stand_in.copied().unwrap_or_default(),
+            render_stand_in(stand_in),
         ));
     }
 }
 
 /// Copies changed and removed [`RaytracingStandIn`]s of existing raytracing instances into the render
-/// world. A removed one becomes the default (no error), so the instance is refreshed through change
-/// detection like any other change.
+/// world (see `render_stand_in`), so the instance is refreshed through change detection.
 pub fn extract_raytracing_stand_ins(
     changed: Extract<
         Query<
@@ -77,15 +76,24 @@ pub fn extract_raytracing_stand_ins(
         if let Ok(render_entity) = render_entities.get(main_entity)
             && let Ok(mut stand_in) = render_stand_ins.get_mut(render_entity)
         {
-            *stand_in = RaytracingStandIn::default();
+            *stand_in = render_stand_in(None);
         }
     }
     for (render_entity, new) in &changed {
+        let new = render_stand_in(Some(new));
         if let Ok(mut stand_in) = render_stand_ins.get_mut(render_entity)
-            && *stand_in != *new
+            && *stand_in != new
         {
-            *stand_in = *new;
+            *stand_in = new;
         }
+    }
+}
+
+/// The render world keeps a [`RaytracingStandIn`] on every instance: a negative error marks an
+/// instance that is no stand-in (so a removal is a change like any other).
+fn render_stand_in(stand_in: Option<&RaytracingStandIn>) -> RaytracingStandIn {
+    RaytracingStandIn {
+        max_error: stand_in.map_or(-1.0, |s| s.max_error.max(0.0)),
     }
 }
 

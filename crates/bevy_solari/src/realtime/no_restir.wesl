@@ -1,3 +1,4 @@
+import package::scene::bindings::set_stand_in_view;
 import package::realtime::gbuffer_utils::gpixel_resolve;
 import package::realtime::initial_path::generate_initial_path;
 import package::realtime::bindings::{constants, depth_buffer, gbuffer, view, view_output};
@@ -9,6 +10,7 @@ enable wgpu_ray_query;
 @compute @workgroup_size(8, 8, 1)
 fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
+    set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w);
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);
     var rng = pixel_index + constants.frame_rng;

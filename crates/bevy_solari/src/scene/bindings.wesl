@@ -105,10 +105,30 @@ const RAY_T_MAX = 100000.0f;
 
 const RAY_NO_CULL = 0xFFu;
 
-// Rays can start inside a coarse stand-in (`RaytracingStandIn`) of the finer surface drawn in its
-// place, and would hit its back face at once. Such hits, closer than the stand-in's error, are
-// skipped and the ray continues behind them, at most twice (the calls are unrolled: Metal does not
-// allow reassigning a ray intersection).
+// Rays can start inside a stand-in (`RaytracingStandIn`) of the surface drawn in its place, and would
+// hit its back face at once. Such hits, within the stand-in's error of the ray's origin, are skipped
+// and the ray continues behind them, at most twice (the calls are unrolled: Metal does not allow
+// reassigning a ray intersection).
+//
+// The drawn surface also deviates from what is traced by up to about a pixel where it is virtual
+// geometry (meshlet LOD picks clusters by their projected error) and where positions come from the
+// depth buffer. Passes that trace from the camera's pixels set the camera with `set_stand_in_view`;
+// the error then grows by `STAND_IN_PIXELS` pixels at the ray origin's distance.
+const STAND_IN_PIXELS = 2.0;
+var<private> stand_in_view_position: vec3<f32>;
+// The world size of one pixel 1 m in front of the camera (perspective), or everywhere (orthographic).
+var<private> stand_in_pixel_per_metre: f32;
+var<private> stand_in_pixel_fixed: f32;
+
+fn set_stand_in_view(view_position: vec3<f32>, clip_from_view: mat4x4<f32>, viewport_height: f32) {
+    stand_in_view_position = view_position;
+    let pixel = 2.0 / (clip_from_view[1][1] * viewport_height);
+    if clip_from_view[3][3] == 1.0 {
+        stand_in_pixel_fixed = pixel;
+    } else {
+        stand_in_pixel_per_metre = pixel;
+    }
+}
 
 fn trace_ray_once(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
     let ray = RayDesc(ray_flag, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
@@ -134,12 +154,13 @@ fn trace_ray_once_previous_frame(ray_origin: vec3<f32>, ray_direction: vec3<f32>
 // not from `front_face`, whose convention differs between backends.
 const STAND_IN_MAX_SKIP = 16.0;
 
-fn skip_stand_in_hit(hit: RayIntersection, ray_direction: vec3<f32>, previous_frame: bool) -> bool {
+fn skip_stand_in_hit(hit: RayIntersection, ray_origin: vec3<f32>, ray_direction: vec3<f32>, previous_frame: bool) -> bool {
     if hit.kind == RAY_QUERY_INTERSECTION_NONE {
         return false;
     }
     let ids = geometry_ids[hit.instance_custom_data];
-    if ids.stand_in_error <= 0.0 {
+    // Negative: not a stand-in, drawn as traced.
+    if ids.stand_in_error < 0.0 {
         return false;
     }
     var affine = transforms[hit.instance_custom_data];
@@ -148,8 +169,9 @@ fn skip_stand_in_hit(hit: RayIntersection, ray_direction: vec3<f32>, previous_fr
     }
     let transform = affine3_to_square(affine);
     let scale = max(length(transform[0].xyz), max(length(transform[1].xyz), length(transform[2].xyz)));
-    let error = ids.stand_in_error * scale;
-    if hit.t >= error * STAND_IN_MAX_SKIP {
+    let pixel = stand_in_pixel_fixed + stand_in_pixel_per_metre * distance(ray_origin, stand_in_view_position);
+    let error = ids.stand_in_error * scale + STAND_IN_PIXELS * pixel;
+    if error <= 0.0 || hit.t >= error * STAND_IN_MAX_SKIP {
         return false;
     }
     let p = transform_positions(transform, load_vertices(ids, hit.primitive_index));
@@ -166,17 +188,17 @@ fn stand_in_continue_t(hit: RayIntersection) -> f32 {
 
 fn trace_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
     let hit0 = trace_ray_once(ray_origin, ray_direction, ray_t_min, ray_t_max, ray_flag);
-    if !skip_stand_in_hit(hit0, ray_direction, false) { return hit0; }
+    if !skip_stand_in_hit(hit0, ray_origin, ray_direction, false) { return hit0; }
     let hit1 = trace_ray_once(ray_origin, ray_direction, stand_in_continue_t(hit0), ray_t_max, ray_flag);
-    if !skip_stand_in_hit(hit1, ray_direction, false) { return hit1; }
+    if !skip_stand_in_hit(hit1, ray_origin, ray_direction, false) { return hit1; }
     return trace_ray_once(ray_origin, ray_direction, stand_in_continue_t(hit1), ray_t_max, ray_flag);
 }
 
 fn trace_ray_previous_frame(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
     let hit0 = trace_ray_once_previous_frame(ray_origin, ray_direction, ray_t_min, ray_t_max, ray_flag);
-    if !skip_stand_in_hit(hit0, ray_direction, true) { return hit0; }
+    if !skip_stand_in_hit(hit0, ray_origin, ray_direction, true) { return hit0; }
     let hit1 = trace_ray_once_previous_frame(ray_origin, ray_direction, stand_in_continue_t(hit0), ray_t_max, ray_flag);
-    if !skip_stand_in_hit(hit1, ray_direction, true) { return hit1; }
+    if !skip_stand_in_hit(hit1, ray_origin, ray_direction, true) { return hit1; }
     return trace_ray_once_previous_frame(ray_origin, ray_direction, stand_in_continue_t(hit1), ray_t_max, ray_flag);
 }
 

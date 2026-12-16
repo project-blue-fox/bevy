@@ -32,8 +32,9 @@ pub struct RaytracingMesh3d(pub Handle<Mesh>);
 /// it. Front faces and hits farther away still count, so real occluders keep their shadows.
 ///
 /// `max_error` is the largest distance between the stand-in and the drawn surface, in the mesh's own
-/// units; the instance's largest scale factor is applied on the GPU. `0.0` behaves as if the
-/// component was absent.
+/// units; the instance's largest scale factor is applied on the GPU. `0.0` suits the mesh itself
+/// drawn as virtual geometry: passes that trace from the camera's pixels add about two pixels at the
+/// ray origin's distance to any stand-in's error (meshlet LOD and depth reconstruction).
 #[derive(Component, Clone, Copy, Debug, Default, Reflect, PartialEq)]
 #[reflect(Component, Default, Clone, PartialEq)]
 pub struct RaytracingStandIn {
