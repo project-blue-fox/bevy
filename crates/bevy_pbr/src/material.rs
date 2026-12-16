@@ -1481,6 +1481,11 @@ impl DefaultOpaqueRendererMethod {
     pub fn set_to_deferred(&mut self) {
         self.0 = OpaqueRendererMethod::Deferred;
     }
+
+    /// The method that materials with [`OpaqueRendererMethod::Auto`] render with.
+    pub fn method(&self) -> OpaqueRendererMethod {
+        self.0
+    }
 }
 
 #[derive(ShaderLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
