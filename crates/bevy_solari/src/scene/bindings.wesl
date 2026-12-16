@@ -284,6 +284,13 @@ fn transform_positions(transform: mat4x4<f32>, vertices: array<Vertex, 3>) -> ar
     );
 }
 
+// Whether `v` can be normalized: finite, and long enough that its normalization is finite too. The
+// exponent bits are tested, so fast-math cannot fold the test away.
+fn is_usable_direction(v: vec3<f32>) -> bool {
+    let finite = all((bitcast<vec3<u32>>(v) & vec3(0x7f800000u)) != vec3(0x7f800000u));
+    return finite && dot(v, v) > 1e-30;
+}
+
 fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: vec3<f32>) -> ResolvedRayHitFull {
     let material_id = material_ids[instance_id];
     let material = materials[material_id];
@@ -308,26 +315,43 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     let determinant = dot(transform_3x3[0], cofactor[0]);
     let determinant_sign = select(sign(determinant), 1.0, determinant == 0.0);
 
+    let triangle_edge0 = world_vertices[0] - world_vertices[1];
+    let triangle_edge1 = world_vertices[0] - world_vertices[2];
+    let triangle_cross = cross(triangle_edge0, triangle_edge1);
+    let triangle_area = length(triangle_cross) / 2.0;
+
+    // Vertex data can be degenerate: tangents of zero length where mikktspace met a UV-less corner,
+    // normals that cancel out. Normalizing those gives NaN, and one NaN sample spreads through ReSTIR's
+    // reservoir reuse and the world cache until whole surfaces shade black. Fall back instead: to the
+    // triangle's own normal (counter-clockwise is front) for the normal, and to no normal mapping.
     let local_tangent = mat3x3(vertices[0].tangent.xyz, vertices[1].tangent.xyz, vertices[2].tangent.xyz) * barycentrics;
-    let world_tangent = vec4(normalize(transform_3x3 * local_tangent), vertices[0].tangent.w * determinant_sign);
+    let world_tangent_direction = transform_3x3 * local_tangent;
+    let tangent_valid = is_usable_direction(world_tangent_direction);
+    let world_tangent = vec4(select(vec3(0.0), normalize(world_tangent_direction), tangent_valid), vertices[0].tangent.w * determinant_sign);
 
     let local_normal = mat3x3(vertices[0].normal, vertices[1].normal, vertices[2].normal) * barycentrics; // TODO: Use barycentric lerp, ray_hit.object_to_world, cross product geo normal
-    var world_normal = normalize(determinant_sign * (cofactor * local_normal));
+    let world_normal_direction = determinant_sign * (cofactor * local_normal);
+    var world_normal = vec3(0.0, 1.0, 0.0);
+    if is_usable_direction(world_normal_direction) {
+        world_normal = normalize(world_normal_direction);
+    } else if is_usable_direction(triangle_cross) {
+        world_normal = normalize(triangle_cross);
+    }
 
     let geometric_world_normal = world_normal;
-    if material.normal_map_texture_id != TEXTURE_MAP_NONE {
+    if material.normal_map_texture_id != TEXTURE_MAP_NONE && tangent_valid {
         let TBN = calculate_tbn_mikktspace(world_normal, world_tangent);
         let T = TBN[0];
         let B = TBN[1];
         let N = TBN[2];
         var Nt = sample_texture(material.normal_map_texture_id, uv) * 2.0 - 1.0;
         Nt.z = sqrt(max(1.0 - dot(Nt.xy, Nt.xy), 0.0)); // Reconstruct Z to support two-channel normal maps
-        world_normal = normalize(Nt.x * T + Nt.y * B + Nt.z * N);
+        // A tangent parallel to the normal leaves no plane to map into.
+        let mapped_normal = Nt.x * T + Nt.y * B + Nt.z * N;
+        if is_usable_direction(mapped_normal) {
+            world_normal = normalize(mapped_normal);
+        }
     }
-
-    let triangle_edge0 = world_vertices[0] - world_vertices[1];
-    let triangle_edge1 = world_vertices[0] - world_vertices[2];
-    let triangle_area = length(cross(triangle_edge0, triangle_edge1)) / 2.0;
 
     let resolved_material = resolve_material(material, uv);
 
