@@ -219,8 +219,12 @@ fn uv_to_ndc(uv: vec2<f32>) -> vec2<f32> {
 
 /// returns the (0.0, 0.0) .. (1.0, 1.0) position within the viewport for the current render target
 /// [0 .. render target viewport size] eg. [(0.0, 0.0) .. (1280.0, 720.0)] to [(0.0, 0.0) .. (1.0, 1.0)]
+///
+/// Relative to the main pass's viewport, which is the view's own one unless a
+/// `MainPassResolutionOverride` renders the main passes smaller (dynamic resolution, DLSS): the passes
+/// that use this draw into that part of the view.
 fn frag_coord_to_uv(frag_coord: vec2<f32>) -> vec2<f32> {
-    return (frag_coord - view_bindings::view.viewport.xy) / view_bindings::view.viewport.zw;
+    return (frag_coord - view_bindings::view.main_pass_viewport.xy) / view_bindings::view.main_pass_viewport.zw;
 }
 
 /// Convert frag coord to ndc
