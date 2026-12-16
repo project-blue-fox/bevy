@@ -379,12 +379,6 @@ pub fn build_directional_light_cascades(
     }
 }
 
-/// Returns a [`Cascade`] for the frustum defined by `frustum_corners`.
-///
-/// The corner vertices should be specified in the following order:
-/// first the bottom right, top right, top left, bottom left for the near plane, then similar for the far plane.
-///
-/// See this [reference](https://developer.download.nvidia.com/SDK/10.5/opengl/src/cascaded_shadow_maps/doc/cascaded_shadow_maps.pdf) for more details.
 /// Whether a cascade kept from an earlier frame can still be used instead of `fresh`, the cascade
 /// fitted to the current view: same texel size, the light turned by less than
 /// [`StaggeredCascades::MAX_LIGHT_TURN_DEGREES`] since `old` was drawn (measured against the light
@@ -414,6 +408,12 @@ fn old_cascade_still_valid(
     })
 }
 
+/// Returns a [`Cascade`] for the frustum defined by `frustum_corners`.
+///
+/// The corner vertices should be specified in the following order:
+/// first the bottom right, top right, top left, bottom left for the near plane, then similar for the far plane.
+///
+/// See this [reference](https://developer.download.nvidia.com/SDK/10.5/opengl/src/cascaded_shadow_maps/doc/cascaded_shadow_maps.pdf) for more details.
 fn calculate_cascade(
     frustum_corners: [Vec3A; 8],
     cascade_texture_size: f32,
