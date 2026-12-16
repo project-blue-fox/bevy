@@ -94,6 +94,7 @@ pub fn extract_raytracing_stand_ins(
 fn render_stand_in(stand_in: Option<&RaytracingStandIn>) -> RaytracingStandIn {
     RaytracingStandIn {
         max_error: stand_in.map_or(-1.0, |s| s.max_error.max(0.0)),
+        group: stand_in.map(|s| s.group).unwrap_or_default(),
     }
 }
 

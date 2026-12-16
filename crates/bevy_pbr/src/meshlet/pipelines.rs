@@ -35,6 +35,8 @@ pub struct MeshletPipelines {
     resolve_depth: CachedRenderPipelineId,
     resolve_depth_shadow_view: CachedRenderPipelineId,
     resolve_material_depth: CachedRenderPipelineId,
+    /// [`Self::resolve_material_depth`] that also writes [`crate::ViewStandInGroups`].
+    resolve_material_depth_stand_in_groups: CachedRenderPipelineId,
     remap_1d_to_2d_dispatch: Option<CachedComputePipelineId>,
     fill_counts: CachedComputePipelineId,
     pub(crate) meshlet_mesh_material: Handle<Shader>,
@@ -421,6 +423,37 @@ pub fn init_meshlet_pipelines(
             ..default()
         }),
 
+        resolve_material_depth_stand_in_groups: pipeline_cache.queue_render_pipeline(
+            RenderPipelineDescriptor {
+                label: Some("meshlet_resolve_material_depth_stand_in_groups_pipeline".into()),
+                layout: vec![resolve_material_depth_layout.clone()],
+                vertex: vertex_state.clone(),
+                primitive: PrimitiveState::default(),
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth16Unorm,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(CompareFunction::Always),
+                    stencil: StencilState::default(),
+                    bias: DepthBiasState::default(),
+                }),
+                fragment: Some(FragmentState {
+                    shader: resolve_render_targets.clone(),
+                    shader_defs: vec![
+                        "MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT".into(),
+                        "MESHLET_STAND_IN_GROUPS".into(),
+                    ],
+                    entry_point: Some("resolve_material_depth_and_stand_in_groups".into()),
+                    targets: vec![Some(ColorTargetState {
+                        format: TextureFormat::R32Uint,
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                    constants: vec![],
+                }),
+                ..default()
+            },
+        ),
+
         resolve_material_depth: pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some("meshlet_resolve_material_depth_pipeline".into()),
             layout: vec![resolve_material_depth_layout],
@@ -471,6 +504,13 @@ pub fn init_meshlet_pipelines(
 }
 
 impl MeshletPipelines {
+    /// The material depth resolve that also writes the stand-in groups, once compiled.
+    pub fn resolve_material_depth_stand_in_groups(world: &World) -> Option<&RenderPipeline> {
+        let pipeline_cache = world.get_resource::<PipelineCache>()?;
+        let pipeline = world.get_resource::<Self>()?;
+        pipeline_cache.get_render_pipeline(pipeline.resolve_material_depth_stand_in_groups)
+    }
+
     pub fn get(
         world: &World,
     ) -> Option<(

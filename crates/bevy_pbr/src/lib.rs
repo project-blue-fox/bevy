@@ -51,6 +51,7 @@ mod prepass;
 mod render;
 mod ssao;
 mod ssr;
+mod stand_in;
 mod transmission;
 mod volumetric_fog;
 
@@ -76,6 +77,7 @@ pub use prepass::*;
 pub use render::*;
 pub use ssao::*;
 pub use ssr::*;
+pub use stand_in::*;
 pub use transmission::*;
 pub use volumetric_fog::VolumetricFogPlugin;
 

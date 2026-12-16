@@ -11,6 +11,7 @@ use bevy_core_pipeline::prepass::{
     MOTION_VECTOR_PREPASS_FORMAT,
 };
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
+use bevy_pbr::ViewStandInGroups;
 use bevy_render::{
     diagnostic::RecordDiagnostics as _,
     render_resource::{
@@ -19,9 +20,10 @@ use bevy_render::{
             uniform_buffer_sized,
         },
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-        CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor, LoadOp,
-        PipelineCache, RenderPassDescriptor, ShaderStages, StorageTextureAccess, TextureFormat,
-        TextureFormatFeatureFlags, TextureSampleType,
+        CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor, Extent3d,
+        LoadOp, PipelineCache, RenderPassDescriptor, ShaderStages, StorageTextureAccess,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureFormatFeatureFlags,
+        TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
     },
     renderer::{RenderAdapter, RenderContext, RenderDevice, ViewQuery},
     view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
@@ -33,6 +35,8 @@ use bevy_utils::default;
 #[derive(Resource)]
 pub struct SolariLightingPipelines {
     bind_group_layout: BindGroupLayoutDescriptor,
+    /// A 1x1 texture of group 0, bound when the view has no [`ViewStandInGroups`].
+    no_stand_in_groups: TextureView,
     bind_group_layout_restir: BindGroupLayoutDescriptor,
     bind_group_layout_world_cache_active_cells_dispatch: BindGroupLayoutDescriptor,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
@@ -71,6 +75,7 @@ type SolariLightingViewQuery = (
     &'static ViewPrepassTextures,
     &'static ViewUniformOffset,
     &'static PreviousViewUniformOffset,
+    Option<&'static ViewStandInGroups>,
 );
 
 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
@@ -81,6 +86,7 @@ type SolariLightingViewQuery = (
     &'static ViewUniformOffset,
     &'static PreviousViewUniformOffset,
     Option<&'static ViewDlssRayReconstructionTextures>,
+    Option<&'static ViewStandInGroups>,
 );
 
 pub fn solari_lighting(
@@ -100,6 +106,7 @@ pub fn solari_lighting(
         view_prepass_textures,
         view_uniform_offset,
         previous_view_uniform_offset,
+        stand_in_groups,
     ) = view.into_inner();
 
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
@@ -110,6 +117,7 @@ pub fn solari_lighting(
         view_uniform_offset,
         previous_view_uniform_offset,
         view_dlss_rr_textures,
+        stand_in_groups,
     ) = view.into_inner();
 
     let Some(pipelines) = solari_pipelines else {
@@ -206,6 +214,7 @@ pub fn solari_lighting(
     }
 
     let view_target_attachment = view_target.get_unsampled_color_attachment();
+    let stand_in_groups = stand_in_groups.map_or(&pipelines.no_stand_in_groups, |g| &g.0);
 
     let s = solari_lighting_resources;
     let bind_group = render_device.create_bind_group(
@@ -222,6 +231,7 @@ pub fn solari_lighting(
             previous_view_uniforms_binding.clone(),
             s.world_cache.as_entire_binding(),
             s.constants.as_entire_binding(),
+            stand_in_groups,
         )),
     );
 
@@ -245,6 +255,7 @@ pub fn solari_lighting(
                     previous_depth_buffer,
                     reservoirs.a.as_entire_binding(),
                     reservoirs.b.as_entire_binding(),
+                    stand_in_groups,
                 )),
             )
         });
@@ -400,6 +411,7 @@ pub fn solari_lighting(
 /// Initializes the Solari lighting pipelines at render startup.
 pub fn init_solari_lighting_pipelines(
     mut commands: Commands,
+    render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     scene_bindings: Res<RaytracingSceneBindings>,
     asset_server: Res<AssetServer>,
@@ -430,6 +442,7 @@ pub fn init_solari_lighting_pipelines(
                 uniform_buffer::<PreviousViewData>(true),
                 storage_buffer_sized(false, None),
                 uniform_buffer_sized(false, None),
+                texture_2d(TextureSampleType::Uint),
             ),
         ),
     );
@@ -453,6 +466,7 @@ pub fn init_solari_lighting_pipelines(
                 texture_depth_2d(),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
+                texture_2d(TextureSampleType::Uint),
             ),
         ),
     );
@@ -532,8 +546,23 @@ pub fn init_solari_lighting_pipelines(
         })
     };
 
+    // wgpu zero-initializes textures: group 0, none.
+    let no_stand_in_groups = render_device
+        .create_texture(&TextureDescriptor {
+            label: Some("solari_lighting_no_stand_in_groups"),
+            size: Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Uint,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&TextureViewDescriptor::default());
+
     commands.insert_resource(SolariLightingPipelines {
         bind_group_layout: bind_group_layout.clone(),
+        no_stand_in_groups,
         bind_group_layout_restir: bind_group_layout_restir.clone(),
         bind_group_layout_world_cache_active_cells_dispatch:
             bind_group_layout_world_cache_active_cells_dispatch.clone(),

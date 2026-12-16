@@ -39,6 +39,8 @@ pub struct GpuInstanceGeometryIds {
     triangle_count: u32,
     /// [`RaytracingStandIn::max_error`] (local units), negative for meshes that are drawn as traced.
     stand_in_error: f32,
+    /// [`RaytracingStandIn::group`], 0 for meshes that are drawn as traced.
+    stand_in_group: u32,
 }
 
 /// A world-from-local affine transform, stored transposed as three rows.
@@ -79,6 +81,7 @@ struct Instance {
     mesh: AssetId<Mesh>,
     material: AssetId<StandardMaterial>,
     stand_in_error: f32,
+    stand_in_group: u32,
     buffers: Option<(BufferId, BufferId)>,
 }
 
@@ -281,6 +284,9 @@ impl InstanceState {
             material: material_id,
             // The render world's stand-in is negative for instances that are none (extract.rs).
             stand_in_error: stand_in.map_or(-1.0, |s| s.max_error),
+            stand_in_group: stand_in
+                .filter(|s| s.max_error >= 0.0)
+                .map_or(0, |s| s.group.0.get()),
             buffers: previous.and_then(|instance| instance.buffers),
         };
         let resolved = self.resolve_instance(inputs, lights, entity, &mut instance);
@@ -346,6 +352,7 @@ impl InstanceState {
                 index_buffer_offset: index_slice.range.start,
                 triangle_count,
                 stand_in_error: instance.stand_in_error,
+                stand_in_group: instance.stand_in_group,
             },
         );
         self.material_ids.grow_and_set(slot, material_slot);

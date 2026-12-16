@@ -1,7 +1,7 @@
 use super::{meshlet_mesh_manager::MeshletMeshManager, MeshletMesh, MeshletMesh3d};
 use crate::{
     meshlet::asset::MeshletAabb, MeshFlags, MeshTransforms, MeshUniform, PreviousGlobalTransform,
-    RenderMaterialInstances,
+    RenderMaterialInstances, StandInGroup,
 };
 use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
 use bevy_camera::visibility::{InheritedVisibility, RenderLayers};
@@ -40,6 +40,9 @@ pub struct InstanceManager {
     pub instance_aabbs: StorageBuffer<Vec<MeshletAabb>>,
     /// Per-instance material ID.
     pub instance_material_ids: StorageBuffer<Vec<u32>>,
+    /// Per-instance [`StandInGroup`](crate::StandInGroup) (0 for none), resolved per pixel for views
+    /// with [`RequestStandInGroups`](crate::RequestStandInGroups).
+    pub instance_stand_in_groups: StorageBuffer<Vec<u32>>,
     /// Per-instance index to the root node of the instance's BVH.
     pub instance_bvh_root_nodes: StorageBuffer<Vec<u32>>,
     /// Per-view per-instance visibility bit. Used for [`RenderLayers`] and [`NotShadowCaster`] support.
@@ -75,6 +78,11 @@ impl InstanceManager {
                 buffer.set_label(Some("meshlet_instance_material_ids"));
                 buffer
             },
+            instance_stand_in_groups: {
+                let mut buffer = StorageBuffer::default();
+                buffer.set_label(Some("meshlet_instance_stand_in_groups"));
+                buffer
+            },
             instance_bvh_root_nodes: {
                 let mut buffer = StorageBuffer::default();
                 buffer.set_label(Some("meshlet_instance_bvh_root_nodes"));
@@ -101,6 +109,7 @@ impl InstanceManager {
         render_material_bindings: &RenderMaterialBindings,
         not_shadow_receiver: bool,
         not_shadow_caster: bool,
+        stand_in_group: Option<&StandInGroup>,
     ) {
         // Build a MeshUniform for the instance
         let transform = transform.affine();
@@ -150,6 +159,9 @@ impl InstanceManager {
         self.instance_uniforms.get_mut().push(mesh_uniform);
         self.instance_aabbs.get_mut().push(aabb);
         self.instance_material_ids.get_mut().push(0);
+        self.instance_stand_in_groups
+            .get_mut()
+            .push(StandInGroup::gpu_value(stand_in_group));
         self.instance_bvh_root_nodes.get_mut().push(root_bvh_node);
 
         self.scene_instance_count += 1;
@@ -179,6 +191,7 @@ impl InstanceManager {
         self.instance_uniforms.get_mut().clear();
         self.instance_aabbs.get_mut().clear();
         self.instance_material_ids.get_mut().clear();
+        self.instance_stand_in_groups.get_mut().clear();
         self.instance_bvh_root_nodes.get_mut().clear();
         self.view_instance_visibility
             .retain(|view_entity, _| entities.contains(*view_entity));
@@ -211,6 +224,7 @@ pub fn extract_meshlet_mesh_entities(
                     Option<&RenderLayers>,
                     Has<NotShadowReceiver>,
                     Has<NotShadowCaster>,
+                    Option<&StandInGroup>,
                 )>,
                 Res<AssetServer>,
                 ResMut<Assets<MeshletMesh>>,
@@ -249,6 +263,7 @@ pub fn extract_meshlet_mesh_entities(
         render_layers,
         not_shadow_receiver,
         not_shadow_caster,
+        stand_in_group,
     ) in &instances_query
     {
         // Skip hidden instances: the meshlet passes draw every instance that is extracted.
@@ -281,6 +296,7 @@ pub fn extract_meshlet_mesh_entities(
             &render_material_bindings,
             not_shadow_receiver,
             not_shadow_caster,
+            stand_in_group,
         );
     }
 }

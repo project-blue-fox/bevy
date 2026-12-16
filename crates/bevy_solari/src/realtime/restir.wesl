@@ -1,13 +1,13 @@
 //! https://intro-to-restir.cwyman.org/presentations/2023ReSTIR_Course_Notes.pdf
 
-import package::scene::bindings::set_stand_in_view;
+import package::scene::bindings::{set_stand_in_view, stand_in_origin_on_group, stand_in_origin_on_pixel};
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_u, sample_disk};
 import bevy_render::utils::octahedral_decode;
 import package::scene::brdf::{brdf_pdf, evaluate_brdf, F_AB};
 import package::realtime::gbuffer_utils::{gpixel_resolve, permute_pixel, pixel_dissimilar};
 import package::realtime::initial_path::{generate_initial_path, InitialSamplingResult};
-import package::realtime::bindings::{depth_buffer, empty_reservoir, gbuffer, reservoir_is_finite, load_motion_vector, previous_depth_buffer, previous_gbuffer, previous_view, reservoirs_a, reservoirs_b, Reservoir, constants, view, view_output};
+import package::realtime::bindings::{depth_buffer, stand_in_groups, empty_reservoir, gbuffer, reservoir_is_finite, load_motion_vector, previous_depth_buffer, previous_gbuffer, previous_view, reservoirs_a, reservoirs_b, Reservoir, constants, view, view_output};
 import package::scene::sampling::{balance_heuristic, calculate_resolved_light_contribution, is_finite3, isinf, isnan, LightSample, NULL_LIGHT_ID, power_heuristic, resolve_light_sample, ResolvedLightSample, trace_visibility, trace_visibility_previous_frame};
 import package::scene::bindings::{light_sources, LIGHT_NOT_PRESENT_THIS_FRAME, previous_frame_light_id_translations, RAY_T_MAX, RAY_T_MIN, ResolvedMaterial};
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
@@ -19,7 +19,7 @@ const SPATIAL_REUSE_RADIUS_PIXELS = 30.0;
 @compute @workgroup_size(8, 8, 1)
 fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
-    set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w);
+    set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w, textureLoad(stand_in_groups, global_id.xy, 0).r);
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);
     var rng = pixel_index + constants.frame_rng;
@@ -45,7 +45,7 @@ fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin
     let previous_camera_homogeneous = previous_view.world_from_clip * (previous_view.clip_from_view * vec4(0.0, 0.0, 0.0, 1.0));
     let previous_camera_world_position = previous_camera_homogeneous.xyz / previous_camera_homogeneous.w;
     let merge_result = merge_reservoirs(initial.reservoir, surface.world_position, surface.world_normal, surface.material,
-        temporal.reservoir, temporal.world_position, temporal.world_normal, temporal.material, previous_camera_world_position, &rng);
+        temporal.reservoir, temporal.world_position, temporal.world_normal, temporal.material, temporal.stand_in_group, previous_camera_world_position, &rng);
 
     store_reservoir_b(pixel_index, merge_result.merged_reservoir);
 }
@@ -70,7 +70,7 @@ fn store_reservoir_a(pixel_index: u32, reservoir: Reservoir) {
 @compute @workgroup_size(8, 8, 1)
 fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
-    set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w);
+    set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w, textureLoad(stand_in_groups, global_id.xy, 0).r);
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);
     var rng = pixel_index + constants.frame_rng + 0x6A09E667u;
@@ -88,7 +88,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let spatial = load_spatial_reservoir(global_id.xy, depth, surface.world_position, surface.world_normal, &rng);
     let merge_result = merge_reservoirs(input_reservoir, surface.world_position, surface.world_normal, surface.material,
-        spatial.reservoir, spatial.world_position, spatial.world_normal, spatial.material, view.world_position, &rng);
+        spatial.reservoir, spatial.world_position, spatial.world_normal, spatial.material, spatial.stand_in_group, view.world_position, &rng);
 
     store_reservoir_a(pixel_index, merge_result.merged_reservoir);
 
@@ -108,7 +108,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3<f32>, world_normal: vec3<f32>) -> NeighborInfo {
     if bool(constants.reset) {
-        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material());
+        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material(), 0u);
     }
 
     let motion_vector = load_motion_vector(pixel_id);
@@ -129,13 +129,15 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
     let temporal_depth = textureLoad(previous_depth_buffer, permuted_temporal_pixel_id, 0);
     let temporal_surface = gpixel_resolve(textureLoad(previous_gbuffer, permuted_temporal_pixel_id, 0), temporal_depth, permuted_temporal_pixel_id, view.main_pass_viewport.zw, previous_view.world_from_clip);
     if pixel_dissimilar(depth, world_position, temporal_surface.world_position, world_normal, temporal_surface.world_normal, view) {
-        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material());
+        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material(), 0u);
     }
 
     let temporal_pixel_index = permuted_temporal_pixel_id.x + permuted_temporal_pixel_id.y * u32(view.main_pass_viewport.z);
-    var temporal = NeighborInfo(reservoirs_a[temporal_pixel_index], temporal_surface.world_position, temporal_surface.world_normal, temporal_surface.material);
+    // The previous frame's groups are gone; the surface passed the similarity test above, so it is the
+    // one this pixel shows now.
+    var temporal = NeighborInfo(reservoirs_a[temporal_pixel_index], temporal_surface.world_position, temporal_surface.world_normal, temporal_surface.material, textureLoad(stand_in_groups, pixel_id, 0).r);
     if !reservoir_is_finite(temporal.reservoir) {
-        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material());
+        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material(), 0u);
     }
 
     // Check if the light selected in the previous frame no longer exists in the current frame (e.g. entity despawned)
@@ -144,7 +146,7 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
         let triangle_id = temporal.reservoir.light_sample.light_id & 0xFFFFu;
         let light_id = previous_frame_light_id_translations[previous_light_id];
         if light_id == LIGHT_NOT_PRESENT_THIS_FRAME {
-            return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material());
+            return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), empty_material(), 0u);
         }
         temporal.reservoir.light_sample.light_id = (light_id << 16u) | triangle_id;
     }
@@ -171,11 +173,11 @@ fn load_spatial_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3<
         let spatial_pixel_index = spatial_pixel_id.x + spatial_pixel_id.y * u32(view.main_pass_viewport.z);
         let spatial_reservoir = reservoirs_b[spatial_pixel_index];
         if reservoir_is_finite(spatial_reservoir) {
-            return NeighborInfo(spatial_reservoir, spatial_surface.world_position, spatial_surface.world_normal, spatial_surface.material);
+            return NeighborInfo(spatial_reservoir, spatial_surface.world_position, spatial_surface.world_normal, spatial_surface.material, textureLoad(stand_in_groups, spatial_pixel_id, 0).r);
         }
     }
 
-    return NeighborInfo(empty_reservoir(), world_position, world_normal, empty_material());
+    return NeighborInfo(empty_reservoir(), world_position, world_normal, empty_material(), 0u);
 }
 
 fn get_neighbor_pixel_id(center_pixel_id: vec2<u32>, search_radius: f32, rng: ptr<function, u32>) -> vec2<u32> {
@@ -189,6 +191,8 @@ struct NeighborInfo {
     world_position: vec3<f32>,
     world_normal: vec3<f32>,
     material: ResolvedMaterial,
+    // The `StandInGroup` of the neighbor's drawn surface (0 for none).
+    stand_in_group: u32,
 }
 
 fn empty_material() -> ResolvedMaterial {
@@ -225,6 +229,7 @@ fn merge_reservoirs(
     other_world_position: vec3<f32>,
     other_world_normal: vec3<f32>,
     other_material: ResolvedMaterial,
+    other_stand_in_group: u32,
     other_view_position: vec3<f32>,
     rng: ptr<function, u32>,
 ) -> ReservoirMergeResult {
@@ -291,10 +296,13 @@ fn merge_reservoirs(
         other_sample_at_canonical.target_function *= visibility;
     }
     if canonical_sample_at_other.target_function > 0.0 && canonical_sample_at_other_jacobian > 0.0 {
+        // From the neighbor's drawn surface: its stand-ins are the ones to skip.
+        stand_in_origin_on_group(other_stand_in_group);
         @if(SPATIAL_MERGE)
         let visibility = trace_visibility(other_world_position + other_world_normal * RAY_T_MIN, canonical_sample_at_other.sample_world_position);
         @else
         let visibility = trace_visibility_previous_frame(other_world_position + other_world_normal * RAY_T_MIN, canonical_sample_at_other.sample_world_position);
+        stand_in_origin_on_pixel();
         canonical_sample_at_other.target_function *= visibility;
     }
 

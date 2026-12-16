@@ -183,6 +183,7 @@ pub fn meshlet_visibility_buffer_raster(
         meshlet_view_resources,
         meshlet_view_bind_groups,
         resolve_material_depth_pipeline,
+        MeshletPipelines::resolve_material_depth_stand_in_groups(world),
         camera,
     );
     meshlet_view_resources
@@ -662,15 +663,45 @@ fn resolve_material_depth(
     meshlet_view_resources: &MeshletViewResources,
     meshlet_view_bind_groups: &MeshletViewBindGroups,
     resolve_material_depth_pipeline: &RenderPipeline,
+    stand_in_groups_pipeline: Option<&RenderPipeline>,
     camera: &ExtractedCamera,
 ) {
     if let (Some(material_depth), Some(resolve_material_depth_bind_group)) = (
         meshlet_view_resources.material_depth.as_ref(),
         meshlet_view_bind_groups.resolve_material_depth.as_ref(),
     ) {
+        // The stand-in groups go out with the material depth; cleared to 0 (no group) where no
+        // meshlet was drawn, and everywhere while their pipeline is still compiling.
+        let stand_in_groups = meshlet_view_resources
+            .stand_in_groups
+            .as_ref()
+            .map(|texture| RenderPassColorAttachment {
+                view: &texture.default_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(LinearRgba::BLACK.into()),
+                    store: StoreOp::Store,
+                },
+            });
+        let (pipeline, color_attachments) = match (stand_in_groups, stand_in_groups_pipeline) {
+            (Some(attachment), Some(pipeline)) => (pipeline, vec![Some(attachment)]),
+            (Some(attachment), None) => {
+                ctx.begin_tracked_render_pass(RenderPassDescriptor {
+                    label: Some("clear_stand_in_groups"),
+                    color_attachments: &[Some(attachment)],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                (resolve_material_depth_pipeline, vec![])
+            }
+            (None, _) => (resolve_material_depth_pipeline, vec![]),
+        };
         let mut resolve_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("resolve_material_depth"),
-            color_attachments: &[],
+            color_attachments: &color_attachments,
             depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                 view: &material_depth.default_view,
                 depth_ops: Some(Operations {
@@ -686,7 +717,7 @@ fn resolve_material_depth(
         if let Some(viewport) = &camera.viewport {
             resolve_pass.set_camera_viewport(viewport);
         }
-        resolve_pass.set_render_pipeline(resolve_material_depth_pipeline);
+        resolve_pass.set_render_pipeline(pipeline);
         resolve_pass.set_bind_group(0, resolve_material_depth_bind_group, &[]);
         resolve_pass.draw(0..3, 0..1);
     }

@@ -10,8 +10,10 @@ struct InstanceGeometryIds {
     index_buffer_id: u32,
     index_buffer_offset: u32,
     triangle_count: u32,
-    // `RaytracingStandIn::max_error` in the mesh's units; 0 when the mesh is drawn as traced.
+    // `RaytracingStandIn::max_error` in the mesh's units; negative when the mesh is drawn as traced.
     stand_in_error: f32,
+    // `RaytracingStandIn::group`; 0 when the mesh is drawn as traced.
+    stand_in_group: u32,
 }
 
 struct VertexBuffer { vertices: array<PackedVertex> }
@@ -110,6 +112,12 @@ const RAY_NO_CULL = 0xFFu;
 // and the ray continues behind them, at most twice (the calls are unrolled: Metal does not allow
 // reassigning a ray intersection).
 //
+// Only the stand-ins of the object the ray starts on are skipped: the hit instance's group must be
+// the origin's group, which passes set from the pixel the ray starts on (`set_stand_in_view`, the
+// meshlet renderer's per-pixel `StandInGroup`). A ray that starts anywhere else (a later path vertex,
+// the world cache, a pixel that is not virtual geometry) has group 0 and skips nothing, so other
+// objects' back faces, thin geometry and interiors are always hit.
+//
 // The drawn surface also deviates from what is traced by up to about a pixel where it is virtual
 // geometry (meshlet LOD picks clusters by their projected error) and where positions come from the
 // depth buffer. Passes that trace from the camera's pixels set the camera with `set_stand_in_view`;
@@ -119,8 +127,13 @@ var<private> stand_in_view_position: vec3<f32>;
 // The world size of one pixel 1 m in front of the camera (perspective), or everywhere (orthographic).
 var<private> stand_in_pixel_per_metre: f32;
 var<private> stand_in_pixel_fixed: f32;
+// The group of the pixel being shaded, and the group of the surface the next rays start on.
+var<private> stand_in_pixel_group: u32;
+var<private> stand_in_origin_group: u32;
 
-fn set_stand_in_view(view_position: vec3<f32>, clip_from_view: mat4x4<f32>, viewport_height: f32) {
+fn set_stand_in_view(view_position: vec3<f32>, clip_from_view: mat4x4<f32>, viewport_height: f32, pixel_group: u32) {
+    stand_in_pixel_group = pixel_group;
+    stand_in_origin_group = pixel_group;
     stand_in_view_position = view_position;
     let pixel = 2.0 / (clip_from_view[1][1] * viewport_height);
     if clip_from_view[3][3] == 1.0 {
@@ -128,6 +141,21 @@ fn set_stand_in_view(view_position: vec3<f32>, clip_from_view: mat4x4<f32>, view
     } else {
         stand_in_pixel_per_metre = pixel;
     }
+}
+
+// Rays from here on start away from the pixel's drawn surface (a later path vertex): skip nothing.
+fn stand_in_origin_off_pixel() {
+    stand_in_origin_group = 0u;
+}
+
+// Rays from here on start on the shaded pixel's drawn surface again.
+fn stand_in_origin_on_pixel() {
+    stand_in_origin_group = stand_in_pixel_group;
+}
+
+// Rays from here on start on the drawn surface of another pixel, with that pixel's group.
+fn stand_in_origin_on_group(group: u32) {
+    stand_in_origin_group = group;
 }
 
 fn trace_ray_once(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
@@ -158,11 +186,19 @@ fn skip_stand_in_hit(hit: RayIntersection, ray_origin: vec3<f32>, ray_direction:
     if hit.kind == RAY_QUERY_INTERSECTION_NONE {
         return false;
     }
+    // Not a ray from a pixel's drawn surface: nothing to skip.
+    if stand_in_origin_group == 0u {
+        return false;
+    }
     let ids = geometry_ids[hit.instance_custom_data];
     // Negative: not a stand-in, drawn as traced. The instance data is this frame's: a hit in the
     // previous frame's TLAS can name a slot that now holds another mesh, so the triangle is checked
     // against this mesh's count before its vertices are read (Solari itself never resolves those hits).
     if ids.stand_in_error < 0.0 || hit.primitive_index >= ids.triangle_count {
+        return false;
+    }
+    // Another object's stand-in: a real hit.
+    if ids.stand_in_group != stand_in_origin_group {
         return false;
     }
     var affine = transforms[hit.instance_custom_data];

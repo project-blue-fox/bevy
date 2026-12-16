@@ -1,7 +1,7 @@
 use super::{prepare::SolariLightingResources, SolariLighting};
 use bevy_camera::Camera;
 use bevy_ecs::system::{Commands, ResMut};
-use bevy_pbr::deferred::SkipDeferredLighting;
+use bevy_pbr::{deferred::SkipDeferredLighting, RequestStandInGroups, ViewStandInGroups};
 use bevy_render::{sync_world::RenderEntity, MainWorld};
 
 pub fn extract_solari_lighting(mut main_world: ResMut<MainWorld>, mut commands: Commands) {
@@ -14,13 +14,22 @@ pub fn extract_solari_lighting(mut main_world: ResMut<MainWorld>, mut commands: 
         if let Some(mut solari_lighting) = solari_lighting
             && camera.is_active
         {
-            entity_commands.insert((solari_lighting.clone(), SkipDeferredLighting));
+            // The meshlet renderer resolves this frame's stand-in groups afresh (or none at all).
+            entity_commands
+                .insert((
+                    solari_lighting.clone(),
+                    SkipDeferredLighting,
+                    RequestStandInGroups,
+                ))
+                .remove::<ViewStandInGroups>();
             solari_lighting.reset = false;
         } else {
             entity_commands.remove::<(
                 SolariLighting,
                 SolariLightingResources,
                 SkipDeferredLighting,
+                RequestStandInGroups,
+                ViewStandInGroups,
             )>();
         }
     }

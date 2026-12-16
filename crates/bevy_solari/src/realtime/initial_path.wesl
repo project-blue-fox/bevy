@@ -6,7 +6,7 @@ import package::scene::brdf::{brdf_pdf, evaluate_and_sample_brdf, evaluate_brdf,
 import package::realtime::presample_light_tiles::unpack_resolved_light_sample;
 import package::realtime::bindings::{empty_reservoir, light_tile_resolved_samples, light_tile_samples, Reservoir, constants, view};
 import package::scene::sampling::{calculate_resolved_light_contribution, isinf, LightSample, NULL_LIGHT_ID, power_heuristic, trace_visibility, sample_environment_map_light};
-import package::scene::bindings::{light_sources, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, trace_ray};
+import package::scene::bindings::{light_sources, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, stand_in_origin_off_pixel, stand_in_origin_on_pixel, trace_ray};
 import package::realtime::world_cache_query::{get_cell_size, query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
 @if(DLSS_RR_GUIDE_BUFFERS)
@@ -173,7 +173,8 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
             break;
         }
 
-        // Advance to the next vertex
+        // Advance to the next vertex: a traced surface, where no stand-in is skipped
+        stand_in_origin_off_pixel();
         path.ray_origin = ray_hit.world_position + (ray_hit.geometric_world_normal * RAY_T_MIN);
         path.normal = ray_hit.world_normal;
         path.wo = -next_bounce.wi;
@@ -193,6 +194,8 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
             path.throughput_past_first_hit /= rr;
         }
     }
+
+    stand_in_origin_on_pixel();
 
     var result: InitialSamplingResult;
     result.radiance = path.radiance;

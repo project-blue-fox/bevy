@@ -1,7 +1,10 @@
 use super::{
     instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager, NoMeshletRendering,
 };
-use crate::{CachedShadowView, LightEntity, ShadowView, ViewLightEntities};
+use crate::{
+    CachedShadowView, LightEntity, RequestStandInGroups, ShadowView, ViewLightEntities,
+    ViewStandInGroups,
+};
 use bevy_camera::{visibility::RenderLayers, Camera3d};
 use bevy_core_pipeline::{
     mip_generation::experimental::depth::{self, ViewDepthPyramid},
@@ -415,6 +418,7 @@ impl ResourceManager {
                         texture_storage_2d(TextureFormat::R64Uint, StorageTextureAccess::ReadOnly),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
                     ),
                 ),
             ),
@@ -509,6 +513,8 @@ pub struct MeshletViewResources {
     pub depth_pyramid: ViewDepthPyramid,
     previous_depth_pyramid: TextureView,
     pub material_depth: Option<CachedTexture>,
+    /// Per-pixel [`StandInGroup`](crate::StandInGroup), see [`ViewStandInGroups`].
+    pub stand_in_groups: Option<CachedTexture>,
     pub view_size: UVec2,
     not_shadow_view: bool,
 }
@@ -566,6 +572,7 @@ pub fn prepare_meshlet_per_frame_resources(
             AnyOf<(&Camera3d, &ShadowView)>,
             Option<&LightEntity>,
             Has<CachedShadowView>,
+            Has<RequestStandInGroups>,
         ),
         Without<NoMeshletRendering>,
     >,
@@ -590,6 +597,9 @@ pub fn prepare_meshlet_per_frame_resources(
         .write_buffer(&render_device, &render_queue);
     instance_manager
         .instance_material_ids
+        .write_buffer(&render_device, &render_queue);
+    instance_manager
+        .instance_stand_in_groups
         .write_buffer(&render_device, &render_queue);
     instance_manager
         .instance_bvh_root_nodes
@@ -617,7 +627,16 @@ pub fn prepare_meshlet_per_frame_resources(
         .flat_map(|lights| lights.lights.iter().copied())
         .collect();
 
-    for (view_entity, view, render_layers, (_, shadow_view), light_entity, cached) in &views {
+    for (
+        view_entity,
+        view,
+        render_layers,
+        (_, shadow_view),
+        light_entity,
+        cached,
+        wants_stand_in_groups,
+    ) in &views
+    {
         if matches!(light_entity, Some(LightEntity::Directional { .. }))
             && !meshlet_cascades.contains(&view_entity)
         {
@@ -817,6 +836,28 @@ pub fn prepare_meshlet_per_frame_resources(
             view_formats: &[],
         };
 
+        // Resolved next to the material depth, only for views that ask (ray-traced lighting).
+        let stand_in_groups = (not_shadow_view && wants_stand_in_groups).then(|| {
+            texture_cache.get(
+                &render_device,
+                TextureDescriptor {
+                    label: Some("meshlet_stand_in_groups"),
+                    size: view.viewport.zw().to_extents(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::R32Uint,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        });
+        if let Some(texture) = &stand_in_groups {
+            commands
+                .entity(view_entity)
+                .insert(ViewStandInGroups(texture.default_view.clone()));
+        }
+
         commands.entity(view_entity).insert(MeshletViewResources {
             scene_instance_count: instance_manager.scene_instance_count,
             rightmost_slot: resource_manager.cull_queue_rightmost_slot,
@@ -848,6 +889,7 @@ pub fn prepare_meshlet_per_frame_resources(
             previous_depth_pyramid,
             material_depth: not_shadow_view
                 .then(|| texture_cache.get(&render_device, material_depth)),
+            stand_in_groups,
             view_size: view.viewport.zw(),
             not_shadow_view,
         });
@@ -1197,6 +1239,7 @@ pub fn prepare_meshlet_view_bind_groups(
                         .visibility_buffer_raster_clusters
                         .as_entire_binding(),
                     instance_manager.instance_material_ids.binding().unwrap(),
+                    instance_manager.instance_stand_in_groups.binding().unwrap(),
                 )),
             )
         });

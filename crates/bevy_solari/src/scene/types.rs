@@ -2,7 +2,7 @@ use bevy_asset::Handle;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{component::Component, prelude::ReflectComponent, template::FromTemplate};
 use bevy_mesh::Mesh;
-use bevy_pbr::{MeshMaterial3d, StandardMaterial};
+use bevy_pbr::{MeshMaterial3d, StandInGroup, StandardMaterial};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_render::sync_world::SyncToRenderWorld;
 use bevy_transform::components::Transform;
@@ -29,7 +29,10 @@ pub struct RaytracingMesh3d(pub Handle<Mesh>);
 /// below the simplified one, and would then hit the stand-in's back face at once: the drawn surface
 /// shadows itself in blotches. With this component, a hit on this instance is skipped when it lies on
 /// the back of its triangle and closer to the ray's origin than `max_error`; the ray continues behind
-/// it. Front faces and hits farther away still count, so real occluders keep their shadows.
+/// it. Front faces and hits farther away still count, so real occluders keep their shadows. Only
+/// rays that start on a pixel showing the same [`StandInGroup`] (the drawn object this stands in
+/// for) skip anything: other objects' stand-ins, and every ray that starts elsewhere (a later bounce,
+/// the world cache, a pixel that is no virtual geometry), always hit it.
 ///
 /// `max_error` is the largest distance between the stand-in and the drawn surface, in the mesh's own
 /// units; the instance's largest scale factor is applied on the GPU. `0.0` suits the mesh itself
@@ -40,4 +43,6 @@ pub struct RaytracingMesh3d(pub Handle<Mesh>);
 pub struct RaytracingStandIn {
     /// The largest distance between this mesh and the geometry it stands in for (local units).
     pub max_error: f32,
+    /// The drawn object this stands in for; its drawn meshlet meshes carry the same group.
+    pub group: StandInGroup,
 }

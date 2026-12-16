@@ -18,6 +18,13 @@ enable wgpu_ray_query;
 @group(1) @binding(8) var<storage, read_write> world_cache: WorldCache;
 @group(1) @binding(9) var<uniform> constants: SolariLightingSettings;
 
+// The `StandInGroup` of the meshlet instance each pixel shows (0 for none, and everywhere when the
+// view draws no virtual geometry): rays from a pixel skip back faces only of its own stand-ins.
+@if(!RESTIR)
+@group(1) @binding(10) var stand_in_groups: texture_2d<u32>;
+@if(RESTIR)
+@group(1) @binding(14) var stand_in_groups: texture_2d<u32>;
+
 @if(RESTIR) {
 @group(1) @binding(10) var previous_gbuffer: texture_2d<u32>;
 @group(1) @binding(11) var previous_depth_buffer: texture_depth_2d;
