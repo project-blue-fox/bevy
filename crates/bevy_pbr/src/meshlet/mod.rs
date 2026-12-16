@@ -11,6 +11,7 @@ mod persistent_buffer;
 mod persistent_buffer_impls;
 mod pipelines;
 mod resource_manager;
+mod shadow_changes;
 mod visibility_buffer_raster_node;
 
 pub(crate) use self::{
@@ -54,10 +55,7 @@ use bevy_camera::{
 };
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
-    prepass::{
-        node::early_prepass,
-        DeferredPrepass, MotionVectorPrepass, NormalPrepass,
-    },
+    prepass::{node::early_prepass, DeferredPrepass, MotionVectorPrepass, NormalPrepass},
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_derive::{Deref, DerefMut};
@@ -165,7 +163,20 @@ impl Plugin for MeshletPlugin {
 
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
-            .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default());
+            .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
+            .add_systems(
+                bevy_app::PostUpdate,
+                shadow_changes::collect_meshlet_shadow_caster_changes
+                    .run_if(
+                        bevy_ecs::schedule::common_conditions::any_with_component::<
+                            bevy_light::StaggeredCascades,
+                        >,
+                    )
+                    .after(bevy_light::SimulationLightSystems::CollectShadowCasterChanges)
+                    .before(bevy_light::SimulationLightSystems::UpdateDirectionalLightCascades)
+                    .after(bevy_transform::TransformSystems::Propagate)
+                    .after(visibility::VisibilitySystems::VisibilityPropagate),
+            );
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;

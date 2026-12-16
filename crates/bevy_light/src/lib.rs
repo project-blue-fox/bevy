@@ -45,8 +45,10 @@ pub use atmosphere::Atmosphere;
 mod volumetric;
 pub use volumetric::{FogVolume, VolumetricFog, VolumetricLight};
 pub mod cascade;
+mod caster_changes;
 use cascade::build_directional_light_cascades;
 pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, StaggeredCascades};
+pub use caster_changes::{collect_shadow_caster_changes, ShadowCasterChanges, WorldBox};
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,
@@ -165,6 +167,7 @@ pub struct LightPlugin;
 impl Plugin for LightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GlobalAmbientLight>()
+            .init_resource::<ShadowCasterChanges>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
             .init_asset::<ScatteringMedium>()
@@ -235,6 +238,13 @@ impl Plugin for LightPlugin {
                     )
                         .in_set(SimulationLightSystems::UpdateBounds)
                         .before(VisibilitySystems::UpdateFrusta),
+                    collect_shadow_caster_changes
+                        .run_if(any_with_component::<StaggeredCascades>)
+                        .in_set(SimulationLightSystems::CollectShadowCasterChanges)
+                        .after(TransformSystems::Propagate)
+                        .after(VisibilitySystems::VisibilityPropagate)
+                        .after(VisibilitySystems::CalculateBounds)
+                        .before(SimulationLightSystems::UpdateDirectionalLightCascades),
                     build_directional_light_cascades
                         .in_set(SimulationLightSystems::UpdateDirectionalLightCascades)
                         .after(TransformSystems::Propagate)
@@ -324,6 +334,10 @@ pub enum SimulationLightSystems {
     UpdateBounds,
     /// After this set, all lights have been clustered.
     AssignLightsToClusters,
+    /// After this set, [`ShadowCasterChanges`] holds the shadow casters that changed this frame
+    /// (only while a light has [`StaggeredCascades`]). Plugins that add their own changes do so
+    /// after it and before [`SimulationLightSystems::UpdateDirectionalLightCascades`].
+    CollectShadowCasterChanges,
     /// After this set, all directional light cascades are up to date.
     UpdateDirectionalLightCascades,
     /// After this set, the frusta of shadow-casting point lights, spot lights, and directional lights are up to date.

@@ -6,7 +6,7 @@ use bevy_math::{ops, Mat4, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
-use crate::{DirectionalLight, DirectionalLightShadowMap};
+use crate::{DirectionalLight, DirectionalLightShadowMap, ShadowCasterChanges};
 
 /// Controls how cascaded shadow mapping works.
 /// Prefer using [`CascadeShadowConfigBuilder`] to construct an instance.
@@ -217,6 +217,11 @@ impl Default for Cascade {
 /// projection or shadow map size changes, or when the light turned by more than
 /// [`StaggeredCascades::MAX_LIGHT_TURN_DEGREES`] since the cascade was last drawn.
 ///
+/// A kept cascade is also redrawn when a shadow caster inside its map changed this frame (see
+/// [`ShadowCasterChanges`]): spawned or despawned, moved, shown or hidden, another mesh or bounds,
+/// shadow casting turned on or off, or a [`VisibilityRange`](bevy_camera::visibility::VisibilityRange)
+/// boundary crossed. Changes made only in a shader (wind) are not seen.
+///
 /// With several cameras drawing shadows of the same light, the renderer shares the cascade layers
 /// between them and redraws every cascade every frame.
 #[derive(Component, Clone, Debug, Reflect)]
@@ -279,6 +284,7 @@ pub fn build_directional_light_cascades(
         &mut Cascades,
         Option<&StaggeredCascades>,
     )>,
+    caster_changes: Option<Res<ShadowCasterChanges>>,
     mut frame: Local<u64>,
 ) {
     let frame_index = *frame;
@@ -356,6 +362,9 @@ pub fn build_directional_light_cascades(
                         return fresh;
                     };
                     if !staggered.is_due(cascade_index, frame_index)
+                        && !caster_changes
+                            .as_ref()
+                            .is_some_and(|changes| changes.touch(&old.clip_from_world))
                         && old_cascade_still_valid(
                             old,
                             &fresh,
@@ -537,8 +546,15 @@ mod tests {
             if let Some(staggered) = staggered {
                 world.entity_mut(light).insert(staggered);
             }
+            world.init_resource::<ShadowCasterChanges>();
             let mut schedule = Schedule::default();
-            schedule.add_systems(build_directional_light_cascades);
+            schedule.add_systems(
+                (
+                    crate::collect_shadow_caster_changes,
+                    build_directional_light_cascades,
+                )
+                    .chain(),
+            );
             Self {
                 world,
                 schedule,
@@ -742,6 +758,90 @@ mod tests {
                 .shadow_maps_enabled = true;
         });
         assert_eq!(flags, [true; 4]);
+    }
+
+    fn spawn_caster(scene: &mut Scene, at: Vec3) -> Entity {
+        scene
+            .world
+            .spawn((
+                GlobalTransform::from(Transform::from_translation(at)),
+                bevy_camera::primitives::Aabb {
+                    center: Vec3A::ZERO,
+                    half_extents: Vec3A::splat(0.5),
+                },
+            ))
+            .id()
+    }
+
+    /// The camera looks along -z from (3, 2, 1): a point 60 m ahead lies in the far cascades only.
+    const AHEAD_60M: Vec3 = Vec3::new(3.0, 0.0, -59.0);
+
+    #[test]
+    fn a_caster_spawned_in_a_kept_cascade_redraws_it() {
+        let flags = flags_after(|scene| {
+            spawn_caster(scene, AHEAD_60M);
+        });
+        assert!(flags[3], "{flags:?}");
+        // Cascade 0 (up to 10 m) is drawn anyway; it does not see the caster.
+        assert!(flags[0]);
+    }
+
+    #[test]
+    fn a_caster_far_outside_every_map_redraws_nothing() {
+        let flags = flags_after(|scene| {
+            spawn_caster(scene, Vec3::new(5000.0, 0.0, 5000.0));
+        });
+        assert_eq!(flags, [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_caster_that_moves_hides_or_stops_casting_redraws_its_cascade() {
+        // A caster placed before the frames that the helper runs, then changed in frame 8.
+        let run = |change: fn(&mut Scene, Entity)| {
+            let mut scene = Scene::new(Some(StaggeredCascades::default()));
+            let caster = spawn_caster(&mut scene, AHEAD_60M);
+            for _ in 0..8 {
+                scene.frame();
+            }
+            change(&mut scene, caster);
+            refreshed(&scene.frame())
+        };
+        let moved = run(|scene, e| {
+            *scene.world.get_mut::<GlobalTransform>(e).unwrap() =
+                Transform::from_translation(AHEAD_60M + Vec3::X).into();
+        });
+        assert!(moved[3], "moved: {moved:?}");
+        let no_cast = run(|scene, e| {
+            scene.world.entity_mut(e).insert(crate::NotShadowCaster);
+        });
+        assert!(no_cast[3], "NotShadowCaster: {no_cast:?}");
+        let despawned = run(|scene, e| {
+            scene.world.despawn(e);
+        });
+        assert!(despawned[3], "despawned: {despawned:?}");
+        let untouched = run(|_, _| {});
+        assert_eq!(untouched, [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_caster_crossing_its_visibility_range_redraws_its_cascade() {
+        let mut scene = Scene::new(Some(StaggeredCascades::default()));
+        let caster = spawn_caster(&mut scene, AHEAD_60M);
+        scene
+            .world
+            .entity_mut(caster)
+            .insert(bevy_camera::visibility::VisibilityRange {
+                start_margin: 0.0..0.0,
+                end_margin: 70.0..80.0,
+                use_aabb: false,
+            });
+        for _ in 0..8 {
+            scene.frame();
+        }
+        // The camera backs off by 15 m: the caster (now ~75 m away) starts fading out.
+        scene.set_camera(Transform::from_xyz(3.0, 2.0, 16.0));
+        let flags = refreshed(&scene.frame());
+        assert!(flags[3], "{flags:?}");
     }
 
     #[test]
