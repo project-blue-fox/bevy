@@ -177,7 +177,7 @@ pub struct Cascades {
 /// some overlap for blending at cascade transitions. Farther away cascades
 /// are larger and have a lower effective shadowmap texel per world unit
 /// resolution. All cascades have the same pixel dimensions however.
-#[derive(Clone, Debug, Default, Reflect)]
+#[derive(Clone, Debug, Reflect)]
 #[reflect(Clone, Default)]
 pub struct Cascade {
     /// The transform of the light, i.e. the view to world matrix.
@@ -190,6 +190,82 @@ pub struct Cascade {
     pub clip_from_world: Mat4,
     /// Size of each shadow map texel in world units.
     pub texel_size: f32,
+    /// Whether this cascade's shadow map is drawn this frame.
+    ///
+    /// Always `true` unless the light has [`StaggeredCascades`]. When `false`, the matrices above are
+    /// exactly those of the frame the map was last drawn in, and the renderer keeps that map.
+    pub refresh: bool,
+}
+
+impl Default for Cascade {
+    fn default() -> Self {
+        Self {
+            world_from_cascade: Mat4::default(),
+            clip_from_cascade: Mat4::default(),
+            clip_from_world: Mat4::default(),
+            texel_size: 0.0,
+            refresh: true,
+        }
+    }
+}
+
+/// Redraws the far shadow cascades of a [`DirectionalLight`] only every few frames.
+///
+/// Between redraws a cascade keeps its matrices, and the renderer keeps its shadow map, so the
+/// shadows read the same texels as a fresh map would (cascades are snapped to whole texels). A
+/// cascade is redrawn early when its old map no longer covers the camera's view of it, when the
+/// projection or shadow map size changes, or when the light turned by more than
+/// [`StaggeredCascades::MAX_LIGHT_TURN_DEGREES`] since the cascade was last drawn.
+///
+/// With several cameras drawing shadows of the same light, the renderer shares the cascade layers
+/// between them and redraws every cascade every frame.
+#[derive(Component, Clone, Debug, Reflect)]
+#[reflect(Component, Default, Debug, Clone)]
+pub struct StaggeredCascades {
+    /// The redraw interval in frames per cascade index; 1 redraws every frame. Cascades beyond the
+    /// end of the list use its last entry; an empty list redraws every cascade every frame.
+    pub intervals: Vec<u32>,
+}
+
+impl Default for StaggeredCascades {
+    /// The nearest cascade every frame, the next ones every 2nd, 4th and 8th frame.
+    fn default() -> Self {
+        Self {
+            intervals: vec![1, 2, 4, 8],
+        }
+    }
+}
+
+impl StaggeredCascades {
+    /// A cascade is redrawn at once when the light turned by more than this since it was drawn.
+    pub const MAX_LIGHT_TURN_DEGREES: f32 = 0.5;
+
+    /// Depth range added on both sides of a staggered cascade, as a fraction of its diameter, so
+    /// that moving the camera rarely leaves the old map's depth range.
+    pub const DEPTH_MARGIN: f32 = 0.5;
+
+    /// Texels kept free at the border of an old map when checking that it still covers the view,
+    /// for the filter kernel and the normal bias.
+    pub const COVERAGE_BORDER_TEXELS: f32 = 4.0;
+
+    /// The redraw interval of a cascade, at least 1.
+    pub fn interval(&self, cascade_index: usize) -> u32 {
+        self.intervals
+            .get(cascade_index)
+            .or(self.intervals.last())
+            .copied()
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// Whether a cascade is due for its scheduled redraw in `frame`.
+    ///
+    /// Interval `n` redraws in frames where `(frame + n / 2) % n == 0`, so power-of-two intervals
+    /// never share a frame: with 1, 2, 4, 8 a frame draws cascade 0 and at most one other.
+    pub fn is_due(&self, cascade_index: usize, frame: u64) -> bool {
+        let n = u64::from(self.interval(cascade_index));
+        n == 1 || (frame + n / 2).is_multiple_of(n)
+    }
 }
 
 /// Sets up [`Cascades`] for all shadow mapped [`DirectionalLight`]s.
@@ -201,8 +277,13 @@ pub fn build_directional_light_cascades(
         &DirectionalLight,
         &CascadeShadowConfig,
         &mut Cascades,
+        Option<&StaggeredCascades>,
     )>,
+    mut frame: Local<u64>,
 ) {
+    let frame_index = *frame;
+    *frame = frame.wrapping_add(1);
+
     let views = views
         .iter()
         .filter_map(|(entity, transform, projection, camera)| {
@@ -214,11 +295,21 @@ pub fn build_directional_light_cascades(
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades) in &mut lights {
+    for (transform, directional_light, cascades_config, mut cascades, staggered) in &mut lights {
         if !directional_light.shadow_maps_enabled {
+            if staggered.is_some() {
+                // Turning shadows back on must draw every cascade.
+                cascades.cascades.clear();
+            }
             continue;
         }
-        cascades.cascades.clear();
+        let previous = match staggered {
+            Some(_) => core::mem::take(&mut cascades.cascades),
+            None => {
+                cascades.cascades.clear();
+                EntityHashMap::default()
+            }
+        };
 
         // It is very important to the numerical and thus visual stability of shadows that
         // `world_from_light` has orthogonal upper-left 3x3 and zero translation.
@@ -237,17 +328,50 @@ pub fn build_directional_light_cascades(
             let near_bounds = [cascades_config.minimum_distance]
                 .into_iter()
                 .chain(far_bounds.clone().map(|bound| overlap_factor * bound));
+            let num_cascades = cascades_config.bounds.len();
+            let previous_cascades = previous
+                .get(&view_entity)
+                .filter(|previous| previous.len() == num_cascades);
             let view_cascades = near_bounds
                 .zip(far_bounds)
-                .map(|(near_bound, far_bound)| {
+                .enumerate()
+                .map(|(cascade_index, (near_bound, far_bound))| {
                     // Negate bounds as -z is camera forward direction.
                     let corners = projection.get_frustum_corners(-near_bound, -far_bound);
-                    calculate_cascade(
+                    let staggered = staggered.filter(|s| s.interval(cascade_index) > 1);
+                    let fresh = calculate_cascade(
                         corners,
                         directional_light_shadow_map.size as f32,
                         world_from_light,
                         light_view_from_camera,
-                    )
+                        if staggered.is_some() {
+                            StaggeredCascades::DEPTH_MARGIN
+                        } else {
+                            0.0
+                        },
+                    );
+                    let (Some(staggered), Some(old)) =
+                        (staggered, previous_cascades.map(|c| &c[cascade_index]))
+                    else {
+                        return fresh;
+                    };
+                    if !staggered.is_due(cascade_index, frame_index)
+                        && old_cascade_still_valid(
+                            old,
+                            &fresh,
+                            world_from_light,
+                            world_from_view,
+                            &corners,
+                            directional_light_shadow_map.size as f32,
+                        )
+                    {
+                        Cascade {
+                            refresh: false,
+                            ..old.clone()
+                        }
+                    } else {
+                        fresh
+                    }
                 })
                 .collect();
             cascades.cascades.insert(view_entity, view_cascades);
@@ -261,11 +385,41 @@ pub fn build_directional_light_cascades(
 /// first the bottom right, top right, top left, bottom left for the near plane, then similar for the far plane.
 ///
 /// See this [reference](https://developer.download.nvidia.com/SDK/10.5/opengl/src/cascaded_shadow_maps/doc/cascaded_shadow_maps.pdf) for more details.
+/// Whether a cascade kept from an earlier frame can still be used instead of `fresh`, the cascade
+/// fitted to the current view: same texel size, the light turned by less than
+/// [`StaggeredCascades::MAX_LIGHT_TURN_DEGREES`] since `old` was drawn (measured against the light
+/// direction `old` was drawn with, so a slowly turning sun only lags one interval), and every
+/// corner of the view's current frustum slice inside the old map.
+fn old_cascade_still_valid(
+    old: &Cascade,
+    fresh: &Cascade,
+    world_from_light: Mat4,
+    world_from_view: Mat4,
+    frustum_corners: &[Vec3A; 8],
+    cascade_texture_size: f32,
+) -> bool {
+    if old.texel_size != fresh.texel_size {
+        return false;
+    }
+    let old_light_z = old.world_from_cascade.z_axis.truncate();
+    let light_z = world_from_light.z_axis.truncate();
+    if old_light_z.dot(light_z) < ops::cos(StaggeredCascades::MAX_LIGHT_TURN_DEGREES.to_radians()) {
+        return false;
+    }
+    let clip_from_view = old.clip_from_world * world_from_view;
+    let limit = 1.0 - 2.0 * StaggeredCascades::COVERAGE_BORDER_TEXELS / cascade_texture_size;
+    frustum_corners.iter().all(|&corner| {
+        let clip = clip_from_view.transform_point3a(corner);
+        clip.x.abs() <= limit && clip.y.abs() <= limit && (0.0..=1.0).contains(&clip.z)
+    })
+}
+
 fn calculate_cascade(
     frustum_corners: [Vec3A; 8],
     cascade_texture_size: f32,
     world_from_light: Mat4,
     light_from_camera: Mat4,
+    depth_margin: f32,
 ) -> Cascade {
     let mut min = Vec3A::splat(f32::MAX);
     let mut max = Vec3A::splat(f32::MIN);
@@ -285,6 +439,13 @@ fn calculate_cascade(
     let body_diagonal = (frustum_corners[0] - frustum_corners[6]).length_squared();
     let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
     let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
+
+    // A staggered cascade is kept for several frames: widen its depth range so that the camera
+    // can move towards or away from the light without leaving it.
+    if depth_margin > 0.0 {
+        min.z -= depth_margin * cascade_diameter;
+        max.z += depth_margin * cascade_diameter;
+    }
 
     // NOTE: If we ensure that cascade_texture_size is a power of 2, then as we made cascade_diameter an
     //       integer, cascade_texel_size is then an integer multiple of a power of 2 and can be
@@ -332,5 +493,284 @@ fn calculate_cascade(
         clip_from_cascade,
         clip_from_world,
         texel_size: cascade_texel_size,
+        refresh: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_camera::PerspectiveProjection;
+    use bevy_ecs::schedule::Schedule;
+    use bevy_math::{Quat, Vec3};
+    use bevy_transform::components::Transform;
+
+    struct Scene {
+        world: World,
+        schedule: Schedule,
+        camera: Entity,
+        light: Entity,
+    }
+
+    impl Scene {
+        fn new(staggered: Option<StaggeredCascades>) -> Self {
+            let mut world = World::new();
+            world.insert_resource(DirectionalLightShadowMap { size: 2048 });
+            let camera = world
+                .spawn((
+                    Camera::default(),
+                    Projection::Perspective(PerspectiveProjection::default()),
+                    GlobalTransform::from(Transform::from_xyz(3.0, 2.0, 1.0)),
+                ))
+                .id();
+            let light = world
+                .spawn((
+                    DirectionalLight {
+                        shadow_maps_enabled: true,
+                        ..Default::default()
+                    },
+                    CascadeShadowConfig::default(),
+                    Cascades::default(),
+                    GlobalTransform::from(sun(0.0)),
+                ))
+                .id();
+            if let Some(staggered) = staggered {
+                world.entity_mut(light).insert(staggered);
+            }
+            let mut schedule = Schedule::default();
+            schedule.add_systems(build_directional_light_cascades);
+            Self {
+                world,
+                schedule,
+                camera,
+                light,
+            }
+        }
+
+        fn frame(&mut self) -> Vec<Cascade> {
+            self.schedule.run(&mut self.world);
+            self.world
+                .get::<Cascades>(self.light)
+                .unwrap()
+                .cascades
+                .get(&self.camera)
+                .cloned()
+                .unwrap()
+        }
+
+        fn set_camera(&mut self, transform: Transform) {
+            *self.world.get_mut::<GlobalTransform>(self.camera).unwrap() = transform.into();
+        }
+
+        fn set_sun(&mut self, degrees: f32) {
+            *self.world.get_mut::<GlobalTransform>(self.light).unwrap() = sun(degrees).into();
+        }
+    }
+
+    /// A sun 50 degrees up, turned about the vertical axis by `degrees`.
+    fn sun(degrees: f32) -> Transform {
+        Transform::from_rotation(
+            Quat::from_rotation_y(degrees.to_radians()) * Quat::from_rotation_x(-0.87),
+        )
+    }
+
+    fn refreshed(cascades: &[Cascade]) -> Vec<bool> {
+        cascades.iter().map(|c| c.refresh).collect()
+    }
+
+    #[test]
+    fn schedule_spreads_far_cascades_over_frames() {
+        let staggered = StaggeredCascades::default();
+        for frame in 0..64u64 {
+            let due: Vec<usize> = (0..4).filter(|&i| staggered.is_due(i, frame)).collect();
+            assert_eq!(due[0], 0);
+            assert!(due.len() <= 2, "frame {frame} draws {due:?}");
+        }
+        for (cascade, interval) in [(0, 1), (1, 2), (2, 4), (3, 8)] {
+            let draws = (0..64u64).filter(|&f| staggered.is_due(cascade, f)).count();
+            assert_eq!(draws, 64 / interval, "cascade {cascade}");
+        }
+        // Entries beyond the list repeat its last one, an empty list draws every frame.
+        assert_eq!(staggered.interval(6), 8);
+        let empty = StaggeredCascades { intervals: vec![] };
+        assert!((0..8u64).all(|f| empty.is_due(3, f)));
+    }
+
+    #[test]
+    fn still_camera_draws_on_schedule_and_keeps_matrices() {
+        let mut scene = Scene::new(Some(StaggeredCascades::default()));
+        let first = scene.frame();
+        assert!(first.iter().all(|c| c.refresh), "the first frame draws all");
+        let mut draws = [0usize; 4];
+        for _ in 0..64 {
+            let cascades = scene.frame();
+            for (i, cascade) in cascades.iter().enumerate() {
+                if cascade.refresh {
+                    draws[i] += 1;
+                } else {
+                    assert_eq!(cascade.clip_from_world, first[i].clip_from_world);
+                    assert_eq!(cascade.texel_size, first[i].texel_size);
+                }
+                // A still camera gives the same fit when redrawn.
+                assert_eq!(cascade.clip_from_world, first[i].clip_from_world);
+            }
+        }
+        assert_eq!(draws, [64, 32, 16, 8]);
+    }
+
+    #[test]
+    fn without_the_component_every_cascade_draws_unchanged() {
+        let mut plain = Scene::new(None);
+        for _ in 0..3 {
+            let cascades = plain.frame();
+            assert!(cascades.iter().all(|c| c.refresh));
+        }
+        // Same fit as an explicit interval of 1 (no depth margin).
+        let mut every_frame = Scene::new(Some(StaggeredCascades { intervals: vec![1] }));
+        let a = plain.frame();
+        let b = every_frame.frame();
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(a.clip_from_world, b.clip_from_world);
+            assert!(b.refresh);
+        }
+    }
+
+    /// Runs frames until every cascade has been drawn once, then returns the next frame's flags
+    /// after `change` is applied in a frame where only cascade 0 is due.
+    fn flags_after(change: impl FnOnce(&mut Scene)) -> Vec<bool> {
+        let mut scene = Scene::new(Some(StaggeredCascades::default()));
+        // Frame 0 draws all; frame 8 draws cascade 0 only ((8 + n/2) % n != 0 for n = 2, 4, 8).
+        for _ in 0..8 {
+            scene.frame();
+        }
+        change(&mut scene);
+        refreshed(&scene.frame())
+    }
+
+    #[test]
+    fn unchanged_scene_draws_only_cascade_zero_on_frame_eight() {
+        assert_eq!(flags_after(|_| {}), [true, false, false, false]);
+    }
+
+    #[test]
+    fn small_moves_stay_cached() {
+        let flags = flags_after(|scene| {
+            scene.set_camera(
+                Transform::from_xyz(3.5, 2.0, 0.6).with_rotation(Quat::from_rotation_y(0.017)),
+            );
+        });
+        assert_eq!(&flags[2..], [false, false]);
+    }
+
+    #[test]
+    fn leaving_the_old_map_redraws() {
+        let flags = flags_after(|scene| scene.set_camera(Transform::from_xyz(400.0, 2.0, 1.0)));
+        assert_eq!(flags, [true; 4]);
+    }
+
+    #[test]
+    fn turning_around_redraws() {
+        let flags = flags_after(|scene| {
+            scene.set_camera(
+                Transform::from_xyz(3.0, 2.0, 1.0)
+                    .with_rotation(Quat::from_rotation_y(core::f32::consts::PI)),
+            );
+        });
+        assert!(flags.iter().all(|&f| f), "{flags:?}");
+    }
+
+    #[test]
+    fn projection_change_redraws() {
+        let flags = flags_after(|scene| {
+            *scene.world.get_mut::<Projection>(scene.camera).unwrap() =
+                Projection::Perspective(PerspectiveProjection {
+                    fov: 1.2,
+                    ..Default::default()
+                });
+        });
+        assert_eq!(flags, [true; 4]);
+    }
+
+    #[test]
+    fn sun_jump_redraws() {
+        let flags = flags_after(|scene| scene.set_sun(2.0));
+        assert_eq!(flags, [true; 4]);
+    }
+
+    #[test]
+    fn slowly_turning_sun_keeps_the_schedule() {
+        let mut scene = Scene::new(Some(StaggeredCascades::default()));
+        scene.frame();
+        let mut draws = [0usize; 4];
+        for frame in 1..=64 {
+            scene.set_sun(0.01 * frame as f32);
+            for (i, cascade) in scene.frame().iter().enumerate() {
+                draws[i] += usize::from(cascade.refresh);
+            }
+        }
+        assert_eq!(draws, [64, 32, 16, 8]);
+    }
+
+    #[test]
+    fn cascade_count_change_redraws() {
+        let flags = flags_after(|scene| {
+            *scene
+                .world
+                .get_mut::<CascadeShadowConfig>(scene.light)
+                .unwrap() = CascadeShadowConfigBuilder {
+                num_cascades: 3,
+                ..Default::default()
+            }
+            .into();
+        });
+        assert_eq!(flags, [true; 3]);
+    }
+
+    #[test]
+    fn shadows_back_on_redraws() {
+        let flags = flags_after(|scene| {
+            scene
+                .world
+                .get_mut::<DirectionalLight>(scene.light)
+                .unwrap()
+                .shadow_maps_enabled = false;
+            scene.schedule.run(&mut scene.world);
+            scene
+                .world
+                .get_mut::<DirectionalLight>(scene.light)
+                .unwrap()
+                .shadow_maps_enabled = true;
+        });
+        assert_eq!(flags, [true; 4]);
+    }
+
+    #[test]
+    fn cascades_snap_to_whole_texels() {
+        let mut scene = Scene::new(None);
+        let base = scene.frame();
+        let world_from_light = Mat4::from_quat(sun(0.0).rotation);
+        for offset in [
+            Vec3::new(0.37, 0.0, 0.11),
+            Vec3::new(-5.3, 1.7, 12.9),
+            Vec3::new(101.13, -3.3, 47.71),
+        ] {
+            scene.set_camera(Transform::from_translation(
+                Vec3::new(3.0, 2.0, 1.0) + offset,
+            ));
+            for (cascade, base) in scene.frame().iter().zip(&base) {
+                assert_eq!(cascade.texel_size, base.texel_size, "diameter changed");
+                // The cascade origin in light space, in texels.
+                let origin = world_from_light.transpose()
+                    * cascade.world_from_cascade.w_axis.truncate().extend(0.0);
+                for v in [origin.x, origin.y] {
+                    let texels = v / cascade.texel_size;
+                    assert!(
+                        (texels - texels.round()).abs() < 1e-2,
+                        "origin {v} is not on whole texels of {}",
+                        cascade.texel_size
+                    );
+                }
+            }
+        }
     }
 }
