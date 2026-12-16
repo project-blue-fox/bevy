@@ -72,7 +72,14 @@ fn pbr_input_from_standard_material(
     in: VertexOutput,
     is_front: bool,
 ) -> pbr_types::PbrInput {
-@if(MESHLET_MESH_MATERIAL_PASS)
+@if(MESHLET_MESH_MATERIAL_PASS && BINDLESS)
+    // The fullscreen draw of one material can also run on pixels of other materials (helper
+    // lanes of 2x2 quads, or every pixel when the shader turns off early depth testing). Their
+    // slot can belong to another slab and lie past this slab's index table; the garbage indices
+    // read there make texture sampling fault or hang the GPU. Keep the slot inside this slab's
+    // table. Lanes of this material are unaffected: their slot is always in it.
+    let slot = min(in.material_bind_group_slot, arrayLength(&material_indices) - 1u);
+@elif(MESHLET_MESH_MATERIAL_PASS)
     let slot = in.material_bind_group_slot;
 @else   // MESHLET_MESH_MATERIAL_PASS
     let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
