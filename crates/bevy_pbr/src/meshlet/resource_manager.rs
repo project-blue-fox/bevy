@@ -5,7 +5,7 @@ use crate::{
     CachedShadowView, LightEntity, RequestStandInGroups, ShadowView, ViewLightEntities,
     ViewStandInGroups,
 };
-use bevy_camera::{visibility::RenderLayers, Camera3d};
+use bevy_camera::{visibility::RenderLayers, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{
     mip_generation::experimental::depth::{self, ViewDepthPyramid},
     prepass::{PreviousViewData, PreviousViewUniforms},
@@ -54,7 +54,7 @@ pub struct ResourceManager {
     depth_pyramid_dummy_texture: TextureView,
 
     // TODO
-    previous_depth_pyramids: EntityHashMap<TextureView>,
+    previous_depth_pyramids: EntityHashMap<(UVec2, TextureView)>,
 
     // Bind group layouts
     pub clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor,
@@ -573,6 +573,7 @@ pub fn prepare_meshlet_per_frame_resources(
             Option<&LightEntity>,
             Has<CachedShadowView>,
             Has<RequestStandInGroups>,
+            Option<&MainPassResolutionOverride>,
         ),
         Without<NoMeshletRendering>,
     >,
@@ -635,6 +636,7 @@ pub fn prepare_meshlet_per_frame_resources(
         light_entity,
         cached,
         wants_stand_in_groups,
+        resolution_override,
     ) in &views
     {
         if matches!(light_entity, Some(LightEntity::Directional { .. }))
@@ -651,6 +653,9 @@ pub fn prepare_meshlet_per_frame_resources(
             continue;
         }
         let not_shadow_view = shadow_view.is_none();
+        // The main passes render into the top-left `resolution_override` part of the view (dynamic
+        // resolution, DLSS): the visibility buffer and everything sized after it follow.
+        let view_size = resolution_override.map_or(view.viewport.zw(), |o| o.0);
 
         let instance_visibility = instance_manager
             .view_instance_visibility
@@ -673,7 +678,7 @@ pub fn prepare_meshlet_per_frame_resources(
             &render_device,
             TextureDescriptor {
                 label: Some("meshlet_dummy_render_target"),
-                size: view.viewport.zw().to_extents(),
+                size: view_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -687,7 +692,7 @@ pub fn prepare_meshlet_per_frame_resources(
             &render_device,
             TextureDescriptor {
                 label: Some("meshlet_visibility_buffer"),
-                size: view.viewport.zw().to_extents(),
+                size: view_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -811,23 +816,24 @@ pub fn prepare_meshlet_per_frame_resources(
             &render_device,
             &mut texture_cache,
             &resource_manager.depth_pyramid_dummy_texture,
-            view.viewport.zw(),
+            view_size,
             "meshlet_depth_pyramid",
             "meshlet_depth_pyramid_texture_view",
         );
 
+        // A pyramid of another size (the resolution changed) does not match this frame's pixels.
         let previous_depth_pyramid =
             match resource_manager.previous_depth_pyramids.get(&view_entity) {
-                Some(texture_view) => texture_view.clone(),
-                None => depth_pyramid.all_mips.clone(),
+                Some((size, texture_view)) if *size == view_size => texture_view.clone(),
+                _ => depth_pyramid.all_mips.clone(),
             };
         resource_manager
             .previous_depth_pyramids
-            .insert(view_entity, depth_pyramid.all_mips.clone());
+            .insert(view_entity, (view_size, depth_pyramid.all_mips.clone()));
 
         let material_depth = TextureDescriptor {
             label: Some("meshlet_material_depth"),
-            size: view.viewport.zw().to_extents(),
+            size: view_size.to_extents(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -890,7 +896,7 @@ pub fn prepare_meshlet_per_frame_resources(
             material_depth: not_shadow_view
                 .then(|| texture_cache.get(&render_device, material_depth)),
             stand_in_groups,
-            view_size: view.viewport.zw(),
+            view_size,
             not_shadow_view,
         });
     }

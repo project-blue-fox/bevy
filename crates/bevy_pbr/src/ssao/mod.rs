@@ -1,6 +1,6 @@
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
-use bevy_camera::{Camera, Camera3d};
+use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{
     prepass::{DepthPrepass, NormalPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
@@ -187,12 +187,13 @@ fn ssao(
         &SsaoPipelineId,
         &SsaoBindGroups,
         &ViewUniformOffset,
+        Option<&MainPassResolutionOverride>,
     )>,
     pipelines: Res<SsaoPipelines>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, pipeline_id, bind_groups, view_uniform_offset) = view.into_inner();
+    let (camera, pipeline_id, bind_groups, view_uniform_offset, resolution_override) = view.into_inner();
 
     let (
         Some(camera_size),
@@ -200,7 +201,10 @@ fn ssao(
         Some(spatial_denoise_pipeline),
         Some(ssao_pipeline),
     ) = (
-        camera.physical_viewport_size,
+        // Only the main pass's part of the view has depth and normals (dynamic resolution, DLSS).
+        resolution_override
+            .map(|o| o.0)
+            .or(camera.physical_viewport_size),
         pipeline_cache.get_compute_pipeline(pipelines.preprocess_depth_pipeline),
         pipeline_cache.get_compute_pipeline(pipelines.spatial_denoise_pipeline),
         pipeline_cache.get_compute_pipeline(pipeline_id.0),
@@ -535,10 +539,19 @@ fn prepare_ssao_textures(
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
     pipelines: Res<SsaoPipelines>,
-    views: Query<(Entity, &ExtractedCamera, &ScreenSpaceAmbientOcclusion)>,
+    views: Query<(
+        Entity,
+        &ExtractedCamera,
+        &ScreenSpaceAmbientOcclusion,
+        Option<&MainPassResolutionOverride>,
+    )>,
 ) {
-    for (entity, camera, ssao_settings) in &views {
-        let Some(physical_viewport_size) = camera.physical_viewport_size else {
+    for (entity, camera, ssao_settings, resolution_override) in &views {
+        // Sized to the main pass, whose pixels it covers one to one.
+        let Some(physical_viewport_size) = resolution_override
+            .map(|o| o.0)
+            .or(camera.physical_viewport_size)
+        else {
             continue;
         };
         let size = physical_viewport_size.to_extents();
