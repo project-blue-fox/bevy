@@ -355,6 +355,9 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 material.properties.render_method,
                 OpaqueRendererMethod::Deferred
             );
+            // Per material: a view key changed here would leak into every later material, so a
+            // forward material after a deferred one would draw into the G-buffer pass.
+            let mut view_key = view_key;
             if deferred_prepass.is_some() && material_wants_deferred {
                 view_key |= MeshPipelineKey::DEFERRED_PREPASS;
             } else if normal_prepass.is_none() && motion_vector_prepass.is_none() {

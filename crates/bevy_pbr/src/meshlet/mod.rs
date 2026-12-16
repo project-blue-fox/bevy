@@ -240,9 +240,12 @@ impl Plugin for MeshletPlugin {
                         .after(meshlet_visibility_buffer_raster)
                         .before(early_prepass)
                         .in_set(Core3dSystems::Prepass),
+                    // `early_prepass` is chained before the early deferred prepass. Without an
+                    // order to it, the deferred prepass could take the G-buffer first, clear it
+                    // after the meshlets had written it and drop their lighting pass ID: the
+                    // deferred lighting pass then skipped every meshlet pixel.
                     meshlet_deferred_gbuffer_prepass
                         .after(meshlet_prepass)
-                        // `early_prepass` is chained before the early deferred prepass.
                         .before(early_prepass)
                         .in_set(Core3dSystems::Prepass),
                     meshlet_main_opaque_pass
