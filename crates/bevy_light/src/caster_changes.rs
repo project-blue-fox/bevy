@@ -205,9 +205,12 @@ pub fn collect_shadow_caster_changes(
     let CasterRecord { casting, bands } = &mut *record;
     let eyes = eyes(&cameras);
 
-    let mut todo: EntityHashSet = changed.iter().collect();
-    todo.extend(stopped_hiding.read());
-    todo.extend(removed.read());
+    // Casters whose components changed (moved, shown or hidden, new mesh, shadow casting turned
+    // on or off, removed); others only enter `todo` through their visibility range below.
+    let mut component_changed: EntityHashSet = changed.iter().collect();
+    component_changed.extend(stopped_hiding.read());
+    component_changed.extend(removed.read());
+    let mut todo = component_changed.clone();
 
     // Visibility ranges switch with the camera's distance, not with a component change.
     for (entity, transform, aabb, range) in &ranged {
@@ -250,14 +253,7 @@ pub fn collect_shadow_caster_changes(
         }
         // A caster that starts or stops counting only through its range does so while fully
         // dithered out: no step in its shadow. Every other difference is one.
-        let range_only = before.is_some() != now.is_some()
-            && casters
-                .get(entity)
-                .is_ok_and(|(_, _, v, range, not_caster)| {
-                    range.is_some() && !not_caster && v.is_none_or(|v| v.get())
-                })
-            && !changed.contains(entity);
-        if range_only {
+        if !component_changed.contains(&entity) && before.is_some() != now.is_some() {
             continue;
         }
         changes.boxes.extend(before);

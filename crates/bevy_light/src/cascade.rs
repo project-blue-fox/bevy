@@ -850,6 +850,31 @@ mod tests {
     }
 
     #[test]
+    fn a_ranged_caster_that_starts_casting_redraws_its_cascade() {
+        // Like scenery's grass chunks: a caster with a visibility range whose NotShadowCaster is
+        // removed once the camera comes near.
+        let mut scene = Scene::new(Some(StaggeredCascades::default()));
+        let caster = spawn_caster(&mut scene, AHEAD_60M);
+        scene.world.entity_mut(caster).insert((
+            crate::NotShadowCaster,
+            bevy_camera::visibility::VisibilityRange {
+                start_margin: 0.0..0.0,
+                end_margin: 70.0..80.0,
+                use_aabb: false,
+            },
+        ));
+        for _ in 0..8 {
+            scene.frame();
+        }
+        scene
+            .world
+            .entity_mut(caster)
+            .remove::<crate::NotShadowCaster>();
+        let flags = refreshed(&scene.frame());
+        assert!(flags[3], "{flags:?}");
+    }
+
+    #[test]
     fn a_caster_crossing_its_visibility_range_redraws_its_cascade() {
         // `end` is the range's end margin; the camera backs off by 3 m in frame 8, which puts the
         // caster (60 m ahead) at 63 m.
