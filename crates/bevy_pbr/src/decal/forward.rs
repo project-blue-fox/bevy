@@ -19,7 +19,7 @@ use bevy_render::{
     texture::GpuImage,
     RenderDebugFlags,
 };
-use bevy_shader::load_shader_library;
+use bevy_shader::{load_shader_library, ShaderDefVal};
 use bevy_shape::Rectangle;
 
 /// Plugin to render [`ForwardDecal`]s.
@@ -139,6 +139,13 @@ impl MaterialExtension for ForwardDecalMaterialExt {
 
         if let Some(fragment) = &mut descriptor.fragment {
             fragment.shader_defs.push("FORWARD_DECAL".into());
+            // A forward decal is not in the prepass: the normal there is the surface's below it
+            // (its normal map), not the decal's. Shade the decal with its own normal, so it looks
+            // the same with or without a normal prepass (SSAO). As for transmissive materials
+            // (bevy#11140). bluefox: mournveil#68.
+            fragment
+                .shader_defs
+                .retain(|def| def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS"));
         }
 
         if let Some(label) = &mut descriptor.label {
