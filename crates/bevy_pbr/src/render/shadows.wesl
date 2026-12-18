@@ -240,6 +240,7 @@ fn fetch_directional_shadow(
             (*light).shadow_normal_bias,
             (*light).shadow_depth_bias,
             (*light).direction_to_light,
+            frag_coord_xy,
         );
     }
 

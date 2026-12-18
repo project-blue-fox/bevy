@@ -57,6 +57,10 @@ struct VirtualShadowUniform {
     filter_samples: u32,
     mark_margin_texels: f32,
     pixel_footprint: f32,
+    /// Tangent of the light source's angular radius (ray-traced filter).
+    tan_source_radius: f32,
+    /// World length of the ray-traced filter's rays towards the light.
+    ray_length: f32,
     levels: array<VirtualShadowLevel, MAX_LEVELS>,
 }
 

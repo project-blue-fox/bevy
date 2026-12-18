@@ -5,6 +5,7 @@ import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_RENDER, VirtualShadowLevel, level_for_distance,
     page_slot, entry_index, pool_page_origin, level_depth,
 };
+import package::render::utils::interleaved_gradient_noise;
 import bevy_render::color_operations::hsv_to_rgb;
 import bevy_render::maths::PI_2;
 
@@ -47,6 +48,58 @@ fn sample_level_hard(level_index: u32, level: VirtualShadowLevel, position: vec2
     return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);
 }
 
+/// Whether the shadow map holds an occluder above light-space position `p` (nearer the light than
+/// `p.z`), read from the finest level at or above `level_index` whose page there is mapped. `true`
+/// when no level has the page (unknown: lit).
+fn occluded_at(level_index: u32, p: vec3<f32>) -> bool {
+    let vsm = &view_bindings::virtual_shadow;
+    for (var i = level_index; i < (*vsm).level_count; i += 1u) {
+        let level = (*vsm).levels[i];
+        let texel = vec2<i32>(floor((p.xy - level.origin) / level.texel_size));
+        let entry = texel_entry(i, level, texel);
+        if (entry & ENTRY_MAPPED) == 0u { continue; }
+        return texel_depth(entry, texel) > level_depth(level.depth_anchor, level.depth_half_range, p.z);
+    }
+    return false;
+}
+
+/// Shadow map ray tracing (Unreal's SMRT) from light-space receiver position `receiver`, read at
+/// `level_index` and coarser: `rays` rays towards random points of the light's disk, each probing the
+/// depth heightfield at `samples` heights up to the ray length, denser near the receiver (contact
+/// hardening). A probe whose xy moved off the receiver's texels reads the level whose texels match
+/// its offset. Noise per pixel and frame; the temporal anti-aliasing resolves it.
+fn ray_traced_visibility(level_index: u32, receiver: vec3<f32>, frag_coord_xy: vec2<f32>) -> f32 {
+    let vsm = &view_bindings::virtual_shadow;
+    let rays = (*vsm).filter_rays;
+    let samples = max((*vsm).filter_samples, 1u);
+    let tan_radius = (*vsm).tan_source_radius;
+    let base_texel = (*vsm).levels[level_index].texel_size;
+    // Start above the receiver's own texel slope.
+    let start = 2.0 * base_texel;
+    let noise = interleaved_gradient_noise(frag_coord_xy, (*vsm).frame);
+    var lit = 0u;
+    for (var r = 0u; r < rays; r += 1u) {
+        // A point of the disk (golden-ratio sequence, rotated per pixel and frame).
+        let u = fract(noise + f32(r) * 0.618034);
+        let angle = PI_2 * fract(noise * 7.0 + f32(r) * 0.754878);
+        let offset = sqrt(u) * tan_radius * vec2(cos(angle), sin(angle));
+        var hit = false;
+        for (var k = 0u; k < samples && !hit; k += 1u) {
+            let t = (f32(k) + fract(noise * 13.0 + f32(r) * 0.5698)) / f32(samples);
+            let height = start + t * t * (*vsm).ray_length;
+            let reach = height * length(offset);
+            // The finest level whose texel covers an eighth of the probe's offset.
+            var level = level_index;
+            while level + 1u < (*vsm).level_count && (*vsm).levels[level].texel_size * 8.0 < reach {
+                level += 1u;
+            }
+            hit = occluded_at(level, receiver + vec3(offset * height, height));
+        }
+        lit += select(1u, 0u, hit);
+    }
+    return f32(lit) / f32(max(rays, 1u));
+}
+
 /// The visibility of the light at a world position, 0 (shadowed) to 1 (lit), from the view's virtual
 /// shadow map. Biases are those of the light, scaled to the texel size of the level read.
 fn fetch_virtual_shadow(
@@ -55,6 +108,7 @@ fn fetch_virtual_shadow(
     shadow_normal_bias: f32,
     shadow_depth_bias: f32,
     direction_to_light: vec3<f32>,
+    frag_coord_xy: vec2<f32>,
 ) -> f32 {
     let vsm = &view_bindings::virtual_shadow;
     let light = ((*vsm).light_from_world * vec4(frag_position.xyz, 1.0)).xyz;
@@ -74,6 +128,11 @@ fn fetch_virtual_shadow(
             + shadow_depth_bias * direction_to_light;
         let p = ((*vsm).light_from_world * vec4(frag_position.xyz + offset, 1.0)).xyz;
         let position = (p.xy - level.origin) / level.texel_size;
+        if (*vsm).filter_rays > 0u {
+            // The receiver's own page decides the level; the rays fall back per probe.
+            if (texel_entry(i, level, vec2<i32>(floor(position))) & ENTRY_MAPPED) == 0u { continue; }
+            return ray_traced_visibility(i, p, frag_coord_xy);
+        }
         let receiver = level_depth(level.depth_anchor, level.depth_half_range, p.z);
         let visibility = sample_level_hard(i, level, position, receiver);
         if visibility >= 0.0 {

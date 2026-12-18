@@ -75,6 +75,12 @@ pub struct VirtualShadowMap {
     pub caster_depth_margin: f32,
     /// How the shadow is filtered.
     pub filter: VirtualShadowFilter,
+    /// The light source's angular diameter in radians, for [`VirtualShadowFilter::RayTraced`]
+    /// penumbras (Unreal's "Source Angle"; the sun is about `0.0093`).
+    pub source_angle: f32,
+    /// How far towards the light [`VirtualShadowFilter::RayTraced`] rays look for occluders, in world
+    /// units. A penumbra grows to at most `ray_length × source_angle` wide.
+    pub ray_length: f32,
     /// Colours receivers by what the map holds, for debugging.
     pub debug_view: VirtualShadowDebugView,
 }
@@ -112,6 +118,9 @@ impl Default for VirtualShadowMap {
             coarse_levels: 1,
             caster_depth_margin: 1000.0,
             filter: VirtualShadowFilter::default(),
+            // Unreal's default source angle, 0.5357 degrees.
+            source_angle: 0.00935,
+            ray_length: 64.0,
             debug_view: VirtualShadowDebugView::Off,
         }
     }
@@ -168,6 +177,16 @@ impl VirtualShadowMap {
             },
             coarse_levels: self.coarse_levels.min(level_count),
             caster_depth_margin: self.caster_depth_margin.max(0.0),
+            source_angle: if self.source_angle.is_finite() {
+                self.source_angle.clamp(0.0, 0.2)
+            } else {
+                0.0
+            },
+            ray_length: if self.ray_length.is_finite() {
+                self.ray_length.max(0.0)
+            } else {
+                0.0
+            },
             ..self.clone()
         }
     }

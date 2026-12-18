@@ -31,7 +31,7 @@ use bevy_light::{
     DirectionalLight, ShadowCasterChanges, VirtualShadowFilter, VirtualShadowMap,
 };
 use bevy_log::{info_once, warn_once};
-use bevy_math::{IVec2, Mat4, UVec2, Vec2, Vec3};
+use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3};
 use bevy_render::{
     render_resource::{binding_types::*, *},
     renderer::{
@@ -205,6 +205,8 @@ pub struct VirtualShadowUniform {
     filter_samples: u32,
     mark_margin_texels: f32,
     pixel_footprint: f32,
+    tan_source_radius: f32,
+    ray_length: f32,
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
@@ -801,6 +803,8 @@ fn prepare_virtual_shadow_maps(
             filter_samples: samples,
             mark_margin_texels: 2.0,
             pixel_footprint: clipmap.pixel_footprint,
+            tan_source_radius: ops::tan(settings.source_angle * 0.5),
+            ray_length: settings.ray_length,
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);
