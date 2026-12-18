@@ -47,6 +47,9 @@ use bevy_shader::{load_shader_library, ShaderDefVal};
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::default;
 
+#[cfg(test)]
+mod model;
+
 /// Adds virtual shadow maps for directional lights with [`VirtualShadowMap`].
 pub struct VirtualShadowMapPlugin;
 
@@ -449,6 +452,9 @@ struct VirtualShadowGpu {
     _pool: Texture,
     pool_view: TextureView,
     stats_readback: Buffer,
+    /// Indirect arguments copied out of `alloc`: a buffer bound for writing cannot be read as
+    /// indirect arguments in the same dispatch.
+    indirect: Buffer,
     stats_state: Arc<AtomicU8>,
 }
 
@@ -536,6 +542,12 @@ impl VirtualShadowGpu {
             invalidation_capacity: 1,
             _pool: pool,
             pool_view,
+            indirect: device.create_buffer(&BufferDescriptor {
+                label: Some("virtual_shadow_indirect"),
+                size: 32,
+                usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             stats_readback: device.create_buffer(&BufferDescriptor {
                 label: Some("virtual_shadow_stats_readback"),
                 size: ALLOC_STATE_SIZE,
@@ -884,18 +896,20 @@ pub fn virtual_shadow_page_management(
         pass.set_pipeline(scatter_pool);
         pass.dispatch_workgroups(pool_groups, 1, 1);
     }
+    // The indirect arguments `prefix` wrote, into a buffer that no bind group writes.
+    encoder.copy_buffer_to_buffer(&gpu.alloc, ALLOC_DISPATCH_OFFSET, &gpu.indirect, 0, 12);
     {
-        // The indirect arguments written by `prefix` are read in a new pass.
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("virtual_shadow_allocate"),
             timestamp_writes: None,
         });
         pass.set_bind_group(0, &bind_groups.management, &[]);
         pass.set_pipeline(allocate);
-        pass.dispatch_workgroups_indirect(&gpu.alloc, ALLOC_DISPATCH_OFFSET);
+        pass.dispatch_workgroups_indirect(&gpu.indirect, 0);
         pass.set_pipeline(prepare_clear);
         pass.dispatch_workgroups(1, 1, 1);
     }
+    encoder.copy_buffer_to_buffer(&gpu.alloc, CLEAR_DISPATCH_OFFSET, &gpu.indirect, 16, 12);
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("virtual_shadow_clear_pages"),
@@ -904,7 +918,7 @@ pub fn virtual_shadow_page_management(
         pass.set_bind_group(0, &bind_groups.management, &[]);
         pass.set_bind_group(1, &bind_groups.clear, &[]);
         pass.set_pipeline(clear_pages);
-        pass.dispatch_workgroups_indirect(&gpu.alloc, CLEAR_DISPATCH_OFFSET);
+        pass.dispatch_workgroups_indirect(&gpu.indirect, 16);
     }
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
