@@ -64,7 +64,8 @@ pub fn meshlet_visibility_buffer_raster(
     } else {
         camera.viewport.clone()
     };
-    let depth_viewport = Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
+    let depth_viewport =
+        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
 
     let Some((
         clear_visibility_buffer_pipeline,

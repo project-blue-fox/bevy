@@ -1,0 +1,294 @@
+//! Page management of a virtual shadow map, on the GPU in the frame that needs the pages (Unreal's
+//! way: no read-back, so a page a pixel needs is rendered in the same frame).
+//!
+//! Order of the passes each frame:
+//! 1. `update_entries`: forget last frame's per-frame flags, release pages that scrolled out of their
+//!    level's region or whose level's depth mapping changed, mark pages under changed casters dirty.
+//! 2. `mark_depth`: every depth pixel requests the page it reads (and the neighbour when it is near a
+//!    page edge, for filtering).
+//! 3. `collect_requests`: requested mapped pages are kept (and queued for rendering when dirty);
+//!    requested pages without memory are queued for allocation. The coarsest levels are requested in
+//!    full.
+//! 4. `classify_pool`, `prefix`, `scatter_pool`: list the physical pages that can be handed out, free
+//!    ones first, then cached pages not requested for the longest (age buckets: an approximate LRU).
+//! 5. `allocate`: queued requests take pages from that list; an evicted page's old entry is cleared.
+//! 6. `prepare_clear`, `clear_pages`: pages to render this frame are cleared to the farthest depth.
+
+import package::virtual_shadows::types::{
+    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED, NO_ENTRY,
+    FLAG_INVALIDATE_ALL, LEVEL_FLAG_RESET, VirtualShadowUniform, level_for_distance, world_page,
+    page_slot, region_page_in_slot, entry_index, pool_page_origin,
+};
+@if(MARK_DEPTH) import bevy_render::view::View;
+
+struct PhysicalPage {
+    /// The page-table entry that owns the page, or `NO_ENTRY`.
+    entry: u32,
+    /// The frame in which a pixel last requested it.
+    last_requested: u32,
+}
+
+const BUCKETS: u32 = 5u;
+const NO_BUCKET: u32 = 0xFFFFFFFFu;
+
+struct AllocState {
+    new_request_count: atomic<u32>,
+    render_count: atomic<u32>,
+    overflow: atomic<u32>,
+    available_count: u32,
+    bucket_count: array<atomic<u32>, 5>,
+    bucket_offset: array<u32, 5>,
+    bucket_cursor: array<atomic<u32>, 5>,
+    allocate_dispatch_x: u32,
+    allocate_dispatch_y: u32,
+    allocate_dispatch_z: u32,
+    clear_dispatch_x: u32,
+    clear_dispatch_y: u32,
+    clear_dispatch_z: u32,
+    requested_count: atomic<u32>,
+    cached_count: atomic<u32>,
+}
+
+@group(0) @binding(0) var<uniform> vsm: VirtualShadowUniform;
+@group(0) @binding(1) var<storage, read_write> page_table: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read_write> page_owner: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> physical_pages: array<PhysicalPage>;
+@group(0) @binding(4) var<storage, read_write> alloc: AllocState;
+@group(0) @binding(5) var<storage, read_write> new_requests: array<u32>;
+@group(0) @binding(6) var<storage, read_write> available: array<u32>;
+@group(0) @binding(7) var<storage, read_write> render_list: array<u32>;
+@group(0) @binding(8) var<storage, read> invalidations: array<vec4<f32>>;
+
+/// Only `mark_depth` binds the view and its depth.
+@if(MARK_DEPTH)
+@group(1) @binding(0) var<uniform> view: View;
+@if(MARK_DEPTH && MULTISAMPLED)
+@group(1) @binding(1) var depth: texture_depth_multisampled_2d;
+@if(MARK_DEPTH && !MULTISAMPLED)
+@group(1) @binding(1) var depth: texture_depth_2d;
+
+/// Only `clear_pages` binds the pool, write-only.
+@if(CLEAR_PAGES)
+@group(1) @binding(0) var pool: texture_storage_2d<r32uint, write>;
+
+fn entry_count() -> u32 {
+    return vsm.pages_per_side * vsm.pages_per_side * vsm.level_count;
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn update_entries(@builtin(global_invocation_id) id: vec3<u32>) {
+    let e = id.x;
+    if e >= entry_count() { return; }
+    let n = vsm.pages_per_side;
+    let per_level = n * n;
+    let level_index = e / per_level;
+    let slot_index = e % per_level;
+    let slot = vec2(slot_index % n, slot_index / n);
+    let level = vsm.levels[level_index];
+
+    var entry = atomicLoad(&page_table[e]) & ~(ENTRY_RENDER | ENTRY_REQUESTED);
+    if (entry & ENTRY_MAPPED) != 0u {
+        let expected = region_page_in_slot(level.origin_page, slot, n);
+        if any(page_owner[e] != expected) || (level.flags & LEVEL_FLAG_RESET) != 0u {
+            // Scrolled out of the region, or the level's depth moved: give the page back.
+            physical_pages[entry & ENTRY_PHYS_MASK].entry = NO_ENTRY;
+            entry = 0u;
+        } else {
+            var dirty = (vsm.flags & FLAG_INVALIDATE_ALL) != 0u;
+            let page_size = level.texel_size * f32(PAGE_SIZE);
+            let page_min = vec2<f32>(expected) * page_size;
+            let page_max = page_min + vec2(page_size);
+            for (var i = 0u; i < vsm.invalidation_count && !dirty; i += 1u) {
+                let rect = invalidations[i];
+                dirty = all(rect.xy <= page_max) && all(rect.zw >= page_min);
+            }
+            if dirty {
+                entry |= ENTRY_DIRTY;
+            }
+        }
+    }
+    atomicStore(&page_table[e], entry);
+}
+
+fn request(level_index: u32, page: vec2<i32>) {
+    let e = entry_index(level_index, page_slot(page, vsm.pages_per_side), vsm.pages_per_side);
+    if (atomicLoad(&page_table[e]) & ENTRY_REQUESTED) == 0u {
+        atomicOr(&page_table[e], ENTRY_REQUESTED);
+    }
+}
+
+fn in_region(page: vec2<i32>, origin_page: vec2<i32>) -> bool {
+    let rel = page - origin_page;
+    return all(rel >= vec2(0)) && all(rel < vec2(i32(vsm.pages_per_side)));
+}
+
+/// Requests the page a receiver at world position `world` reads, and its neighbours when the receiver
+/// is within the filter margin of the page's edge.
+@if(MARK_DEPTH)
+fn mark_position(world: vec3<f32>) {
+    let light = (vsm.light_from_world * vec4(world, 1.0)).xyz;
+    let first = level_for_distance(
+        length(light - vsm.camera_light),
+        vsm.first_level,
+        vsm.lod_bias,
+        vsm.pages_per_side,
+        vsm.level_count,
+    );
+    if first < 0 { return; }
+    for (var i = u32(first); i < vsm.level_count; i += 1u) {
+        let level = vsm.levels[i];
+        let page_size = level.texel_size * f32(PAGE_SIZE);
+        let page = world_page(light.xy, page_size);
+        if !in_region(page, level.origin_page) { continue; }
+        request(i, page);
+        let in_page = light.xy / level.texel_size - vec2<f32>(page) * f32(PAGE_SIZE);
+        let margin = vsm.mark_margin_texels;
+        let lo = select(vec2(0), vec2(-1), in_page < vec2(margin));
+        let hi = select(vec2(0), vec2(1), in_page > vec2(f32(PAGE_SIZE) - margin));
+        for (var y = lo.y; y <= hi.y; y += 1) {
+            for (var x = lo.x; x <= hi.x; x += 1) {
+                let neighbour = page + vec2(x, y);
+                if (x != 0 || y != 0) && in_region(neighbour, level.origin_page) {
+                    request(i, neighbour);
+                }
+            }
+        }
+        return;
+    }
+}
+
+@if(MARK_DEPTH)
+@compute
+@workgroup_size(8, 8, 1)
+fn mark_depth(@builtin(global_invocation_id) id: vec3<u32>) {
+    let viewport = view.main_pass_viewport;
+    if any(vec2<f32>(id.xy) >= viewport.zw) { return; }
+    let pixel = vec2<u32>(viewport.xy) + id.xy;
+    let d = textureLoad(depth, pixel, 0);
+    // Reverse z: 0 is the far plane (sky).
+    if d <= 0.0 { return; }
+    let uv = (vec2<f32>(id.xy) + 0.5) / viewport.zw;
+    let ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    let world = view.world_from_clip * ndc;
+    mark_position(world.xyz / world.w);
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
+    let e = id.x;
+    if e >= entry_count() { return; }
+    let level_index = e / (vsm.pages_per_side * vsm.pages_per_side);
+    var entry = atomicLoad(&page_table[e]);
+    // The coarsest levels are kept in full, for receivers without depth.
+    if level_index + vsm.coarse_levels >= vsm.level_count {
+        entry |= ENTRY_REQUESTED;
+    }
+    if (entry & ENTRY_REQUESTED) == 0u { return; }
+    atomicAdd(&alloc.requested_count, 1u);
+    if (entry & ENTRY_MAPPED) != 0u {
+        physical_pages[entry & ENTRY_PHYS_MASK].last_requested = vsm.frame;
+        if (entry & ENTRY_DIRTY) != 0u {
+            entry = (entry & ~ENTRY_DIRTY) | ENTRY_RENDER;
+            render_list[atomicAdd(&alloc.render_count, 1u)] = e;
+        } else {
+            atomicAdd(&alloc.cached_count, 1u);
+        }
+    } else {
+        new_requests[atomicAdd(&alloc.new_request_count, 1u)] = e;
+    }
+    atomicStore(&page_table[e], entry);
+}
+
+/// Which list a physical page goes to: 0 free, 1 to 4 cached and not requested this frame (oldest
+/// first), `NO_BUCKET` in use this frame.
+fn bucket_of(p: u32) -> u32 {
+    let page = physical_pages[p];
+    if page.entry == NO_ENTRY { return 0u; }
+    let age = vsm.frame - page.last_requested;
+    if age == 0u { return NO_BUCKET; }
+    if age >= 64u { return 1u; }
+    if age >= 16u { return 2u; }
+    if age >= 4u { return 3u; }
+    return 4u;
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn classify_pool(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= vsm.pool_pages { return; }
+    let b = bucket_of(id.x);
+    if b != NO_BUCKET {
+        atomicAdd(&alloc.bucket_count[b], 1u);
+    }
+}
+
+@compute
+@workgroup_size(1, 1, 1)
+fn prefix() {
+    var offset = 0u;
+    for (var b = 0u; b < BUCKETS; b += 1u) {
+        alloc.bucket_offset[b] = offset;
+        offset += atomicLoad(&alloc.bucket_count[b]);
+    }
+    alloc.available_count = offset;
+    alloc.allocate_dispatch_x = (atomicLoad(&alloc.new_request_count) + 63u) / 64u;
+    alloc.allocate_dispatch_y = 1u;
+    alloc.allocate_dispatch_z = 1u;
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn scatter_pool(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= vsm.pool_pages { return; }
+    let b = bucket_of(id.x);
+    if b != NO_BUCKET {
+        available[alloc.bucket_offset[b] + atomicAdd(&alloc.bucket_cursor[b], 1u)] = id.x;
+    }
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn allocate(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= atomicLoad(&alloc.new_request_count) { return; }
+    if i >= alloc.available_count {
+        // Pool full: the page stays unmapped and its pixels read a coarser level.
+        atomicAdd(&alloc.overflow, 1u);
+        return;
+    }
+    let e = new_requests[i];
+    let p = available[i];
+    // The evicted page's owner was not requested this frame, so no other thread touches it.
+    let old = physical_pages[p].entry;
+    if old != NO_ENTRY {
+        atomicStore(&page_table[old], 0u);
+    }
+    let n = vsm.pages_per_side;
+    let per_level = n * n;
+    let slot_index = e % per_level;
+    let slot = vec2(slot_index % n, slot_index / n);
+    page_owner[e] = region_page_in_slot(vsm.levels[e / per_level].origin_page, slot, n);
+    physical_pages[p] = PhysicalPage(e, vsm.frame);
+    atomicStore(&page_table[e], ENTRY_MAPPED | ENTRY_REQUESTED | ENTRY_RENDER | p);
+    render_list[atomicAdd(&alloc.render_count, 1u)] = e;
+}
+
+@compute
+@workgroup_size(1, 1, 1)
+fn prepare_clear() {
+    // One workgroup of 16 x 16 texels per 16 x 16 tile of each page to render.
+    alloc.clear_dispatch_x = PAGE_SIZE / 16u;
+    alloc.clear_dispatch_y = PAGE_SIZE / 16u;
+    alloc.clear_dispatch_z = atomicLoad(&alloc.render_count);
+}
+
+@if(CLEAR_PAGES)
+@compute
+@workgroup_size(16, 16, 1)
+fn clear_pages(@builtin(global_invocation_id) id: vec3<u32>) {
+    let e = render_list[id.z];
+    let p = atomicLoad(&page_table[e]) & ENTRY_PHYS_MASK;
+    textureStore(pool, pool_page_origin(p, vsm.pool_columns) + id.xy, vec4(0u));
+}

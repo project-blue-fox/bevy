@@ -1,0 +1,938 @@
+//! Virtual shadow maps for directional lights, the Unreal Engine 5 way.
+//!
+//! A [`DirectionalLight`] with [`VirtualShadowMap`] casts its shadows in a camera's view from one paged
+//! clipmap instead of cascades (see [`bevy_light::virtual_shadow`] for the layout). Per camera and
+//! frame, after the depth prepass and before the main pass:
+//!
+//! 1. page management on the GPU (`management.wesl`): release pages that scrolled out, mark pages
+//!    under changed casters dirty, request the pages the depth buffer needs, allocate physical pages
+//!    for new requests (free first, then least recently requested), clear the pages to render;
+//! 2. the pages to render are rasterized (meshlets and standard meshes);
+//! 3. the lighting passes sample the map (`sample.wesl`) through the mesh view bind group.
+//!
+//! The camera needs a [`DepthPrepass`]; [`VirtualShadowMapPlugin`] adds one to 3D cameras while a light
+//! has a virtual shadow map. Devices without 32-bit texture atomics keep cascades.
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+
+use bevy_app::{App, Plugin, PostUpdate};
+use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
+use bevy_camera::{visibility::RenderLayers, Camera, Camera3d};
+use bevy_core_pipeline::{
+    core_3d::main_opaque_pass_3d,
+    prepass::{DepthPrepass, ViewPrepassTextures},
+    schedule::{Core3d, Core3dSystems},
+};
+use bevy_ecs::prelude::*;
+use bevy_light::{
+    virtual_shadow::{VirtualShadowClipmap, VSM_MAX_LEVELS, VSM_PAGE_SIZE},
+    DirectionalLight, ShadowCasterChanges, VirtualShadowFilter, VirtualShadowMap,
+};
+use bevy_log::{info_once, warn_once};
+use bevy_math::{IVec2, Mat4, UVec2, Vec2, Vec3};
+use bevy_render::{
+    render_resource::{binding_types::*, *},
+    renderer::{
+        PendingCommandBuffers, RenderContext, RenderDevice, RenderGraph, RenderGraphSystems,
+        RenderQueue, ViewQuery,
+    },
+    settings::WgpuFeatures,
+    sync_world::RenderEntity,
+    view::{Msaa, ViewUniformOffset, ViewUniforms},
+    Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
+};
+use bevy_shader::{load_shader_library, ShaderDefVal};
+use bevy_transform::components::GlobalTransform;
+use bevy_utils::default;
+
+/// Adds virtual shadow maps for directional lights with [`VirtualShadowMap`].
+pub struct VirtualShadowMapPlugin;
+
+impl Plugin for VirtualShadowMapPlugin {
+    fn build(&self, app: &mut App) {
+        load_shader_library!(app, "types.wesl");
+        load_shader_library!(app, "sample.wesl");
+        embedded_asset!(app, "management.wesl");
+
+        let stats = VirtualShadowMapStats::default();
+        app.insert_resource(stats.clone())
+            .add_systems(PostUpdate, add_depth_prepass_for_virtual_shadows);
+
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .insert_resource(stats)
+            .init_resource::<VirtualShadowCasterBoxes>()
+            .add_systems(RenderStartup, init_virtual_shadow_pipelines)
+            .add_systems(ExtractSchedule, extract_virtual_shadow_views)
+            .add_systems(
+                Render,
+                (
+                    prepare_virtual_shadow_maps.in_set(RenderSystems::PrepareResources),
+                    prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                ),
+            )
+            .add_systems(
+                Core3d,
+                virtual_shadow_page_management
+                    .after(Core3dSystems::Prepass)
+                    .before(main_opaque_pass_3d)
+                    .in_set(VirtualShadowSystems::PageManagement),
+            )
+            .configure_sets(
+                Core3d,
+                (
+                    VirtualShadowSystems::PageManagement,
+                    VirtualShadowSystems::Raster.after(VirtualShadowSystems::PageManagement),
+                )
+                    .after(Core3dSystems::Prepass)
+                    .before(Core3dSystems::MainPass),
+            )
+            .add_systems(
+                RenderGraph,
+                (
+                    copy_virtual_shadow_stats
+                        .after(RenderGraphSystems::Render)
+                        .before(RenderGraphSystems::Submit),
+                    map_virtual_shadow_stats.in_set(RenderGraphSystems::Finish),
+                ),
+            );
+    }
+}
+
+/// The render systems of virtual shadow maps in [`Core3d`], in order.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VirtualShadowSystems {
+    /// Marks, allocates and clears the pages of the frame.
+    PageManagement,
+    /// Rasterizes shadow casters into the pages to render.
+    Raster,
+}
+
+/// What the last frame's page management did, read back from the GPU (a few frames late).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtualShadowMapFrameStats {
+    /// Pages a pixel (or the coarse levels) asked for.
+    pub requested: u32,
+    /// Requested pages that were mapped and valid: nothing to render.
+    pub cached: u32,
+    /// Pages rendered: new allocations plus invalidated pages.
+    pub rendered: u32,
+    /// Requested pages that got no physical page (the pool was full).
+    pub overflow: u32,
+    /// Requested pages that were not mapped before.
+    pub allocated: u32,
+    /// Physical pages in the pool.
+    pub pool_pages: u32,
+}
+
+/// Page statistics of the camera's virtual shadow map, shared between the main and the render world.
+#[derive(Resource, Clone, Default)]
+pub struct VirtualShadowMapStats(Arc<Mutex<Option<VirtualShadowMapFrameStats>>>);
+
+impl VirtualShadowMapStats {
+    /// The latest statistics read back, if any.
+    pub fn get(&self) -> Option<VirtualShadowMapFrameStats> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, stats: VirtualShadowMapFrameStats) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    }
+}
+
+/// Render world: the camera view samples the virtual shadow map of `light`.
+#[derive(Component, Clone, Debug)]
+pub struct ViewVirtualShadowMap {
+    /// The render entity of the directional light.
+    pub light: Entity,
+    /// The light's settings, sanitized.
+    pub settings: VirtualShadowMap,
+    /// World to light space (rotation only).
+    pub light_from_world: Mat4,
+    /// The camera's world position.
+    pub camera_position: Vec3,
+}
+
+/// Render world: the buffers the mesh view bind group needs to sample a view's virtual shadow map.
+#[derive(Component)]
+pub struct ViewVirtualShadowMapBindings {
+    pub uniform: Buffer,
+    pub page_table: Buffer,
+    pub pool_view: TextureView,
+}
+
+/// The shader-side description of a clipmap level (`types.wesl`).
+#[derive(Clone, Copy, Default, ShaderType)]
+pub struct GpuVirtualShadowLevel {
+    clip_from_world: Mat4,
+    origin: Vec2,
+    origin_page: IVec2,
+    texel_size: f32,
+    depth_anchor: f32,
+    depth_half_range: f32,
+    flags: u32,
+}
+
+/// The per-frame uniform of a view's virtual shadow map (`types.wesl`).
+#[derive(Clone, Copy, Default, ShaderType)]
+pub struct VirtualShadowUniform {
+    light_from_world: Mat4,
+    camera_light: Vec3,
+    level_count: u32,
+    first_level: i32,
+    pages_per_side: u32,
+    virtual_size: u32,
+    pool_pages: u32,
+    pool_columns: u32,
+    frame: u32,
+    flags: u32,
+    invalidation_count: u32,
+    lod_bias: f32,
+    coarse_levels: u32,
+    debug_view: u32,
+    filter_rays: u32,
+    filter_samples: u32,
+    mark_margin_texels: f32,
+    levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
+}
+
+const FLAG_INVALIDATE_ALL: u32 = 1;
+const LEVEL_FLAG_RESET: u32 = 1;
+/// Physical pages per row of the pool texture (8192 texels).
+const POOL_COLUMNS: u32 = 64;
+/// More changed casters than this in a frame invalidate every page.
+const MAX_INVALIDATIONS: usize = 4096;
+/// Size of `AllocState` in `management.wesl`, and the offsets of its fields read here.
+const ALLOC_STATE_SIZE: u64 = 108;
+const ALLOC_DISPATCH_OFFSET: u64 = 76;
+const CLEAR_DISPATCH_OFFSET: u64 = 88;
+
+/// Render world: this frame's changed casters as light-independent world boxes.
+#[derive(Resource, Default)]
+struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>);
+
+/// Main world: virtual shadow maps mark their pages from the depth prepass.
+fn add_depth_prepass_for_virtual_shadows(
+    mut commands: Commands,
+    lights: Query<(), (With<DirectionalLight>, With<VirtualShadowMap>)>,
+    cameras: Query<Entity, (With<Camera3d>, Without<DepthPrepass>)>,
+) {
+    if lights.is_empty() {
+        return;
+    }
+    for camera in &cameras {
+        info_once!("A directional light has a VirtualShadowMap: adding DepthPrepass to 3D cameras");
+        commands.entity(camera).insert(DepthPrepass);
+    }
+}
+
+fn extract_virtual_shadow_views(
+    mut commands: Commands,
+    pipelines: Option<Res<VirtualShadowPipelines>>,
+    cameras: Extract<
+        Query<
+            (
+                RenderEntity,
+                &Camera,
+                &GlobalTransform,
+                Option<&RenderLayers>,
+                Has<DepthPrepass>,
+            ),
+            With<Camera3d>,
+        >,
+    >,
+    lights: Extract<
+        Query<(
+            RenderEntity,
+            &DirectionalLight,
+            &VirtualShadowMap,
+            &GlobalTransform,
+            Option<&RenderLayers>,
+        )>,
+    >,
+    changes: Extract<Res<ShadowCasterChanges>>,
+    mut boxes: ResMut<VirtualShadowCasterBoxes>,
+) {
+    boxes.0.clear();
+    boxes.0.extend(changes.boxes.iter().copied());
+    let supported = pipelines.is_some();
+    for (camera_entity, camera, camera_transform, camera_layers, depth_prepass) in &cameras {
+        let camera_layers = camera_layers.cloned().unwrap_or_default();
+        let light = (supported && camera.is_active && depth_prepass)
+            .then(|| {
+                lights.iter().find(|(_, light, _, _, layers)| {
+                    light.shadow_maps_enabled
+                        && layers
+                            .cloned()
+                            .unwrap_or_default()
+                            .intersects(&camera_layers)
+                })
+            })
+            .flatten();
+        let mut entity = commands.entity(camera_entity);
+        match light {
+            Some((light_entity, _, settings, light_transform, _)) => {
+                entity.insert(ViewVirtualShadowMap {
+                    light: light_entity,
+                    settings: settings.sanitized(),
+                    light_from_world: Mat4::from_quat(light_transform.rotation()).transpose(),
+                    camera_position: camera_transform.translation(),
+                });
+            }
+            None => {
+                entity.remove::<(
+                    ViewVirtualShadowMap,
+                    ViewVirtualShadowMapBindings,
+                    VirtualShadowMapState,
+                    VirtualShadowBindGroups,
+                )>();
+            }
+        }
+    }
+}
+
+/// Compute pipelines of the page management.
+#[derive(Resource)]
+pub struct VirtualShadowPipelines {
+    management_layout: BindGroupLayoutDescriptor,
+    mark_layout: BindGroupLayoutDescriptor,
+    mark_layout_multisampled: BindGroupLayoutDescriptor,
+    clear_layout: BindGroupLayoutDescriptor,
+    update_entries: CachedComputePipelineId,
+    mark_depth: CachedComputePipelineId,
+    mark_depth_multisampled: CachedComputePipelineId,
+    collect_requests: CachedComputePipelineId,
+    classify_pool: CachedComputePipelineId,
+    prefix: CachedComputePipelineId,
+    scatter_pool: CachedComputePipelineId,
+    allocate: CachedComputePipelineId,
+    prepare_clear: CachedComputePipelineId,
+    clear_pages: CachedComputePipelineId,
+}
+
+fn init_virtual_shadow_pipelines(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    asset_server: Res<AssetServer>,
+    pipeline_cache: Res<PipelineCache>,
+) {
+    if !render_device
+        .features()
+        .contains(WgpuFeatures::TEXTURE_ATOMIC)
+    {
+        warn_once!(
+            "Virtual shadow maps need 32-bit texture atomics, which this device lacks: \
+             directional lights keep their shadow cascades"
+        );
+        return;
+    }
+    let shader = load_embedded_asset!(asset_server.as_ref(), "management.wesl");
+    let management_layout = BindGroupLayoutDescriptor::new(
+        "virtual_shadow_management_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                uniform_buffer::<VirtualShadowUniform>(false),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+            ),
+        ),
+    );
+    let mark_layout = |multisampled: bool| {
+        BindGroupLayoutDescriptor::new(
+            if multisampled {
+                "virtual_shadow_mark_layout_multisampled"
+            } else {
+                "virtual_shadow_mark_layout"
+            },
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    uniform_buffer::<bevy_render::view::ViewUniform>(true),
+                    if multisampled {
+                        texture_depth_2d_multisampled()
+                    } else {
+                        texture_depth_2d()
+                    },
+                ),
+            ),
+        )
+    };
+    let mark_layout_single = mark_layout(false);
+    let mark_layout_multisampled = mark_layout(true);
+    let clear_layout = BindGroupLayoutDescriptor::new(
+        "virtual_shadow_clear_layout",
+        &BindGroupLayoutEntries::single(
+            ShaderStages::COMPUTE,
+            texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::WriteOnly),
+        ),
+    );
+    let pipeline =
+        |entry: &'static str, layout: Vec<BindGroupLayoutDescriptor>, defs: Vec<ShaderDefVal>| {
+            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some(format!("virtual_shadow_{entry}").into()),
+                layout,
+                shader: shader.clone(),
+                shader_defs: defs,
+                entry_point: Some(entry.into()),
+                ..default()
+            })
+        };
+    let m = || vec![management_layout.clone()];
+    commands.insert_resource(VirtualShadowPipelines {
+        update_entries: pipeline("update_entries", m(), vec![]),
+        mark_depth: pipeline(
+            "mark_depth",
+            vec![management_layout.clone(), mark_layout_single.clone()],
+            vec!["MARK_DEPTH".into()],
+        ),
+        mark_depth_multisampled: pipeline(
+            "mark_depth",
+            vec![management_layout.clone(), mark_layout_multisampled.clone()],
+            vec!["MARK_DEPTH".into(), "MULTISAMPLED".into()],
+        ),
+        collect_requests: pipeline("collect_requests", m(), vec![]),
+        classify_pool: pipeline("classify_pool", m(), vec![]),
+        prefix: pipeline("prefix", m(), vec![]),
+        scatter_pool: pipeline("scatter_pool", m(), vec![]),
+        allocate: pipeline("allocate", m(), vec![]),
+        prepare_clear: pipeline("prepare_clear", m(), vec![]),
+        clear_pages: pipeline(
+            "clear_pages",
+            vec![management_layout.clone(), clear_layout.clone()],
+            vec!["CLEAR_PAGES".into()],
+        ),
+        management_layout,
+        mark_layout: mark_layout_single,
+        mark_layout_multisampled,
+        clear_layout,
+    });
+}
+
+/// GPU resources of one view's virtual shadow map.
+struct VirtualShadowGpu {
+    uniform: UniformBuffer<VirtualShadowUniform>,
+    page_table: Buffer,
+    page_owner: Buffer,
+    physical_pages: Buffer,
+    alloc: Buffer,
+    new_requests: Buffer,
+    available: Buffer,
+    render_list: Buffer,
+    invalidations: Buffer,
+    invalidation_capacity: usize,
+    /// Kept alive with its view.
+    _pool: Texture,
+    pool_view: TextureView,
+    stats_readback: Buffer,
+    stats_state: Arc<AtomicU8>,
+}
+
+const STATS_IDLE: u8 = 0;
+const STATS_COPIED: u8 = 1;
+const STATS_MAPPING: u8 = 2;
+const STATS_MAPPED: u8 = 3;
+
+impl VirtualShadowGpu {
+    fn new(device: &RenderDevice, settings: &VirtualShadowMap) -> Self {
+        let n = settings.pages_per_side();
+        let entries = (n * n * settings.level_count) as u64;
+        let pool_pages = settings.pool_pages.min(65535);
+        let storage = |label: &'static str, size: u64, extra: BufferUsages| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: size.max(16),
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | extra,
+                mapped_at_creation: false,
+            })
+        };
+        let physical_pages = device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("virtual_shadow_physical_pages"),
+            // Every page free: owner `NO_ENTRY`, never requested.
+            contents: &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0].repeat(pool_pages as usize),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        });
+        let rows = pool_pages.div_ceil(POOL_COLUMNS);
+        let pool = device.create_texture(&TextureDescriptor {
+            label: Some("virtual_shadow_pool"),
+            size: Extent3d {
+                width: POOL_COLUMNS * VSM_PAGE_SIZE,
+                height: rows * VSM_PAGE_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Uint,
+            usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let pool_view = pool.create_view(&TextureViewDescriptor::default());
+        Self {
+            uniform: UniformBuffer::default(),
+            page_table: storage(
+                "virtual_shadow_page_table",
+                entries * 4,
+                BufferUsages::empty(),
+            ),
+            page_owner: storage(
+                "virtual_shadow_page_owner",
+                entries * 8,
+                BufferUsages::empty(),
+            ),
+            physical_pages,
+            alloc: storage(
+                "virtual_shadow_alloc_state",
+                ALLOC_STATE_SIZE,
+                BufferUsages::INDIRECT | BufferUsages::COPY_SRC,
+            ),
+            new_requests: storage(
+                "virtual_shadow_new_requests",
+                entries * 4,
+                BufferUsages::empty(),
+            ),
+            available: storage(
+                "virtual_shadow_available",
+                u64::from(pool_pages) * 4,
+                BufferUsages::empty(),
+            ),
+            render_list: storage(
+                "virtual_shadow_render_list",
+                entries * 4,
+                BufferUsages::empty(),
+            ),
+            invalidations: storage("virtual_shadow_invalidations", 16, BufferUsages::empty()),
+            invalidation_capacity: 1,
+            _pool: pool,
+            pool_view,
+            stats_readback: device.create_buffer(&BufferDescriptor {
+                label: Some("virtual_shadow_stats_readback"),
+                size: ALLOC_STATE_SIZE,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            stats_state: Arc::new(AtomicU8::new(STATS_IDLE)),
+        }
+    }
+}
+
+/// Render world: a view's virtual shadow map across frames.
+#[derive(Component)]
+pub struct VirtualShadowMapState {
+    settings: VirtualShadowMap,
+    light_from_world: Mat4,
+    clipmap: Option<VirtualShadowClipmap>,
+    frame: u32,
+    gpu: VirtualShadowGpu,
+    /// Workgroups of the entry passes and the pool passes.
+    entry_count: u32,
+}
+
+fn prepare_virtual_shadow_maps(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    boxes: Res<VirtualShadowCasterBoxes>,
+    stats: Res<VirtualShadowMapStats>,
+    mut views: Query<(
+        Entity,
+        &ViewVirtualShadowMap,
+        Option<&mut VirtualShadowMapState>,
+    )>,
+) {
+    for (entity, view, state) in &mut views {
+        let settings = &view.settings;
+        let is_fresh = !matches!(&state, Some(state) if state.settings == *settings);
+        let mut fresh = None;
+        let state = match state {
+            Some(state) if state.settings == *settings => state.into_inner(),
+            _ => {
+                let n = settings.pages_per_side();
+                fresh = Some(VirtualShadowMapState {
+                    settings: settings.clone(),
+                    light_from_world: view.light_from_world,
+                    clipmap: None,
+                    frame: 1,
+                    gpu: VirtualShadowGpu::new(&device, settings),
+                    entry_count: n * n * settings.level_count,
+                });
+                fresh.as_mut().unwrap()
+            }
+        };
+
+        // Statistics of an earlier frame, once read back.
+        if state.gpu.stats_state.load(Ordering::Acquire) == STATS_MAPPED {
+            let words: Option<[u32; 27]> = state
+                .gpu
+                .stats_readback
+                .slice(..)
+                .get_mapped_range()
+                .ok()
+                .map(|view| bytemuck::pod_read_unaligned(&view[..ALLOC_STATE_SIZE as usize]));
+            state.gpu.stats_readback.unmap();
+            state.gpu.stats_state.store(STATS_IDLE, Ordering::Release);
+            if let Some(w) = words {
+                stats.set(VirtualShadowMapFrameStats {
+                    allocated: w[0],
+                    rendered: w[1],
+                    overflow: w[2],
+                    requested: w[25],
+                    cached: w[26],
+                    pool_pages: settings.pool_pages,
+                });
+            }
+        }
+
+        let previous = state.clipmap.as_ref();
+        let clipmap = VirtualShadowClipmap::new(
+            settings,
+            view.light_from_world,
+            view.camera_position,
+            previous.filter(|_| state.light_from_world == view.light_from_world),
+        );
+        let mut flags = 0;
+        if is_fresh || state.light_from_world != view.light_from_world {
+            flags |= FLAG_INVALIDATE_ALL;
+        }
+        let mut levels = [GpuVirtualShadowLevel::default(); VSM_MAX_LEVELS as usize];
+        for (index, level) in clipmap.levels.iter().enumerate() {
+            let reset = previous.and_then(|p| p.levels.get(index)).is_none_or(|p| {
+                p.level != level.level
+                    || p.depth_anchor != level.depth_anchor
+                    || p.depth_half_range != level.depth_half_range
+            });
+            levels[index] = GpuVirtualShadowLevel {
+                clip_from_world: clipmap.clip_from_world(index),
+                origin: level.origin(),
+                origin_page: level.origin_page,
+                texel_size: level.texel_size,
+                depth_anchor: level.depth_anchor,
+                depth_half_range: level.depth_half_range,
+                flags: if reset { LEVEL_FLAG_RESET } else { 0 },
+            };
+        }
+
+        // Changed casters as light-space rectangles.
+        let rects: Vec<[f32; 4]> = if boxes.0.len() > MAX_INVALIDATIONS {
+            flags |= FLAG_INVALIDATE_ALL;
+            Vec::new()
+        } else {
+            boxes
+                .0
+                .iter()
+                .map(|b| {
+                    let (min, max) = b.light_bounds(&view.light_from_world);
+                    [min.x, min.y, max.x, max.y]
+                })
+                .collect()
+        };
+        if rects.len() > state.gpu.invalidation_capacity {
+            let capacity = rects.len().next_power_of_two();
+            state.gpu.invalidations = device.create_buffer(&BufferDescriptor {
+                label: Some("virtual_shadow_invalidations"),
+                size: (capacity * 16) as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            state.gpu.invalidation_capacity = capacity;
+        }
+        if !rects.is_empty() {
+            queue.write_buffer(&state.gpu.invalidations, 0, bytemuck::cast_slice(&rects));
+        }
+
+        let (rays, samples) = match settings.filter {
+            VirtualShadowFilter::Hard => (0, 0),
+            VirtualShadowFilter::RayTraced { rays, samples } => (rays, samples),
+        };
+        state.gpu.uniform.set(VirtualShadowUniform {
+            light_from_world: view.light_from_world,
+            camera_light: clipmap.camera_light,
+            level_count: settings.level_count,
+            first_level: settings.first_level,
+            pages_per_side: clipmap.pages_per_side,
+            virtual_size: clipmap.virtual_size,
+            pool_pages: settings.pool_pages.min(65535),
+            pool_columns: POOL_COLUMNS,
+            frame: state.frame,
+            flags,
+            invalidation_count: rects.len() as u32,
+            lod_bias: settings.resolution_lod_bias,
+            coarse_levels: settings.coarse_levels,
+            debug_view: settings.debug_view as u32,
+            filter_rays: rays,
+            filter_samples: samples,
+            mark_margin_texels: 2.0,
+            levels,
+        });
+        state.gpu.uniform.write_buffer(&device, &queue);
+        state.clipmap = Some(clipmap);
+        state.light_from_world = view.light_from_world;
+        state.frame = state.frame.wrapping_add(1).max(1);
+
+        let bindings = ViewVirtualShadowMapBindings {
+            uniform: state.gpu.uniform.buffer().unwrap().clone(),
+            page_table: state.gpu.page_table.clone(),
+            pool_view: state.gpu.pool_view.clone(),
+        };
+        let mut entity = commands.entity(entity);
+        entity.insert(bindings);
+        if let Some(fresh) = fresh {
+            entity.insert(fresh);
+        }
+    }
+}
+
+/// Render world: bind groups of a view's page management.
+#[derive(Component)]
+pub struct VirtualShadowBindGroups {
+    management: BindGroup,
+    mark: BindGroup,
+    clear: BindGroup,
+}
+
+fn prepare_virtual_shadow_bind_groups(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    pipelines: Option<Res<VirtualShadowPipelines>>,
+    pipeline_cache: Res<PipelineCache>,
+    view_uniforms: Res<ViewUniforms>,
+    views: Query<(Entity, &VirtualShadowMapState, &ViewPrepassTextures, &Msaa)>,
+) {
+    let (Some(pipelines), Some(view_binding)) = (pipelines, view_uniforms.uniforms.binding())
+    else {
+        return;
+    };
+    for (entity, state, prepass, msaa) in &views {
+        let Some(depth) = prepass.depth_only_view() else {
+            continue;
+        };
+        let gpu = &state.gpu;
+        let Some(uniform) = gpu.uniform.binding() else {
+            continue;
+        };
+        let management = device.create_bind_group(
+            "virtual_shadow_management",
+            &pipeline_cache.get_bind_group_layout(&pipelines.management_layout),
+            &BindGroupEntries::sequential((
+                uniform,
+                gpu.page_table.as_entire_binding(),
+                gpu.page_owner.as_entire_binding(),
+                gpu.physical_pages.as_entire_binding(),
+                gpu.alloc.as_entire_binding(),
+                gpu.new_requests.as_entire_binding(),
+                gpu.available.as_entire_binding(),
+                gpu.render_list.as_entire_binding(),
+                gpu.invalidations.as_entire_binding(),
+            )),
+        );
+        let mark = device.create_bind_group(
+            "virtual_shadow_mark",
+            &pipeline_cache.get_bind_group_layout(if msaa.samples() > 1 {
+                &pipelines.mark_layout_multisampled
+            } else {
+                &pipelines.mark_layout
+            }),
+            &BindGroupEntries::sequential((view_binding.clone(), depth)),
+        );
+        let clear = device.create_bind_group(
+            "virtual_shadow_clear",
+            &pipeline_cache.get_bind_group_layout(&pipelines.clear_layout),
+            &BindGroupEntries::single(&gpu.pool_view),
+        );
+        commands.entity(entity).insert(VirtualShadowBindGroups {
+            management,
+            mark,
+            clear,
+        });
+    }
+}
+
+/// Core3d: the page management passes of the camera's virtual shadow map.
+pub fn virtual_shadow_page_management(
+    view: ViewQuery<(
+        &VirtualShadowMapState,
+        &VirtualShadowBindGroups,
+        &ViewUniformOffset,
+        &ViewPrepassTextures,
+        &Msaa,
+    )>,
+    pipelines: Option<Res<VirtualShadowPipelines>>,
+    pipeline_cache: Res<PipelineCache>,
+    mut ctx: RenderContext,
+) {
+    let Some(pipelines) = pipelines else {
+        return;
+    };
+    let (state, bind_groups, view_offset, prepass, msaa) = view.into_inner();
+    let get = |id| pipeline_cache.get_compute_pipeline(id);
+    let (
+        Some(update_entries),
+        Some(mark_depth),
+        Some(collect_requests),
+        Some(classify_pool),
+        Some(prefix),
+        Some(scatter_pool),
+        Some(allocate),
+        Some(prepare_clear),
+        Some(clear_pages),
+    ) = (
+        get(pipelines.update_entries),
+        get(if msaa.samples() > 1 {
+            pipelines.mark_depth_multisampled
+        } else {
+            pipelines.mark_depth
+        }),
+        get(pipelines.collect_requests),
+        get(pipelines.classify_pool),
+        get(pipelines.prefix),
+        get(pipelines.scatter_pool),
+        get(pipelines.allocate),
+        get(pipelines.prepare_clear),
+        get(pipelines.clear_pages),
+    )
+    else {
+        return;
+    };
+    let gpu = &state.gpu;
+    let entry_groups = state.entry_count.div_ceil(64);
+    let pool_groups = state.settings.pool_pages.min(65535).div_ceil(64);
+    let depth_size = UVec2::new(prepass.size.width, prepass.size.height);
+
+    let encoder = ctx.command_encoder();
+    encoder.push_debug_group("virtual_shadow_page_management");
+    encoder.clear_buffer(&gpu.alloc, 0, None);
+    {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("virtual_shadow_page_management"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &bind_groups.management, &[]);
+        pass.set_pipeline(update_entries);
+        pass.dispatch_workgroups(entry_groups, 1, 1);
+        pass.set_pipeline(mark_depth);
+        pass.set_bind_group(1, &bind_groups.mark, &[view_offset.offset]);
+        pass.dispatch_workgroups(depth_size.x.div_ceil(8), depth_size.y.div_ceil(8), 1);
+        pass.set_pipeline(collect_requests);
+        pass.dispatch_workgroups(entry_groups, 1, 1);
+        pass.set_pipeline(classify_pool);
+        pass.dispatch_workgroups(pool_groups, 1, 1);
+        pass.set_pipeline(prefix);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(scatter_pool);
+        pass.dispatch_workgroups(pool_groups, 1, 1);
+    }
+    {
+        // The indirect arguments written by `prefix` are read in a new pass.
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("virtual_shadow_allocate"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &bind_groups.management, &[]);
+        pass.set_pipeline(allocate);
+        pass.dispatch_workgroups_indirect(&gpu.alloc, ALLOC_DISPATCH_OFFSET);
+        pass.set_pipeline(prepare_clear);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("virtual_shadow_clear_pages"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &bind_groups.management, &[]);
+        pass.set_bind_group(1, &bind_groups.clear, &[]);
+        pass.set_pipeline(clear_pages);
+        pass.dispatch_workgroups_indirect(&gpu.alloc, CLEAR_DISPATCH_OFFSET);
+    }
+    encoder.pop_debug_group();
+}
+
+/// After the frame's passes: copies the allocation state to the readback buffer, unless it is busy.
+fn copy_virtual_shadow_stats(
+    views: Query<&VirtualShadowMapState>,
+    render_device: Res<RenderDevice>,
+    mut pending: ResMut<PendingCommandBuffers>,
+) {
+    for state in &views {
+        let gpu = &state.gpu;
+        if gpu
+            .stats_state
+            .compare_exchange(
+                STATS_IDLE,
+                STATS_COPIED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("virtual_shadow_stats_copy"),
+        });
+        encoder.copy_buffer_to_buffer(&gpu.alloc, 0, &gpu.stats_readback, 0, ALLOC_STATE_SIZE);
+        pending.push_encoder(encoder, "virtual_shadow_stats_copy");
+    }
+}
+
+/// After submission: maps the copied statistics.
+fn map_virtual_shadow_stats(views: Query<&VirtualShadowMapState>) {
+    for state in &views {
+        let gpu = &state.gpu;
+        if gpu
+            .stats_state
+            .compare_exchange(
+                STATS_COPIED,
+                STATS_MAPPING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let flag = gpu.stats_state.clone();
+        gpu.stats_readback
+            .slice(..)
+            .map_async(MapMode::Read, move |result| {
+                flag.store(
+                    if result.is_ok() {
+                        STATS_MAPPED
+                    } else {
+                        STATS_IDLE
+                    },
+                    Ordering::Release,
+                );
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use encase::ShaderType as _;
+
+    #[test]
+    fn alloc_state_offsets_match_the_shader() {
+        // u32 fields: new_request_count .. cached_count (27 words).
+        assert_eq!(ALLOC_STATE_SIZE, 27 * 4);
+        assert_eq!(ALLOC_DISPATCH_OFFSET, 19 * 4);
+        assert_eq!(CLEAR_DISPATCH_OFFSET, 22 * 4);
+    }
+
+    #[test]
+    fn the_uniform_has_a_fixed_size() {
+        // 16 levels of 96 bytes after a 160-byte header.
+        assert_eq!(GpuVirtualShadowLevel::min_size().get(), 96);
+        assert_eq!(VirtualShadowUniform::min_size().get() % 16, 0);
+    }
+}

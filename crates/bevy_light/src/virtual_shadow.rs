@@ -73,6 +73,24 @@ pub struct VirtualShadowMap {
     pub caster_depth_margin: f32,
     /// How the shadow is filtered.
     pub filter: VirtualShadowFilter,
+    /// Colours receivers by what the map holds, for debugging.
+    pub debug_view: VirtualShadowDebugView,
+}
+
+/// What [`VirtualShadowMap::debug_view`] shows over the lit colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Default, Debug, Clone, PartialEq)]
+#[repr(u32)]
+pub enum VirtualShadowDebugView {
+    /// Nothing: the normal picture.
+    #[default]
+    Off = 0,
+    /// One colour per clipmap level.
+    Levels = 1,
+    /// One colour per physical page.
+    Pages = 2,
+    /// Green where the page was cached, red where it was rendered this frame.
+    Cached = 3,
 }
 
 impl Default for VirtualShadowMap {
@@ -89,6 +107,7 @@ impl Default for VirtualShadowMap {
             coarse_levels: 2,
             caster_depth_margin: 1000.0,
             filter: VirtualShadowFilter::default(),
+            debug_view: VirtualShadowDebugView::Off,
         }
     }
 }

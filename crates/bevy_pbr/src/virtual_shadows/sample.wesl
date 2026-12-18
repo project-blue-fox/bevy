@@ -1,0 +1,116 @@
+//! Sampling a directional light's virtual shadow map in the lighting passes.
+
+import package::render::mesh_view_bindings as view_bindings;
+import package::virtual_shadows::types::{
+    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_RENDER, VirtualShadowLevel, level_for_distance,
+    page_slot, entry_index, pool_page_origin, level_depth,
+};
+import bevy_render::color_operations::hsv_to_rgb;
+import bevy_render::maths::PI_2;
+
+/// The page-table entry of virtual texel `texel` of level `level_index`, 0 when outside the region.
+fn texel_entry(level_index: u32, level: VirtualShadowLevel, texel: vec2<i32>) -> u32 {
+    let n = view_bindings::virtual_shadow.pages_per_side;
+    let size = i32(view_bindings::virtual_shadow.virtual_size);
+    if any(texel < vec2(0)) || any(texel >= vec2(size)) { return 0u; }
+    let page = level.origin_page + texel / i32(PAGE_SIZE);
+    return view_bindings::virtual_shadow_page_table[entry_index(level_index, page_slot(page, n), n)];
+}
+
+/// The stored depth at virtual texel `texel`, from its page-table entry; -1 when unmapped.
+fn texel_depth(entry: u32, texel: vec2<i32>) -> f32 {
+    if (entry & ENTRY_MAPPED) == 0u { return -1.0; }
+    let in_page = vec2<u32>(texel % i32(PAGE_SIZE));
+    let pool_texel = pool_page_origin(entry & ENTRY_PHYS_MASK, view_bindings::virtual_shadow.pool_columns) + in_page;
+    return bitcast<f32>(textureLoad(view_bindings::virtual_shadow_pool, pool_texel, 0).r);
+}
+
+/// Hard shadow from one level: bilinear 2 x 2 comparison at virtual texel position `position`
+/// (fractional). -1 when the receiver's own page is not mapped, so the caller reads a coarser level.
+fn sample_level_hard(level_index: u32, level: VirtualShadowLevel, position: vec2<f32>, receiver: f32) -> f32 {
+    let center = texel_entry(level_index, level, vec2<i32>(floor(position)));
+    if (center & ENTRY_MAPPED) == 0u { return -1.0; }
+    let t = position - 0.5;
+    let base = vec2<i32>(floor(t));
+    let f = fract(t);
+    var lit = vec4(1.0);
+    for (var i = 0u; i < 4u; i += 1u) {
+        let texel = base + vec2(i32(i & 1u), i32(i >> 1u));
+        var stored = texel_depth(texel_entry(level_index, level, texel), texel);
+        if stored < 0.0 {
+            // A neighbour page without memory: use the receiver's own texel.
+            let own = vec2<i32>(floor(position));
+            stored = texel_depth(center, own);
+        }
+        lit[i] = select(0.0, 1.0, receiver >= stored);
+    }
+    return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);
+}
+
+/// The visibility of the light at a world position, 0 (shadowed) to 1 (lit), from the view's virtual
+/// shadow map. Biases are those of the light, scaled to the texel size of the level read.
+fn fetch_virtual_shadow(
+    frag_position: vec4<f32>,
+    surface_normal: vec3<f32>,
+    shadow_normal_bias: f32,
+    shadow_depth_bias: f32,
+    direction_to_light: vec3<f32>,
+) -> f32 {
+    let vsm = &view_bindings::virtual_shadow;
+    let light = ((*vsm).light_from_world * vec4(frag_position.xyz, 1.0)).xyz;
+    let first = level_for_distance(
+        length(light - (*vsm).camera_light),
+        (*vsm).first_level,
+        (*vsm).lod_bias,
+        (*vsm).pages_per_side,
+        (*vsm).level_count,
+    );
+    if first < 0 { return 1.0; }
+    for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
+        let level = (*vsm).levels[i];
+        let offset = shadow_normal_bias * level.texel_size * surface_normal
+            + shadow_depth_bias * direction_to_light;
+        let p = ((*vsm).light_from_world * vec4(frag_position.xyz + offset, 1.0)).xyz;
+        let position = (p.xy - level.origin) / level.texel_size;
+        let receiver = level_depth(level.depth_anchor, level.depth_half_range, p.z);
+        let visibility = sample_level_hard(i, level, position, receiver);
+        if visibility >= 0.0 {
+            return visibility;
+        }
+    }
+    return 1.0;
+}
+
+/// Debug colouring (`VirtualShadowMap` debug view): 1 clipmap level, 2 physical page, 3 cached (green)
+/// or rendered this frame (red).
+fn virtual_shadow_debug(output_color: vec3<f32>, frag_position: vec4<f32>) -> vec3<f32> {
+    let vsm = &view_bindings::virtual_shadow;
+    let mode = (*vsm).debug_view;
+    if mode == 0u { return output_color; }
+    let light = ((*vsm).light_from_world * vec4(frag_position.xyz, 1.0)).xyz;
+    let first = level_for_distance(
+        length(light - (*vsm).camera_light),
+        (*vsm).first_level,
+        (*vsm).lod_bias,
+        (*vsm).pages_per_side,
+        (*vsm).level_count,
+    );
+    if first < 0 { return output_color; }
+    var color = vec3(0.0);
+    for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
+        let level = (*vsm).levels[i];
+        let texel = vec2<i32>(floor((light.xy - level.origin) / level.texel_size));
+        let entry = texel_entry(i, level, texel);
+        if (entry & ENTRY_MAPPED) == 0u { continue; }
+        if mode == 1u {
+            color = hsv_to_rgb(vec3(f32(i) / 8.0 * PI_2, 1.0, 1.0));
+        } else if mode == 2u {
+            let p = entry & ENTRY_PHYS_MASK;
+            color = hsv_to_rgb(vec3(f32((p * 2654435761u) >> 8u) / 16777216.0 * PI_2, 0.8, 1.0));
+        } else {
+            color = select(vec3(0.1, 0.9, 0.1), vec3(1.0, 0.1, 0.1), (entry & ENTRY_RENDER) != 0u);
+        }
+        break;
+    }
+    return mix(output_color, color, 0.6);
+}

@@ -26,6 +26,7 @@ import bevy_render::maths::{E, powsafe};
 @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION) import package::transmission;
 
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume;
+@if(VIRTUAL_SHADOW_MAP) import package::virtual_shadows::sample::virtual_shadow_debug;
 
 @if(MESHLET_MESH_MATERIAL_PASS) import package::meshlet::visibility_buffer_resolve::VertexOutput;
 @elif(PREPASS_PIPELINE) import package::prepass::io::VertexOutput;
@@ -617,6 +618,10 @@ fn apply_pbr_lighting(
 
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
         light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
+        @if(VIRTUAL_SHADOW_MAP)
+        if (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_VIRTUAL_SHADOW_MAP_BIT) != 0u {
+            light_contrib = virtual_shadow_debug(light_contrib, in.world_position);
+        }
         direct_light += light_contrib * shadow;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
