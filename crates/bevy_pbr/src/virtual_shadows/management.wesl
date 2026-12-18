@@ -2,23 +2,31 @@
 //! way: no read-back, so a page a pixel needs is rendered in the same frame).
 //!
 //! Order of the passes each frame:
-//! 1. `update_entries`: forget last frame's per-frame flags, release pages that scrolled out of their
-//!    level's region or whose level's depth mapping changed; `invalidate`: mark pages under changed
-//!    casters dirty.
+//! 1. `update_entries`: forget last frame's per-frame flags (and turn last frame's dynamic marks into
+//!    `ENTRY_DYNAMIC`), release pages that scrolled out of their level's region or whose level's depth
+//!    mapping changed; `invalidate`: mark pages under changed casters dirty.
 //! 2. `mark_depth`: every depth pixel requests the page it reads (and the neighbour when it is near a
 //!    page edge, for filtering).
-//! 3. `collect_requests`: requested mapped pages are kept (and queued for rendering when dirty);
-//!    requested pages without memory are queued for allocation. The coarsest levels are requested in
-//!    full.
+//! 3. `collect_requests`: requested mapped pages are kept, and queued for rendering when dirty (their
+//!    static casters too: `ENTRY_STATIC_RENDER`) or, with static separation, when a dynamic caster
+//!    overlapped them last frame (only the dynamic casters); requested pages without memory are queued
+//!    for allocation. The coarsest levels are requested in full. A dynamic page that is not requested
+//!    turns dirty: its combined layer keeps a dynamic caster that may move on.
 //! 4. `classify_pool`, `prefix`, `scatter_pool`: list the physical pages that can be handed out, free
 //!    ones first, then cached pages not requested for the longest (age buckets: an approximate LRU).
 //! 5. `allocate`: queued requests take pages from that list; an evicted page's old entry is cleared.
-//! 6. `prepare_clear`, `clear_pages`: pages to render this frame are cleared to the farthest depth.
+//! 6. `prepare_clear`, `clear_pages`: pages whose static casters render are cleared to the farthest
+//!    depth (both layers); pages that render only their dynamic casters copy the static layer into the
+//!    combined one.
+//! 7. `build_mask_base`, `build_mask_mip`: the render mask (`MASK_RENDER`, `MASK_STATIC_RENDER`).
 
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED, NO_ENTRY,
-    FLAG_INVALIDATE_ALL, LEVEL_FLAG_RESET, VirtualShadowUniform, level_for_distance, world_page,
-    page_slot, region_page_in_slot, entry_index, pool_page_origin, mask_level_size, mask_mip_offset,
+    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED,
+    ENTRY_STATIC_RENDER, ENTRY_DYNAMIC, NO_ENTRY, FLAG_INVALIDATE_ALL, FLAG_STATIC_SEPARATION,
+    LEVEL_FLAG_RESET, MASK_RENDER, MASK_STATIC_RENDER, MASK_REQUESTED, VirtualShadowUniform,
+    level_for_distance,
+    world_page, page_slot, region_page_in_slot, entry_index, pool_page_origin, mask_level_size,
+    mask_mip_offset, roll_entry_flags,
 };
 @if(MARK_DEPTH) import bevy_render::view::View;
 
@@ -50,6 +58,10 @@ struct AllocState {
     clear_dispatch_z: u32,
     requested_count: atomic<u32>,
     cached_count: atomic<u32>,
+    /// Pages whose static casters render this frame (new or dirty).
+    static_render_count: atomic<u32>,
+    /// Pages that render only their dynamic casters this frame.
+    dynamic_render_count: atomic<u32>,
 }
 
 @group(0) @binding(0) var<uniform> vsm: VirtualShadowUniform;
@@ -75,9 +87,9 @@ var<immediate> mask_mip: u32;
 @if(MARK_DEPTH && !MULTISAMPLED)
 @group(1) @binding(1) var depth: texture_depth_2d;
 
-/// Only `clear_pages` binds the pool, write-only.
+/// Only `clear_pages` binds the pool (it copies between its layers).
 @if(CLEAR_PAGES)
-@group(1) @binding(0) var pool: texture_storage_2d<r32uint, write>;
+@group(1) @binding(0) var pool: texture_storage_2d<r32uint, read_write>;
 
 fn entry_count() -> u32 {
     return vsm.pages_per_side * vsm.pages_per_side * vsm.level_count;
@@ -95,7 +107,7 @@ fn update_entries(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = vec2(slot_index % n, slot_index / n);
     let level = vsm.levels[level_index];
 
-    var entry = atomicLoad(&page_table[e]) & ~(ENTRY_RENDER | ENTRY_REQUESTED);
+    var entry = roll_entry_flags(atomicLoad(&page_table[e]));
     if (entry & ENTRY_MAPPED) != 0u {
         let expected = region_page_in_slot(level.origin_page, slot, n);
         if any(page_owner[e] != expected) || (level.flags & LEVEL_FLAG_RESET) != 0u {
@@ -218,13 +230,24 @@ fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
             entry |= ENTRY_REQUESTED;
         }
     }
-    if (entry & ENTRY_REQUESTED) == 0u { return; }
+    if (entry & ENTRY_REQUESTED) == 0u {
+        // Not rendered while a dynamic caster may move on: render it in full when next requested.
+        if (entry & (ENTRY_MAPPED | ENTRY_DYNAMIC)) == (ENTRY_MAPPED | ENTRY_DYNAMIC) {
+            atomicStore(&page_table[e], entry | ENTRY_DIRTY);
+        }
+        return;
+    }
     atomicAdd(&alloc.requested_count, 1u);
     if (entry & ENTRY_MAPPED) != 0u {
         physical_pages[entry & ENTRY_PHYS_MASK].last_requested = vsm.frame;
         if (entry & ENTRY_DIRTY) != 0u {
-            entry = (entry & ~ENTRY_DIRTY) | ENTRY_RENDER;
+            entry = (entry & ~ENTRY_DIRTY) | ENTRY_RENDER | ENTRY_STATIC_RENDER;
             render_list[atomicAdd(&alloc.render_count, 1u)] = e;
+            atomicAdd(&alloc.static_render_count, 1u);
+        } else if (entry & ENTRY_DYNAMIC) != 0u && (vsm.flags & FLAG_STATIC_SEPARATION) != 0u {
+            entry |= ENTRY_RENDER;
+            render_list[atomicAdd(&alloc.render_count, 1u)] = e;
+            atomicAdd(&alloc.dynamic_render_count, 1u);
         } else {
             atomicAdd(&alloc.cached_count, 1u);
         }
@@ -304,8 +327,12 @@ fn allocate(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = vec2(slot_index % n, slot_index / n);
     page_owner[e] = region_page_in_slot(vsm.levels[e / per_level].origin_page, slot, n);
     physical_pages[p] = PhysicalPage(e, vsm.frame);
-    atomicStore(&page_table[e], ENTRY_MAPPED | ENTRY_REQUESTED | ENTRY_RENDER | p);
+    atomicStore(
+        &page_table[e],
+        ENTRY_MAPPED | ENTRY_REQUESTED | ENTRY_RENDER | ENTRY_STATIC_RENDER | p,
+    );
     render_list[atomicAdd(&alloc.render_count, 1u)] = e;
+    atomicAdd(&alloc.static_render_count, 1u);
 }
 
 @compute
@@ -322,12 +349,25 @@ fn prepare_clear() {
 @workgroup_size(16, 16, 1)
 fn clear_pages(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = render_list[id.z];
-    let p = atomicLoad(&page_table[e]) & ENTRY_PHYS_MASK;
-    textureStore(pool, pool_page_origin(p, vsm.pool_columns) + id.xy, vec4(0u));
+    let entry = atomicLoad(&page_table[e]);
+    let combined = pool_page_origin(entry & ENTRY_PHYS_MASK, vsm.pool_columns) + id.xy;
+    let separation = (vsm.flags & FLAG_STATIC_SEPARATION) != 0u;
+    let static_texel = combined + vec2(0u, vsm.static_row_offset);
+    if (entry & ENTRY_STATIC_RENDER) != 0u {
+        textureStore(pool, combined, vec4(0u));
+        if separation {
+            textureStore(pool, static_texel, vec4(0u));
+        }
+    } else {
+        // Only the dynamic casters render: they draw over the static depth.
+        textureStore(pool, combined, textureLoad(pool, static_texel));
+    }
 }
 
-/// Render mask, mip 0: per level, one word per page of the region (region-relative, row major), 1
-/// where the page is rendered this frame. Culling tests rectangles against its mips.
+/// Render mask, mip 0: per level, one word per page of the region (region-relative, row major):
+/// `MASK_RENDER` where the page is rendered this frame, `MASK_STATIC_RENDER` where its static casters
+/// are, `MASK_REQUESTED` where it is requested. Culling tests rectangles against its mips, static
+/// casters the second bit; dynamic casters mark the requested pages under them.
 @compute
 @workgroup_size(64, 1, 1)
 fn build_mask_base(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -339,11 +379,13 @@ fn build_mask_base(@builtin(global_invocation_id) id: vec3<u32>) {
     let cell = i % per_level;
     let page = vsm.levels[level_index].origin_page + vec2(i32(cell % n), i32(cell / n));
     let entry = atomicLoad(&page_table[entry_index(level_index, page_slot(page, n), n)]);
-    render_mask[level_index * mask_level_size(n)
-        + cell] = select(0u, 1u, (entry & ENTRY_RENDER) != 0u);
+    render_mask[level_index * mask_level_size(n) + cell] =
+        select(0u, MASK_RENDER, (entry & ENTRY_RENDER) != 0u)
+        | select(0u, MASK_STATIC_RENDER, (entry & ENTRY_STATIC_RENDER) != 0u)
+        | select(0u, MASK_REQUESTED, (entry & ENTRY_REQUESTED) != 0u);
 }
 
-/// Render mask, mip `mask_mip` (1 and up): 1 where any of the four cells below is 1.
+/// Render mask, mip `mask_mip` (1 and up): the bits any of the four cells below has.
 @if(BUILD_MASK_MIP)
 @compute
 @workgroup_size(64, 1, 1)

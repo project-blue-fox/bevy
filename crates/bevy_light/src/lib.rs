@@ -52,7 +52,10 @@ pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, Sta
 pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
 };
-pub use virtual_shadow::{VirtualShadowDebugView, VirtualShadowFilter, VirtualShadowMap};
+pub use virtual_shadow::{
+    classify_animated_shadow_casters, AnimatedShadowCaster, DynamicShadowCaster,
+    VirtualShadowDebugView, VirtualShadowFilter, VirtualShadowMap,
+};
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,
@@ -250,6 +253,16 @@ impl Plugin for LightPlugin {
                         .in_set(SimulationLightSystems::CollectShadowCasterChanges)
                         .after(TransformSystems::Propagate)
                         .after(VisibilitySystems::VisibilityPropagate)
+                        .after(VisibilitySystems::CalculateBounds)
+                        .before(SimulationLightSystems::UpdateDirectionalLightCascades),
+                    classify_animated_shadow_casters
+                        .run_if(
+                            any_with_component::<VirtualShadowMap>
+                                .and_then(any_with_component::<AnimatedShadowCaster>),
+                        )
+                        .in_set(SimulationLightSystems::CollectShadowCasterChanges)
+                        .after(collect_shadow_caster_changes)
+                        .after(TransformSystems::Propagate)
                         .after(VisibilitySystems::CalculateBounds)
                         .before(SimulationLightSystems::UpdateDirectionalLightCascades),
                     build_directional_light_cascades

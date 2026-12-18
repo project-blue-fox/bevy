@@ -21,11 +21,22 @@
 //!   only attachment is a transient `R8Uint` target of the virtual size that is never written
 //!   (memoryless on Apple GPUs); there is no depth test, as the atomics keep the nearest caster.
 //!
+//! # Static and dynamic casters
+//!
+//! With static separation, instances with `MESH_FLAGS_VSM_DYNAMIC_BIT` (skinned, morphed, or with
+//! [`DynamicShadowCaster`](bevy_light::DynamicShadowCaster)) are dynamic: the preprocessing marks the
+//! requested pages under them each frame (`ENTRY_DYNAMIC_NEXT`, so they render again next frame) and
+//! draws them into every page rendered. Static instances draw only into pages whose static casters
+//! render (`MASK_STATIC_RENDER` of the render mask), into both pool layers. Each draw's class is in
+//! its slot (`raster.wesl`'s `selected_is_dynamic`).
+//!
 //! # Materials with their own shaders
 //!
 //! A material vertex shader must place its vertices with `position_world_to_clip` (or
 //! `mesh_position_local_to_clip`) after calling `mesh_functions::get_world_from_local` for the
-//! instance, as Bevy's own do: under `VIRTUAL_SHADOW_MAP_PASS` the two pick the instance's level.
+//! instance, as Bevy's own do: under `VIRTUAL_SHADOW_MAP_PASS` the two pick the instance's level. A
+//! shader-animated material (wind) leaves the animation out where
+//! `package::virtual_shadows::raster::selected_is_dynamic()` is false: such a draw is cached.
 //!
 //! Opaque materials run no fragment code of their own in shadow passes: the default prepass shader
 //! writes their depth. A material that may discard (alpha mask or blend) and has its own
@@ -99,6 +110,7 @@ pub fn virtual_shadow_cull_layout() -> BindGroupLayoutDescriptor {
             (
                 uniform_buffer::<VirtualShadowUniform>(false),
                 storage_buffer_read_only_sized(false, None),
+                storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
             ),
@@ -198,6 +210,7 @@ pub fn prepare_virtual_shadow_standard_resources(
                 gpu.render_mask.as_entire_binding(),
                 gpu.standard_stats.as_entire_binding(),
                 levels.as_entire_binding(),
+                gpu.page_table.as_entire_binding(),
             )),
         );
         let raster_bind_group = device.create_bind_group(
@@ -442,59 +455,66 @@ mod tests {
     };
     use bevy_math::Vec2;
 
-    /// `raster.wesl`'s `level_depth`.
-    fn level_depth(level: u32) -> f32 {
-        (level as f32 + 0.5) / VSM_MAX_LEVELS as f32
+    /// `raster.wesl`'s `draw_depth`.
+    fn draw_depth(level: u32, dynamic: bool) -> f32 {
+        ((level * 2 + u32::from(dynamic)) as f32 + 0.5) / (VSM_MAX_LEVELS * 2) as f32
     }
 
-    /// `raster.wesl`'s `level_from_depth`.
-    fn level_from_depth(depth: f32) -> u32 {
-        ((depth * VSM_MAX_LEVELS as f32) as u32).min(VSM_MAX_LEVELS - 1)
+    /// `raster.wesl`'s `draw_from_depth`.
+    fn draw_from_depth(depth: f32) -> (u32, bool) {
+        let code = ((depth * (VSM_MAX_LEVELS * 2) as f32) as u32).min(VSM_MAX_LEVELS * 2 - 1);
+        (code >> 1, code & 1 != 0)
     }
 
     #[test]
-    fn the_level_rides_in_the_depth_inside_the_clip_volume() {
+    fn the_level_and_class_ride_in_the_depth_inside_the_clip_volume() {
         for level in 0..VSM_MAX_LEVELS {
-            let depth = level_depth(level);
-            assert!(depth > 0.0 && depth < 1.0);
-            // Interpolation may move a constant depth by a few ulps.
-            for nudge in [-1e-5, 0.0, 1e-5] {
-                assert_eq!(level_from_depth(depth + nudge), level);
+            for dynamic in [false, true] {
+                let depth = draw_depth(level, dynamic);
+                assert!(depth > 0.0 && depth < 1.0);
+                // Interpolation may move a constant depth by a few ulps.
+                for nudge in [-1e-5, 0.0, 1e-5] {
+                    assert_eq!(draw_from_depth(depth + nudge), (level, dynamic));
+                }
             }
         }
     }
 
     /// `mesh_preprocess.wesl`'s `vsm_pack_slot`.
-    fn pack_slot(level: u32, rect: [u32; 4]) -> [u32; 2] {
+    fn pack_slot(level: u32, rect: [u32; 4], dynamic: bool) -> [u32; 2] {
         [
             level | (rect[0] << 4) | (rect[2] << 18),
-            rect[1] | (rect[3] << 16),
+            rect[1] | (rect[3] << 14) | if dynamic { 0x8000_0000 } else { 0 },
         ]
     }
 
     /// `raster.wesl`'s `select_instance`.
-    fn unpack_slot(slot: [u32; 2], level_count: u32) -> (u32, [u32; 4]) {
+    fn unpack_slot(slot: [u32; 2], level_count: u32) -> (u32, [u32; 4], bool) {
         (
             (slot[0] & 15).min(level_count - 1),
             [
                 (slot[0] >> 4) & 0x3fff,
-                slot[1] & 0xffff,
+                slot[1] & 0x3fff,
                 slot[0] >> 18,
-                slot[1] >> 16,
+                (slot[1] >> 14) & 0x3fff,
             ],
+            slot[1] & 0x8000_0000 != 0,
         )
     }
 
     #[test]
-    fn a_slot_keeps_its_level_and_pages() {
+    fn a_slot_keeps_its_level_pages_and_class() {
         let pages = VirtualShadowMap::default().pages_per_side();
-        for (level, rect) in [
-            (0, [0, 0, 0, 0]),
-            (15, [0, 0, pages - 1, pages - 1]),
-            (7, [3, pages - 2, 9, pages - 1]),
-            (12, [16383, 65535, 16383, 65535]),
+        for (level, rect, dynamic) in [
+            (0, [0, 0, 0, 0], false),
+            (15, [0, 0, pages - 1, pages - 1], true),
+            (7, [3, pages - 2, 9, pages - 1], false),
+            (12, [16383, 16383, 16383, 16383], true),
         ] {
-            assert_eq!(unpack_slot(pack_slot(level, rect), 16), (level, rect));
+            assert_eq!(
+                unpack_slot(pack_slot(level, rect, dynamic), 16),
+                (level, rect, dynamic)
+            );
         }
     }
 

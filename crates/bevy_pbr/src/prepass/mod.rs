@@ -702,12 +702,18 @@ impl PrepassPipeline {
         } else {
             self.default_prepass_shader.clone()
         };
-        // Bevy's vertex shader clips a virtual shadow map's draws to their pages. Only in the vertex
-        // stage's module (a fragment input cannot have clip distances), and only for Bevy's own
-        // shader: a material's shader module may hold fragment entry points too.
+        // The vertex stage clips a virtual shadow map's draws to their pages (`VertexOutput` gets
+        // clip distances; Bevy's shader writes them, a material's may). Only in the vertex stage's
+        // module, as a fragment input cannot have clip distances: Bevy's own shader leaves its
+        // fragment entry point out then; a material's vertex shader gets them when the fragment
+        // stage runs another module (a module with both, such as an impostor's, does not).
+        let vertex_module_is_fragment_module = fragment
+            .as_ref()
+            .is_some_and(|fragment| fragment.shader == vert_shader_handle);
         if virtual_shadow_map
             && self.clip_distances_supported
-            && vert_shader_handle == self.default_prepass_shader
+            && (vert_shader_handle == self.default_prepass_shader
+                || !vertex_module_is_fragment_module)
         {
             shader_defs.push("VSM_CLIP_DISTANCES".into());
         }

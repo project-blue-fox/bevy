@@ -1,6 +1,8 @@
 //! Rasterizes the clusters chosen by `virtual_shadow_cull.wesl` into the physical pages of a virtual
 //! shadow map: in each cluster's clipmap level, every texel looks up its page and writes its depth with
-//! `textureAtomicMax` only where the page is rendered this frame.
+//! `textureAtomicMax` only where the page's static casters are rendered this frame. Meshlet casters are
+//! static: with static separation they write the static layer too, and pages that render only their
+//! dynamic casters keep the meshlets' depth from the static layer.
 //!
 //! The level's clip space is mirrored against Bevy's cascades (texel rows grow with light-space y), so
 //! the software rasterizer swaps the winding to keep culling the faces Bevy's shadow passes cull.
@@ -18,8 +20,8 @@ import package::meshlet::bindings::{
 };
 import package::render::mesh_functions::mesh_position_local_to_world;
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_RENDER, VirtualShadowUniform, page_slot, entry_index,
-    pool_page_origin,
+    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_STATIC_RENDER, FLAG_STATIC_SEPARATION, VirtualShadowUniform,
+    page_slot, entry_index, pool_page_origin,
 };
 import bevy_render::maths::affine3_to_square;
 
@@ -31,13 +33,13 @@ const INSTANCE_MASK: u32 = 0x0FFFFFFFu;
 
 var<immediate> rightmost_slot: u32;
 
-/// The physical texel of virtual texel `texel` of `level`, or `vec2(u32::MAX)` when its page is not
-/// rendered this frame.
+/// The physical texel (combined layer) of virtual texel `texel` of `level`, or `vec2(u32::MAX)` when
+/// its page's static casters are not rendered this frame.
 fn physical_texel(level: u32, texel: vec2<u32>) -> vec2<u32> {
     let n = vsm.pages_per_side;
     let page = vsm.levels[level].origin_page + vec2<i32>(texel / PAGE_SIZE);
     let entry = page_table[entry_index(level, page_slot(page, n), n)];
-    if (entry & ENTRY_RENDER) == 0u {
+    if (entry & ENTRY_STATIC_RENDER) == 0u {
         return vec2(0xFFFFFFFFu);
     }
     return pool_page_origin(entry & ENTRY_PHYS_MASK, vsm.pool_columns) + texel % PAGE_SIZE;
@@ -46,7 +48,14 @@ fn physical_texel(level: u32, texel: vec2<u32>) -> vec2<u32> {
 fn write_depth(level: u32, texel: vec2<u32>, depth: f32) {
     let physical = physical_texel(level, texel);
     if physical.x == 0xFFFFFFFFu { return; }
-    textureAtomicMax(meshlet_visibility_buffer, physical, bitcast<u32>(clamp(depth, 0.0, 1.0)));
+    let bits = bitcast<u32>(clamp(depth, 0.0, 1.0));
+    textureAtomicMax(meshlet_visibility_buffer, physical, bits);
+    if (vsm.flags & FLAG_STATIC_SEPARATION) != 0u {
+        // A named coordinate: naga's MSL output of an atomic's coordinate expression lost its
+        // parentheses.
+        let static_texel = physical + vec2(0u, vsm.static_row_offset);
+        textureAtomicMax(meshlet_visibility_buffer, static_texel, bits);
+    }
 }
 
 var<workgroup> viewport_vertices: array<vec3f, 256>;

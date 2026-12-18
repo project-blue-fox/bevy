@@ -12,16 +12,36 @@ const ENTRY_PHYS_MASK: u32 = 0xFFFFu;
 const ENTRY_MAPPED: u32 = 0x80000000u;
 /// The page's depth is stale (a caster changed); it is rendered again when next requested.
 const ENTRY_DIRTY: u32 = 0x40000000u;
-/// The page is rendered this frame.
+/// The page is rendered this frame: its static layer, or only its dynamic casters
+/// (`ENTRY_STATIC_RENDER`).
 const ENTRY_RENDER: u32 = 0x20000000u;
 /// A pixel needs the page this frame.
 const ENTRY_REQUESTED: u32 = 0x10000000u;
+/// The page's static casters are rendered this frame (it is new, or a static caster changed): both
+/// layers are cleared and every caster draws. Without it, a page that is rendered copies its static
+/// layer into the combined one and only the dynamic casters draw.
+const ENTRY_STATIC_RENDER: u32 = 0x08000000u;
+/// A dynamic caster overlapped the page last frame (static separation): the page is rendered again
+/// while it is requested.
+const ENTRY_DYNAMIC: u32 = 0x04000000u;
+/// A dynamic caster overlaps the page this frame (set by the standard-mesh preprocessing, after the
+/// page management); `update_entries` turns it into `ENTRY_DYNAMIC` next frame.
+const ENTRY_DYNAMIC_NEXT: u32 = 0x02000000u;
 
 /// A physical page that no entry owns.
 const NO_ENTRY: u32 = 0xFFFFFFFFu;
 
 /// Uniform flag: every mapped page is stale (the light turned, or the settings changed).
 const FLAG_INVALIDATE_ALL: u32 = 1u;
+/// Uniform flag: static separation. The pool has a static layer `static_row_offset` texel rows below
+/// the combined one, which samplers read.
+const FLAG_STATIC_SEPARATION: u32 = 2u;
+
+/// Render mask bits (all mips): a page under the cell is rendered this frame / its static casters are
+/// / it is requested this frame.
+const MASK_RENDER: u32 = 1u;
+const MASK_STATIC_RENDER: u32 = 2u;
+const MASK_REQUESTED: u32 = 4u;
 /// Level flag: the level's depth mapping changed; its pages are released.
 const LEVEL_FLAG_RESET: u32 = 1u;
 
@@ -61,6 +81,9 @@ struct VirtualShadowUniform {
     tan_source_radius: f32,
     /// World length of the ray-traced filter's rays towards the light.
     ray_length: f32,
+    /// Texel rows from a page in the pool's combined layer to the same page in its static layer
+    /// (`FLAG_STATIC_SEPARATION`), 0 without.
+    static_row_offset: u32,
     levels: array<VirtualShadowLevel, MAX_LEVELS>,
 }
 
@@ -116,6 +139,14 @@ fn entry_index(level_index: u32, slot: vec2<u32>, pages_per_side: u32) -> u32 {
 /// The texel at the top-left corner of a physical page in the pool.
 fn pool_page_origin(physical_page: u32, pool_columns: u32) -> vec2<u32> {
     return vec2(physical_page % pool_columns, physical_page / pool_columns) * PAGE_SIZE;
+}
+
+/// Page-table entry update of `update_entries`: forgets the per-frame flags and rolls the dynamic
+/// marks (last frame's become this frame's `ENTRY_DYNAMIC`).
+fn roll_entry_flags(entry: u32) -> u32 {
+    let cleared = entry
+        & ~(ENTRY_RENDER | ENTRY_REQUESTED | ENTRY_STATIC_RENDER | ENTRY_DYNAMIC | ENTRY_DYNAMIC_NEXT);
+    return cleared | select(0u, ENTRY_DYNAMIC, (entry & ENTRY_DYNAMIC_NEXT) != 0u);
 }
 
 /// The stored depth of light-space z at a level: 0.5 at the anchor, larger nearer the light.

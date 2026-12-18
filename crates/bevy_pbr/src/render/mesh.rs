@@ -27,13 +27,13 @@ use bevy_ecs::{
 };
 use bevy_image::TextureFormatPixelInfo;
 use bevy_light::{
-    EnvironmentMapLight, IrradianceVolume, NotShadowCaster, NotShadowReceiver,
+    DynamicShadowCaster, EnvironmentMapLight, IrradianceVolume, NotShadowCaster, NotShadowReceiver,
     ShadowFilteringMethod, TransmittedShadowReceiver,
 };
 use bevy_math::{Affine3, Affine3Ext, Rect, UVec2, Vec3, Vec4};
 use bevy_mesh::{
-    skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
-    MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
+    morph::MeshMorphWeights, skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d,
+    MeshAttributeCompressionFlags, MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
 };
 use bevy_platform::collections::HashSet;
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -746,6 +746,10 @@ bitflags::bitflags! {
         ///
         /// This will be `u16::MAX` if this mesh has no LOD.
         const LOD_INDEX_MASK              = (1 << 16) - 1;
+        /// A dynamic shadow caster for virtual shadow maps with static separation: skinned,
+        /// morphed, or with [`DynamicShadowCaster`]. Its pages re-render it every frame instead
+        /// of caching it.
+        const VSM_DYNAMIC_CASTER          = 1 << 24;
         /// Whether visibility ranges use the center of the AABB to compute
         /// distance from the camera.
         ///
@@ -783,6 +787,7 @@ impl MeshFlags {
         no_frustum_culling: bool,
         not_shadow_receiver: bool,
         transmitted_receiver: bool,
+        vsm_dynamic_caster: bool,
     ) -> MeshFlags {
         let mut mesh_flags = if not_shadow_receiver {
             MeshFlags::empty()
@@ -797,6 +802,9 @@ impl MeshFlags {
         }
         if transmitted_receiver {
             mesh_flags |= MeshFlags::TRANSMITTED_SHADOW_RECEIVER;
+        }
+        if vsm_dynamic_caster {
+            mesh_flags |= MeshFlags::VSM_DYNAMIC_CASTER;
         }
         if transform.affine().matrix3.determinant().is_sign_positive() {
             mesh_flags |= MeshFlags::SIGN_DETERMINANT_MODEL_3X3;
@@ -1872,6 +1880,7 @@ pub fn extract_meshes_for_cpu_building(
                 lod_index = render_visibility_ranges.lod_index_for_entity(entity.into());
             }
 
+            // Virtual shadow maps need GPU building: no dynamic casters here.
             let mesh_flags = MeshFlags::from_components(
                 transform,
                 lod_index,
@@ -1879,6 +1888,7 @@ pub fn extract_meshes_for_cpu_building(
                 no_frustum_culling,
                 not_shadow_receiver,
                 transmitted_receiver,
+                false,
             );
 
             let mesh_material = mesh_material_ids.mesh_material(MainEntity::from(entity));
@@ -1953,6 +1963,12 @@ type GpuMeshExtractionQuery = (
     ),
     Option<Read<VisibilityRange>>,
     Option<Read<RenderLayers>>,
+    // A dynamic shadow caster for virtual shadow maps (`MeshFlags::VSM_DYNAMIC_CASTER`).
+    (
+        Has<SkinnedMesh>,
+        Has<MeshMorphWeights>,
+        Has<DynamicShadowCaster>,
+    ),
 );
 
 /// Extracts meshes from the main world to thread-local buffers in the render
@@ -1985,6 +2001,8 @@ pub fn extract_meshes_for_gpu_building(
                     Changed<NotShadowCaster>,
                     Changed<NoAutomaticBatching>,
                     Changed<NoCpuCulling>,
+                    Changed<MeshMorphWeights>,
+                    Changed<DynamicShadowCaster>,
                 )>,
                 Changed<VisibilityRange>,
                 Changed<SkinnedMesh>,
@@ -2006,6 +2024,8 @@ pub fn extract_meshes_for_gpu_building(
         mut removed_visibility_range_query,
         mut removed_skinned_mesh_query,
         mut removed_render_layers_query,
+        mut removed_morph_weights_query,
+        mut removed_dynamic_shadow_caster_query,
     ): (
         Extract<RemovedComponents<PreviousGlobalTransform>>,
         Extract<RemovedComponents<Lightmap>>,
@@ -2020,6 +2040,8 @@ pub fn extract_meshes_for_gpu_building(
         Extract<RemovedComponents<VisibilityRange>>,
         Extract<RemovedComponents<SkinnedMesh>>,
         Extract<RemovedComponents<RenderLayers>>,
+        Extract<RemovedComponents<MeshMorphWeights>>,
+        Extract<RemovedComponents<DynamicShadowCaster>>,
     ),
     all_meshes_query: Extract<Query<GpuMeshExtractionQuery>>,
     mut removed_meshes_query: Extract<RemovedComponents<Mesh3d>>,
@@ -2060,7 +2082,9 @@ pub fn extract_meshes_for_gpu_building(
             .chain(removed_no_cpu_culling_query.read())
             .chain(removed_visibility_range_query.read())
             .chain(removed_skinned_mesh_query.read())
-            .chain(removed_render_layers_query.read()),
+            .chain(removed_render_layers_query.read())
+            .chain(removed_morph_weights_query.read())
+            .chain(removed_dynamic_shadow_caster_query.read()),
     );
 
     // We have to skip the meshes in the potential reextraction set if we
@@ -2170,6 +2194,7 @@ fn extract_mesh_for_gpu_building(
         ),
         visibility_range,
         render_layers,
+        (skinned, morphed, dynamic_shadow_caster),
     ): <GpuMeshExtractionQuery as QueryData>::Item<'_, '_>,
     render_visibility_ranges: &RenderVisibilityRanges,
     render_mesh_instances: &RenderMeshInstancesGpu,
@@ -2196,6 +2221,7 @@ fn extract_mesh_for_gpu_building(
         no_frustum_culling,
         not_shadow_receiver,
         transmitted_receiver,
+        skinned || morphed || dynamic_shadow_caster,
     );
 
     // Calculate shared mesh data.

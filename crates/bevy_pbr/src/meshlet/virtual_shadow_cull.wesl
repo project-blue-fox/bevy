@@ -12,7 +12,7 @@ import package::meshlet::bindings::{
 };
 import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
-    PAGE_SIZE, VirtualShadowUniform, mask_level_size, mask_mip_offset,
+    PAGE_SIZE, MASK_STATIC_RENDER, VirtualShadowUniform, mask_level_size, mask_mip_offset,
 };
 import bevy_render::maths::affine3_to_square;
 
@@ -102,8 +102,9 @@ fn cull_begin() {
     atomicStore(&state.clusters, 0u);
 }
 
-/// Whether any page of `level_index` in the region-relative page rectangle `lo..=hi` is rendered this
-/// frame, from the render mask's mips (at most 3 x 3 words read).
+/// Whether the static casters of any page of `level_index` in the region-relative page rectangle
+/// `lo..=hi` are rendered this frame, from the render mask's mips (at most 3 x 3 words read). Meshlet
+/// instances are static casters: pages that render only their dynamic casters skip them.
 fn rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
     let n = vsm.pages_per_side;
     var mip = 0u;
@@ -116,7 +117,7 @@ fn rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
     let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
     for (var y = a.y; y <= b.y; y += 1u) {
         for (var x = a.x; x <= b.x; x += 1u) {
-            if render_mask[base + y * size + x] != 0u {
+            if (render_mask[base + y * size + x] & MASK_STATIC_RENDER) != 0u {
                 return true;
             }
         }

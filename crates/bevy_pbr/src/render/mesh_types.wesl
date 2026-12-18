@@ -72,6 +72,8 @@ struct MorphAttributes {
 
 // [2^0, 2^16)
 const MESH_FLAGS_VISIBILITY_RANGE_INDEX_BITS: u32     = (1u << 16u) - 1u;
+// A dynamic shadow caster for virtual shadow maps (skinned, morphed or `DynamicShadowCaster`).
+const MESH_FLAGS_VSM_DYNAMIC_BIT: u32                 = 1u << 24u;
 const MESH_FLAGS_MESHLET_CULL_FRONT_BIT: u32          = 1u << 25u;
 const MESH_FLAGS_MESHLET_TWO_SIDED_BIT: u32           = 1u << 26u;
 const MESH_FLAGS_AABB_BASED_VISIBILITY_RANGE_BIT: u32 = 1u << 27u;

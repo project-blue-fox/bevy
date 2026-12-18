@@ -2,7 +2,7 @@
 
 import package::render::mesh_view_bindings as view_bindings;
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_RENDER, VirtualShadowLevel, level_for_distance,
+    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_RENDER, ENTRY_DYNAMIC, VirtualShadowLevel, level_for_distance,
     page_slot, entry_index, pool_page_origin, level_depth,
 };
 import package::render::utils::interleaved_gradient_noise;
@@ -168,7 +168,8 @@ fn fetch_virtual_shadow(
 
 /// Debug colouring (`VirtualShadowMap` debug view): 1 clipmap level, 2 physical page, 3 cached (green)
 /// or rendered this frame (red), 4 depth test at the receiver's texel (green lit, red shadowed, blue
-/// a cleared texel that no caster wrote). Magenta: no level holds a mapped page for the receiver;
+/// a cleared texel that no caster wrote), 5 pages a dynamic caster overlapped last frame (red, rendered
+/// every frame they are requested) or not (green). Magenta: no level holds a mapped page for the receiver;
 /// yellow: beyond the last level. `light_color` scales the colours to the scene's exposure.
 fn virtual_shadow_debug(output_color: vec3<f32>, light_color: vec3<f32>, frag_position: vec4<f32>) -> vec3<f32> {
     let vsm = &view_bindings::virtual_shadow;
@@ -202,6 +203,8 @@ fn virtual_shadow_debug(output_color: vec3<f32>, light_color: vec3<f32>, frag_po
                 color = hsv_to_rgb(vec3(f32((p * 2654435761u) >> 8u) / 16777216.0 * PI_2, 0.8, 1.0));
             } else if mode == 3u {
                 color = select(vec3(0.1, 0.9, 0.1), vec3(1.0, 0.1, 0.1), (entry & ENTRY_RENDER) != 0u);
+            } else if mode == 5u {
+                color = select(vec3(0.1, 0.9, 0.1), vec3(1.0, 0.1, 0.1), (entry & ENTRY_DYNAMIC) != 0u);
             } else {
                 let stored = texel_depth(entry, texel);
                 let receiver = level_depth(level.depth_anchor, level.depth_half_range, light.z);

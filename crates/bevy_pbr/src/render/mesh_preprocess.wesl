@@ -19,7 +19,7 @@ import bevy_render::occlusion_culling::mesh_preprocess_types::{
 };
 import package::render::mesh_types::{
     Mesh, MESH_FLAGS_AABB_BASED_VISIBILITY_RANGE_BIT, MESH_FLAGS_NO_FRUSTUM_CULLING_BIT,
-    MESH_FLAGS_VISIBILITY_RANGE_INDEX_BITS
+    MESH_FLAGS_VISIBILITY_RANGE_INDEX_BITS, MESH_FLAGS_VSM_DYNAMIC_BIT
 };
 import package::render::mesh_view_bindings::view;
 import package::render::occlusion_culling;
@@ -32,7 +32,9 @@ import bevy_render::maths;
 import bevy_render::view::View;
 @if(VIRTUAL_SHADOW_MAP)
 import package::virtual_shadows::types::{
-    PAGE_SIZE, VirtualShadowUniform, mask_level_size, mask_mip_offset,
+    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, FLAG_STATIC_SEPARATION, MASK_RENDER,
+    MASK_STATIC_RENDER, MASK_REQUESTED, VirtualShadowUniform, mask_level_size, mask_mip_offset, page_slot,
+    entry_index,
 };
 
 /// Information about each mesh instance needed to cull it on GPU.
@@ -140,16 +142,20 @@ var<immediate> virtual_shadow_immediates: VirtualShadowImmediates;
 @group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
 /// Per level, every mip of the pages rendered this frame.
 @group(1) @binding(1) var<storage> vsm_render_mask: array<u32>;
-/// Statistics: instances tested, (instance, level) draws, draws dropped for lack of slots.
-@group(1) @binding(2) var<storage, read_write> vsm_stats: array<atomic<u32>, 4>;
+/// Statistics: instances tested, (instance, level) draws, draws dropped for lack of slots, dynamic
+/// instances, static draws, dynamic draws.
+@group(1) @binding(2) var<storage, read_write> vsm_stats: array<atomic<u32>, 8>;
 /// The clipmap level and page rectangle of every output slot (`virtual_shadows/raster.wesl`).
 @group(1) @binding(3) var<storage, read_write> vsm_instance_levels: array<vec2<u32>>;
+/// The page table: dynamic casters mark their pages (`ENTRY_DYNAMIC_NEXT`).
+@group(1) @binding(4) var<storage, read_write> vsm_page_table: array<atomic<u32>>;
 }
 
-/// Whether any page of `level_index` in the region-relative page rectangle `lo..=hi` is rendered this
-/// frame, from the render mask's mips (as `rect_needs_render` of the meshlet chain).
+/// Whether any page of `level_index` in the region-relative page rectangle `lo..=hi` has one of the
+/// render mask bits `bits` this frame (`MASK_RENDER` for dynamic casters, `MASK_STATIC_RENDER` for
+/// static ones), from the render mask's mips (as `rect_needs_render` of the meshlet chain).
 @if(VIRTUAL_SHADOW_MAP)
-fn vsm_rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
+fn vsm_rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>, bits: u32) -> bool {
     let n = vsm.pages_per_side;
     var mip = 0u;
     while any(((hi - lo) >> vec2(mip)) > vec2(1u)) {
@@ -161,7 +167,7 @@ fn vsm_rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool
     let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
     for (var y = a.y; y <= b.y; y += 1u) {
         for (var x = a.x; x <= b.x; x += 1u) {
-            if vsm_render_mask[base + y * size + x] != 0u {
+            if (vsm_render_mask[base + y * size + x] & bits) != 0u {
                 return true;
             }
         }
@@ -186,26 +192,62 @@ fn vsm_light_footprint(
     return vec4(center - half, center + half);
 }
 
-/// The pages of level `level_index` a draw of the light-space footprint `footprint`
-/// (`vsm_light_footprint`) must cover this frame: the bounding rectangle (region-relative pages,
-/// `min.xy`, `max.xy` inclusive) of the pages rendered this frame under the footprint, found on the
-/// coarsest render mask mip where the footprint spans at most 8 cells. `max < min` when no page under
-/// it is rendered.
+/// The region-relative pages (`min.xy`, `max.xy` inclusive) of level `level_index` under the
+/// light-space footprint `footprint` (`vsm_light_footprint`); `max < min` outside the region.
 @if(VIRTUAL_SHADOW_MAP)
-fn vsm_footprint_render_rect(level_index: u32, footprint: vec4<f32>) -> vec4<u32> {
-    let none = vec4(1u, 1u, 0u, 0u);
+fn vsm_footprint_pages(level_index: u32, footprint: vec4<f32>) -> vec4<u32> {
     let level = vsm.levels[level_index];
     let page_size = level.texel_size * f32(PAGE_SIZE);
     let first = vec2<i32>(floor(footprint.xy / page_size)) - level.origin_page;
     let last_page = vec2<i32>(floor(footprint.zw / page_size)) - level.origin_page;
     let last = i32(vsm.pages_per_side) - 1;
     if any(last_page < vec2(0)) || any(first > vec2(last)) {
+        return vec4(1u, 1u, 0u, 0u);
+    }
+    return vec4(
+        vec2<u32>(clamp(first, vec2(0), vec2(last))),
+        vec2<u32>(clamp(last_page, vec2(0), vec2(last))),
+    );
+}
+
+/// Marks the mapped pages of level `level_index` in the region-relative rectangle `pages` as
+/// overlapped by a dynamic caster this frame (`ENTRY_DYNAMIC_NEXT`): with static separation they render
+/// again next frame, whether or not anything renders now. `pages` is the bounding rectangle of the
+/// requested pages under the caster (`vsm_footprint_render_rect` with `MASK_REQUESTED`): a large
+/// caster over a fine level would otherwise loop over its whole region. A page that is requested only
+/// later is marked then and renders a frame later.
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_mark_dynamic(level_index: u32, pages: vec4<u32>) {
+    let n = vsm.pages_per_side;
+    let origin = vsm.levels[level_index].origin_page;
+    for (var y = pages.y; y <= pages.w; y += 1u) {
+        for (var x = pages.x; x <= pages.z; x += 1u) {
+            let page = origin + vec2<i32>(vec2(x, y));
+            let e = entry_index(level_index, page_slot(page, n), n);
+            let entry = atomicLoad(&vsm_page_table[e]);
+            if (entry & (ENTRY_MAPPED | ENTRY_DYNAMIC_NEXT)) == ENTRY_MAPPED {
+                atomicOr(&vsm_page_table[e], ENTRY_DYNAMIC_NEXT);
+            }
+        }
+    }
+}
+
+/// The pages of level `level_index` a draw of the light-space footprint `footprint`
+/// (`vsm_light_footprint`) must cover this frame: the bounding rectangle (region-relative pages,
+/// `min.xy`, `max.xy` inclusive) of the pages with render mask bits `bits` under the footprint, found
+/// on the coarsest render mask mip where the footprint spans at most 8 cells. `max < min` when no page
+/// under it is rendered.
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_footprint_render_rect(level_index: u32, footprint: vec4<f32>, bits: u32) -> vec4<u32> {
+    let none = vec4(1u, 1u, 0u, 0u);
+    let pages = vsm_footprint_pages(level_index, footprint);
+    if any(pages.zw < pages.xy) {
         return none;
     }
-    let lo = vec2<u32>(clamp(first, vec2(0), vec2(last)));
-    let hi = vec2<u32>(clamp(last_page, vec2(0), vec2(last)));
+    let lo = pages.xy;
+    let hi = pages.zw;
     // Most footprints are over no page to render: a look at a few cells first.
-    if !vsm_rect_needs_render(level_index, lo, hi) {
+    if !vsm_rect_needs_render(level_index, lo, hi, bits) {
         return none;
     }
     let n = vsm.pages_per_side;
@@ -221,7 +263,7 @@ fn vsm_footprint_render_rect(level_index: u32, footprint: vec4<f32>) -> vec4<u32
     var cells_max = vec2(0u);
     for (var y = a.y; y <= b.y; y += 1u) {
         for (var x = a.x; x <= b.x; x += 1u) {
-            if vsm_render_mask[base + y * size + x] != 0u {
+            if (vsm_render_mask[base + y * size + x] & bits) != 0u {
                 cells_min = min(cells_min, vec2(x, y));
                 cells_max = max(cells_max, vec2(x, y));
             }
@@ -235,11 +277,14 @@ fn vsm_footprint_render_rect(level_index: u32, footprint: vec4<f32>) -> vec4<u32
     return vec4(rect_min, rect_max);
 }
 
-/// A slot of `vsm_instance_levels`: the level and the page rectangle (`raster.wesl`'s
-/// `select_instance` unpacks it).
+/// A slot of `vsm_instance_levels`: the level, the page rectangle and whether the draw is a dynamic
+/// caster's (`raster.wesl`'s `select_instance` unpacks it).
 @if(VIRTUAL_SHADOW_MAP)
-fn vsm_pack_slot(level: u32, rect: vec4<u32>) -> vec2<u32> {
-    return vec2(level | (rect.x << 4u) | (rect.z << 18u), rect.y | (rect.w << 16u));
+fn vsm_pack_slot(level: u32, rect: vec4<u32>, dynamic: bool) -> vec2<u32> {
+    return vec2(
+        level | (rect.x << 4u) | (rect.z << 18u),
+        rect.y | (rect.w << 14u) | select(0u, 0x80000000u, dynamic),
+    );
 }
 
 @if(FRUSTUM_CULLING)
@@ -477,6 +522,11 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 
     // A virtual shadow map draws the instance once per clipmap level that renders a page under it,
     // each copy in its own output slot with its level beside it (`virtual_shadows/raster.wesl`).
+    //
+    // With static separation, a static caster draws only into pages whose static casters render
+    // (`MASK_STATIC_RENDER`); a dynamic one into every page rendered this frame, and it marks the
+    // requested pages under it so that they render again next frame. Without, every caster is dynamic
+    // (and marks nothing).
 @if(VIRTUAL_SHADOW_MAP) {
     atomicAdd(&vsm_stats[0], 1u);
     let cull_levels =
@@ -485,6 +535,22 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         world_from_local,
         mesh_culling_data[input_index].aabb_center.xyz,
         mesh_culling_data[input_index].aabb_half_extents.xyz);
+    let separation = (vsm.flags & FLAG_STATIC_SEPARATION) != 0u;
+    let dynamic_caster =
+        separation && (current_input[input_index].flags & MESH_FLAGS_VSM_DYNAMIC_BIT) != 0u;
+    let dynamic_draw = dynamic_caster || !separation;
+    let class_bits = select(MASK_STATIC_RENDER, MASK_RENDER, dynamic_draw);
+    if (dynamic_caster) {
+        atomicAdd(&vsm_stats[3], 1u);
+        if (cull_levels) {
+            for (var level = 0u; level < vsm.level_count; level += 1u) {
+                let pages = vsm_footprint_render_rect(level, footprint, MASK_REQUESTED);
+                if all(pages.zw >= pages.xy) {
+                    vsm_mark_dynamic(level, pages);
+                }
+            }
+        }
+    }
     // The levels to draw into, at most `max_draws` (the slots batching reserved per instance), and
     // the pages each draw covers.
     var rects: array<vec4<u32>, 16>;
@@ -494,7 +560,7 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     for (var level = 0u; level < vsm.level_count; level += 1u) {
         var rect = full;
         if (cull_levels) {
-            rect = vsm_footprint_render_rect(level, footprint);
+            rect = vsm_footprint_render_rect(level, footprint, class_bits);
             if any(rect.zw < rect.xy) {
                 continue;
             }
@@ -527,7 +593,8 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             local_from_world_transpose_b
         );
         if (vsm_output_index < arrayLength(&vsm_instance_levels)) {
-            vsm_instance_levels[vsm_output_index] = vsm_pack_slot(level, rects[level]);
+            vsm_instance_levels[vsm_output_index] =
+                vsm_pack_slot(level, rects[level], dynamic_draw);
         } else {
             // No level for the slot: collapse the copy to a point, it draws nothing.
             output[vsm_output_index].world_from_local = mat3x4<f32>();
@@ -536,6 +603,7 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         vsm_output_index += 1u;
     }
     atomicAdd(&vsm_stats[1], draws);
+    atomicAdd(&vsm_stats[select(4u, 5u, dynamic_draw)], draws);
 } @else {
     // Figure out the output index. In indirect mode, this involves bumping the
     // instance index in the indirect parameters metadata, which

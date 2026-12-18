@@ -26,12 +26,25 @@
 //! - Depth is linear along the light, per level: `0.5` at the level's depth anchor, larger nearer the
 //!   light (as Bevy's reverse-z), over `±depth_half_range`. The anchor snaps to a coarse grid along the
 //!   light and stays while the camera is near it, so cached depth stays valid.
+//!
+//! # Static and dynamic casters
+//!
+//! With [`VirtualShadowMap::static_separation`], a page caches its static casters and re-renders only
+//! its dynamic ones each frame. Skinned and morphed meshes are dynamic, as are entities with
+//! [`DynamicShadowCaster`]. Shader-animated casters (wind) carry an [`AnimatedShadowCaster`]:
+//! [`classify_animated_shadow_casters`] gives them [`DynamicShadowCaster`] near a camera and takes it
+//! away beyond [`VirtualShadowMap::animated_caster_distance`], where they cast their rest pose from
+//! the static layer. Casters that move keep invalidating their pages through
+//! [`ShadowCasterChanges`](crate::ShadowCasterChanges), as static ones.
 
 use bevy_ecs::prelude::*;
 use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 
-use crate::{cascade::Cascade, WorldBox};
+use bevy_camera::{primitives::Aabb, Camera};
+use bevy_transform::components::GlobalTransform;
+
+use crate::{cascade::Cascade, DirectionalLight, ShadowCasterChanges, WorldBox};
 
 /// Texels per side of a virtual shadow map page (Unreal's page size).
 pub const VSM_PAGE_SIZE: u32 = 128;
@@ -63,9 +76,18 @@ pub struct VirtualShadowMap {
     /// reads it (Unreal's aim); `1.0` halves the resolution everywhere (and quarters the pages),
     /// `-1.0` doubles it.
     pub resolution_lod_bias: f32,
-    /// Keep static casters' depth in its own layer, so that pages under moving or animated casters
-    /// re-render only those casters each frame (Unreal's static separation).
+    /// Keep static casters' depth in its own layer, so that pages under dynamic casters (skinned,
+    /// morphed, or with [`DynamicShadowCaster`]) re-render only those casters each frame (Unreal's
+    /// static separation). Off: one layer, and shader-animated casters are not treated apart.
     pub static_separation: bool,
+    /// With [`Self::static_separation`]: how far from the camera an [`AnimatedShadowCaster`] (wind,
+    /// vertex animation) stays dynamic, in world units; farther ones cast their rest pose from the
+    /// static layer. An [`AnimatedShadowCaster::distance`] overrides it per caster.
+    ///
+    /// The default, 40 m, is where a few centimetres of sway become sub-pixel (a pixel of a 1440p
+    /// view with a 60 degree field of view is about 3 cm wide at 40 m), and it keeps the pages
+    /// re-rendered every frame to the finer clipmap levels.
+    pub animated_caster_distance: f32,
     /// The coarsest levels whose pages near the camera are always allocated, for receivers that write
     /// no depth (transparent surfaces, volumetric fog). `0` allocates only what the depth buffer asks
     /// for; such receivers then read the nearest coarser mapped page, or no shadow.
@@ -102,6 +124,9 @@ pub enum VirtualShadowDebugView {
     /// The depth test at the receiver's own texel: green lit, red shadowed, blue a texel no caster
     /// wrote.
     Depth = 4,
+    /// Red where a dynamic caster overlapped the page last frame (rendered every frame while it is
+    /// needed, see [`VirtualShadowMap::static_separation`]), green elsewhere.
+    Dynamic = 5,
 }
 
 impl Default for VirtualShadowMap {
@@ -115,6 +140,7 @@ impl Default for VirtualShadowMap {
             pool_pages: 2048,
             resolution_lod_bias: 0.0,
             static_separation: true,
+            animated_caster_distance: 40.0,
             coarse_levels: 1,
             caster_depth_margin: 1000.0,
             filter: VirtualShadowFilter::default(),
@@ -176,6 +202,11 @@ impl VirtualShadowMap {
                 0.0
             },
             coarse_levels: self.coarse_levels.min(level_count),
+            animated_caster_distance: if self.animated_caster_distance.is_nan() {
+                0.0
+            } else {
+                self.animated_caster_distance.max(0.0)
+            },
             caster_depth_margin: self.caster_depth_margin.max(0.0),
             source_angle: if self.source_angle.is_finite() {
                 self.source_angle.clamp(0.0, 0.2)
@@ -619,6 +650,98 @@ pub fn virtual_shadow_culling_cascade(
     }
 }
 
+/// A shadow caster whose vertices a shader animates (wind, vertex animation): a dynamic caster for
+/// virtual shadow maps near the camera, a static one with its rest pose farther away (see
+/// [`classify_animated_shadow_casters`]). Its material's shadow vertex shader must leave the animation
+/// out where `bevy_pbr`'s `virtual_shadows::raster::selected_is_dynamic()` is false.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Reflect)]
+#[reflect(Component, Default, Debug, Clone, PartialEq)]
+pub struct AnimatedShadowCaster {
+    /// How far from the camera the caster stays dynamic, in world units; `None` takes
+    /// [`VirtualShadowMap::animated_caster_distance`].
+    pub distance: Option<f32>,
+}
+
+/// A dynamic shadow caster for virtual shadow maps with [`VirtualShadowMap::static_separation`]: the
+/// pages under it re-render it every frame instead of caching it. Skinned and morphed meshes are
+/// dynamic without it. [`classify_animated_shadow_casters`] adds and removes it on entities with an
+/// [`AnimatedShadowCaster`]; on other entities it is left alone.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Component, Default, Debug, Clone, PartialEq)]
+pub struct DynamicShadowCaster;
+
+/// Whether an animated caster at `distance` from the nearest camera is dynamic, given whether it was
+/// (`was_dynamic`) and its distance limit: dynamic within `limit`, static beyond `limit` plus a margin
+/// (5 %, at least 1 unit), so that a caster near the limit does not switch (and invalidate its pages)
+/// every frame.
+pub fn animated_caster_is_dynamic(was_dynamic: bool, distance: f32, limit: f32) -> bool {
+    if was_dynamic {
+        distance <= limit + (limit * 0.05).max(1.0)
+    } else {
+        distance < limit
+    }
+}
+
+/// Gives [`AnimatedShadowCaster`]s near an active camera [`DynamicShadowCaster`] and takes it from those
+/// beyond their distance ([`animated_caster_is_dynamic`]), while a directional light has a
+/// [`VirtualShadowMap`] with static separation. Each switch pushes the caster's box to
+/// [`ShadowCasterChanges`]: the static layer gains or loses the caster.
+pub fn classify_animated_shadow_casters(
+    mut commands: Commands,
+    mut changes: ResMut<ShadowCasterChanges>,
+    lights: Query<(&DirectionalLight, &VirtualShadowMap)>,
+    cameras: Query<(&Camera, &GlobalTransform)>,
+    casters: Query<(
+        Entity,
+        &AnimatedShadowCaster,
+        &GlobalTransform,
+        Option<&Aabb>,
+        Has<DynamicShadowCaster>,
+    )>,
+) {
+    let Some(settings) = lights
+        .iter()
+        .find(|(light, settings)| light.shadow_maps_enabled && settings.static_separation)
+        .map(|(_, settings)| settings.sanitized())
+    else {
+        return;
+    };
+    let eyes: Vec<Vec3A> = cameras
+        .iter()
+        .filter(|(camera, _)| camera.is_active)
+        .map(|(_, transform)| transform.translation_vec3a())
+        .collect();
+    if eyes.is_empty() {
+        return;
+    }
+    for (entity, animated, transform, aabb, was_dynamic) in &casters {
+        let position = aabb.map_or(transform.translation_vec3a(), |aabb| {
+            transform.affine().transform_point3a(aabb.center)
+        });
+        let distance = eyes
+            .iter()
+            .map(|eye| eye.distance(position))
+            .fold(f32::INFINITY, f32::min);
+        let limit = animated
+            .distance
+            .filter(|d| !d.is_nan())
+            .unwrap_or(settings.animated_caster_distance)
+            .max(0.0);
+        let dynamic = animated_caster_is_dynamic(was_dynamic, distance, limit);
+        if dynamic == was_dynamic {
+            continue;
+        }
+        if dynamic {
+            commands.entity(entity).insert(DynamicShadowCaster);
+        } else {
+            commands.entity(entity).remove::<DynamicShadowCaster>();
+        }
+        if let Some(aabb) = aabb {
+            changes.boxes.push(WorldBox::from_aabb(aabb, transform));
+        }
+    }
+}
+
 /// The rule of [`VirtualShadowClipmap::level_for_distance`], as the shaders run it
 /// (`level_for_distance` in `bevy_pbr`'s `virtual_shadows/types.wesl`).
 pub fn level_index(
@@ -1007,6 +1130,24 @@ mod tests {
         // The coarsest level holds the finer ones.
         let last = boxes.iter().flatten().last().unwrap();
         assert_eq!(union.unwrap(), (last.min, last.max));
+    }
+
+    #[test]
+    fn animated_casters_switch_with_a_margin() {
+        // Near: dynamic; far: static.
+        assert!(animated_caster_is_dynamic(false, 10.0, 40.0));
+        assert!(!animated_caster_is_dynamic(false, 41.0, 40.0));
+        // A dynamic caster just beyond the limit stays dynamic, until past the margin (2 units at 40).
+        assert!(animated_caster_is_dynamic(true, 41.0, 40.0));
+        assert!(animated_caster_is_dynamic(true, 42.0, 40.0));
+        assert!(!animated_caster_is_dynamic(true, 42.5, 40.0));
+        // A static caster just inside the margin stays static.
+        assert!(!animated_caster_is_dynamic(false, 40.5, 40.0));
+        // Small limits keep a margin of 1 unit; 0 makes every caster static.
+        assert!(animated_caster_is_dynamic(true, 3.5, 3.0));
+        assert!(!animated_caster_is_dynamic(false, 0.0, 0.0));
+        // An infinite limit keeps every caster dynamic.
+        assert!(animated_caster_is_dynamic(false, 1e9, f32::INFINITY));
     }
 
     #[test]

@@ -10,6 +10,20 @@
 //! 2. the pages to render are rasterized (meshlets and standard meshes);
 //! 3. the lighting passes sample the map (`sample.wesl`) through the mesh view bind group.
 //!
+//! # Static separation
+//!
+//! With [`VirtualShadowMap::static_separation`] (Unreal's), the pool holds a static layer below the
+//! combined one that samplers read. A page renders its static casters (meshlets, standard meshes
+//! without `MESH_FLAGS_VSM_DYNAMIC_BIT`) only when it is new or a static caster changed
+//! (`ENTRY_STATIC_RENDER`, both layers cleared, static casters write both). Dynamic casters (skinned,
+//! morphed, or with [`DynamicShadowCaster`](bevy_light::DynamicShadowCaster)) mark the requested pages
+//! under them each frame from the standard-mesh preprocessing; next frame such a page, when requested,
+//! copies its static layer into the combined one and only the dynamic casters draw over it. So wind
+//! near the camera costs its own pages every frame, and a still camera renders nothing else.
+//! Animated casters beyond [`VirtualShadowMap::animated_caster_distance`] are static and frozen
+//! (`raster.wesl`'s `selected_is_dynamic`). Without static separation there is one layer and every
+//! caster draws into every page rendered.
+//!
 //! The camera needs a [`DepthPrepass`]; [`VirtualShadowMapPlugin`] adds one to 3D cameras while a light
 //! has a virtual shadow map. Devices without 32-bit texture atomics keep cascades.
 
@@ -159,6 +173,16 @@ pub struct VirtualShadowMapFrameStats {
     pub standard_instances_drawn: u32,
     /// Standard-mesh draws dropped for lack of output slots (the map is then rendered again).
     pub standard_draws_dropped: u32,
+    /// Rendered pages whose static casters rendered (new or dirty pages).
+    pub static_rendered: u32,
+    /// Rendered pages that rendered only their dynamic casters (static separation).
+    pub dynamic_rendered: u32,
+    /// Dynamic standard-mesh casters seen by the preprocessing (static separation).
+    pub standard_dynamic_instances: u32,
+    /// Standard-mesh draws of static casters.
+    pub standard_static_draws: u32,
+    /// Standard-mesh draws of dynamic casters.
+    pub standard_dynamic_draws: u32,
 }
 
 /// Page statistics of the camera's virtual shadow map, shared between the main and the render world.
@@ -238,6 +262,7 @@ pub struct VirtualShadowUniform {
     pixel_footprint: f32,
     tan_source_radius: f32,
     ray_length: f32,
+    static_row_offset: u32,
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
@@ -249,19 +274,20 @@ pub(crate) fn mask_level_size(pages_per_side: u32) -> u32 {
 }
 
 const FLAG_INVALIDATE_ALL: u32 = 1;
+const FLAG_STATIC_SEPARATION: u32 = 2;
 const LEVEL_FLAG_RESET: u32 = 1;
 /// Physical pages per row of the pool texture (8192 texels).
 const POOL_COLUMNS: u32 = 64;
 /// More changed casters than this in a frame invalidate every page.
 const MAX_INVALIDATIONS: usize = 4096;
 /// Size of `AllocState` in `management.wesl`, and the offsets of its fields read here.
-const ALLOC_STATE_SIZE: u64 = 108;
+const ALLOC_STATE_SIZE: u64 = 116;
 const ALLOC_DISPATCH_OFFSET: u64 = 76;
 const CLEAR_DISPATCH_OFFSET: u64 = 88;
 /// Bytes of raster counters read back after the page statistics.
 const RASTER_STATS_SIZE: u64 = 96;
 /// Bytes of the standard-mesh counters (`vsm_stats` in `mesh_preprocess.wesl`), read back last.
-const STANDARD_STATS_SIZE: u64 = 16;
+const STANDARD_STATS_SIZE: u64 = 32;
 /// The readback: page statistics, meshlet counters, standard-mesh counters.
 const READBACK_SIZE: u64 = ALLOC_STATE_SIZE + RASTER_STATS_SIZE + STANDARD_STATS_SIZE;
 
@@ -441,7 +467,7 @@ fn init_virtual_shadow_pipelines(
         "virtual_shadow_clear_layout",
         &BindGroupLayoutEntries::single(
             ShaderStages::COMPUTE,
-            texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::WriteOnly),
+            texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::ReadWrite),
         ),
     );
     let pipeline =
@@ -488,6 +514,21 @@ fn init_virtual_shadow_pipelines(
         mark_layout_multisampled,
         clear_layout,
     });
+}
+
+/// Rows of pages of one layer of the pool.
+fn pool_rows(pool_pages: u32) -> u32 {
+    pool_pages.min(65535).div_ceil(POOL_COLUMNS)
+}
+
+/// Texel rows from a page of the combined layer to the same page of the static layer, 0 without
+/// static separation.
+fn static_row_offset(settings: &VirtualShadowMap) -> u32 {
+    if settings.static_separation {
+        pool_rows(settings.pool_pages) * VSM_PAGE_SIZE
+    } else {
+        0
+    }
 }
 
 /// GPU resources of one view's virtual shadow map.
@@ -542,12 +583,14 @@ impl VirtualShadowGpu {
             contents: &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0].repeat(pool_pages as usize),
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         });
-        let rows = pool_pages.div_ceil(POOL_COLUMNS);
+        // With static separation, the static layer follows the combined one.
+        let rows = pool_rows(pool_pages);
+        let layers = if settings.static_separation { 2 } else { 1 };
         let pool = device.create_texture(&TextureDescriptor {
             label: Some("virtual_shadow_pool"),
             size: Extent3d {
                 width: POOL_COLUMNS * VSM_PAGE_SIZE,
-                height: rows * VSM_PAGE_SIZE,
+                height: layers * rows * VSM_PAGE_SIZE,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -721,7 +764,7 @@ fn prepare_virtual_shadow_maps(
 
         // Statistics of an earlier frame, once read back.
         if state.gpu.stats_state.load(Ordering::Acquire) == STATS_MAPPED {
-            let words: Option<[u32; 55]> = state
+            let words: Option<[u32; 61]> = state
                 .gpu
                 .stats_readback
                 .slice(..)
@@ -731,16 +774,18 @@ fn prepare_virtual_shadow_maps(
             state.gpu.stats_readback.unmap();
             state.gpu.stats_state.store(STATS_IDLE, Ordering::Release);
             if let Some(w) = words {
-                // The meshlet chain's `CullState` follows the 27 words of `AllocState`, then the
+                // The meshlet chain's `CullState` follows the 29 words of `AllocState`, then the
                 // standard-mesh counters.
-                let r = &w[27..];
-                let standard = &w[51..];
+                let r = &w[29..];
+                let standard = &w[53..];
                 bevy_log::debug!(
-                    "virtual shadow pages: requested {} cached {} rendered {} allocated {} overflow {}; \
+                    "virtual shadow pages: requested {} cached {} rendered {} (static {} dynamic-only {}) \
+                     allocated {} overflow {}; \
                      meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {}) dropped {}; \
-                     standard: instances tested {} drawn {} dropped {}",
-                    w[25], w[26], w[1], w[0], w[2], r[20], r[21], r[22], r[13], r[17], r[3],
-                    standard[0], standard[1], standard[2]
+                     standard: instances tested {} drawn {} dropped {} dynamic instances {} \
+                     static draws {} dynamic draws {}",
+                    w[25], w[26], w[1], w[27], w[28], w[0], w[2], r[20], r[21], r[22], r[13], r[17],
+                    r[3], standard[0], standard[1], standard[2], standard[3], standard[4], standard[5]
                 );
                 // Draws without an output slot left their pages without those casters.
                 if standard[2] > 0 {
@@ -756,6 +801,11 @@ fn prepare_virtual_shadow_maps(
                     standard_instances_tested: standard[0],
                     standard_instances_drawn: standard[1],
                     standard_draws_dropped: standard[2],
+                    static_rendered: w[27],
+                    dynamic_rendered: w[28],
+                    standard_dynamic_instances: standard[3],
+                    standard_static_draws: standard[4],
+                    standard_dynamic_draws: standard[5],
                 });
             }
         }
@@ -776,7 +826,11 @@ fn prepare_virtual_shadow_maps(
             previous.filter(|_| state.light_from_world == view.light_from_world),
         )
         .with_pixel_footprint(pixel_footprint);
-        let mut flags = 0;
+        let mut flags = if settings.static_separation {
+            FLAG_STATIC_SEPARATION
+        } else {
+            0
+        };
         if is_fresh
             || state.light_from_world != view.light_from_world
             || state.incomplete.swap(false, Ordering::Relaxed)
@@ -854,6 +908,7 @@ fn prepare_virtual_shadow_maps(
             pixel_footprint: clipmap.pixel_footprint,
             tan_source_radius: ops::tan(settings.source_angle * 0.5),
             ray_length: settings.ray_length,
+            static_row_offset: static_row_offset(settings),
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);
@@ -1155,8 +1210,8 @@ mod tests {
 
     #[test]
     fn alloc_state_offsets_match_the_shader() {
-        // u32 fields: new_request_count .. cached_count (27 words).
-        assert_eq!(ALLOC_STATE_SIZE, 27 * 4);
+        // u32 fields: new_request_count .. dynamic_render_count (29 words).
+        assert_eq!(ALLOC_STATE_SIZE, 29 * 4);
         assert_eq!(ALLOC_DISPATCH_OFFSET, 19 * 4);
         assert_eq!(CLEAR_DISPATCH_OFFSET, 22 * 4);
     }
