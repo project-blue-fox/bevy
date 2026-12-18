@@ -200,6 +200,13 @@ pub struct VirtualShadowUniform {
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
+/// Words of one level's render mask (`types.wesl`): all mips of a `pages_per_side`² grid.
+pub(crate) fn mask_level_size(pages_per_side: u32) -> u32 {
+    (0..=pages_per_side.trailing_zeros())
+        .map(|mip| (pages_per_side >> mip) * (pages_per_side >> mip))
+        .sum()
+}
+
 const FLAG_INVALIDATE_ALL: u32 = 1;
 const LEVEL_FLAG_RESET: u32 = 1;
 /// Physical pages per row of the pool texture (8192 texels).
@@ -312,6 +319,8 @@ pub struct VirtualShadowPipelines {
     allocate: CachedComputePipelineId,
     prepare_clear: CachedComputePipelineId,
     clear_pages: CachedComputePipelineId,
+    build_mask_base: CachedComputePipelineId,
+    build_mask_mip: CachedComputePipelineId,
 }
 
 fn init_virtual_shadow_pipelines(
@@ -345,6 +354,7 @@ fn init_virtual_shadow_pipelines(
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
+                storage_buffer_sized(false, None),
             ),
         ),
     );
@@ -382,6 +392,7 @@ fn init_virtual_shadow_pipelines(
             pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
                 label: Some(format!("virtual_shadow_{entry}").into()),
                 layout,
+                immediate_size: if entry == "build_mask_mip" { 4 } else { 0 },
                 shader: shader.clone(),
                 shader_defs: defs,
                 entry_point: Some(entry.into()),
@@ -412,6 +423,8 @@ fn init_virtual_shadow_pipelines(
             vec![management_layout.clone(), clear_layout.clone()],
             vec!["CLEAR_PAGES".into()],
         ),
+        build_mask_base: pipeline("build_mask_base", m(), vec![]),
+        build_mask_mip: pipeline("build_mask_mip", m(), vec!["BUILD_MASK_MIP".into()]),
         management_layout,
         mark_layout: mark_layout_single,
         mark_layout_multisampled,
@@ -429,6 +442,7 @@ struct VirtualShadowGpu {
     new_requests: Buffer,
     available: Buffer,
     render_list: Buffer,
+    render_mask: Buffer,
     invalidations: Buffer,
     invalidation_capacity: usize,
     /// Kept alive with its view.
@@ -474,7 +488,9 @@ impl VirtualShadowGpu {
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::R32Uint,
-            usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::STORAGE_BINDING
+                | TextureUsages::STORAGE_ATOMIC
+                | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let pool_view = pool.create_view(&TextureViewDescriptor::default());
@@ -509,6 +525,11 @@ impl VirtualShadowGpu {
             render_list: storage(
                 "virtual_shadow_render_list",
                 entries * 4,
+                BufferUsages::empty(),
+            ),
+            render_mask: storage(
+                "virtual_shadow_render_mask",
+                u64::from(mask_level_size(n) * settings.level_count) * 4,
                 BufferUsages::empty(),
             ),
             invalidations: storage("virtual_shadow_invalidations", 16, BufferUsages::empty()),
@@ -733,6 +754,7 @@ fn prepare_virtual_shadow_bind_groups(
                 gpu.available.as_entire_binding(),
                 gpu.render_list.as_entire_binding(),
                 gpu.invalidations.as_entire_binding(),
+                gpu.render_mask.as_entire_binding(),
             )),
         );
         let mark = device.create_bind_group(
@@ -785,6 +807,8 @@ pub fn virtual_shadow_page_management(
         Some(allocate),
         Some(prepare_clear),
         Some(clear_pages),
+        Some(build_mask_base),
+        Some(build_mask_mip),
     ) = (
         get(pipelines.update_entries),
         get(if msaa.samples() > 1 {
@@ -799,6 +823,8 @@ pub fn virtual_shadow_page_management(
         get(pipelines.allocate),
         get(pipelines.prepare_clear),
         get(pipelines.clear_pages),
+        get(pipelines.build_mask_base),
+        get(pipelines.build_mask_mip),
     )
     else {
         return;
@@ -852,6 +878,22 @@ pub fn virtual_shadow_page_management(
         pass.set_bind_group(1, &bind_groups.clear, &[]);
         pass.set_pipeline(clear_pages);
         pass.dispatch_workgroups_indirect(&gpu.alloc, CLEAR_DISPATCH_OFFSET);
+    }
+    {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("virtual_shadow_render_mask"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &bind_groups.management, &[]);
+        pass.set_pipeline(build_mask_base);
+        pass.dispatch_workgroups(entry_groups, 1, 1);
+        pass.set_pipeline(build_mask_mip);
+        let n = state.settings.pages_per_side();
+        for mip in 1..=n.trailing_zeros() {
+            let cells = (n >> mip) * (n >> mip) * state.settings.level_count;
+            pass.set_immediates(0, &mip.to_le_bytes());
+            pass.dispatch_workgroups(cells.div_ceil(64), 1, 1);
+        }
     }
     encoder.pop_debug_group();
 }
