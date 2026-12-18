@@ -1,0 +1,657 @@
+//! Virtual shadow maps for directional lights, the Unreal Engine 5 way.
+//!
+//! A [`DirectionalLight`](crate::DirectionalLight) with [`VirtualShadowMap`] casts its shadows from one
+//! huge, sparsely allocated shadow map instead of [`Cascades`](crate::Cascades). The map is a *clipmap*:
+//! levels of [`VirtualShadowMap::virtual_size`] texels per side, each twice the extent of the one
+//! before, all centred on the camera. Each level is cut into pages of [`VSM_PAGE_SIZE`] texels. Only the
+//! pages that visible pixels need get physical memory, and a page keeps its depth from frame to frame
+//! until something in it changes.
+//!
+//! This module holds the CPU side that does not need a GPU: where each level lies around the camera,
+//! how world positions map to pages and texels, and which pages a changed shadow caster touches. The
+//! renderer (`bevy_pbr::virtual_shadows`) marks, allocates, renders and samples the pages.
+//!
+//! # Layout
+//!
+//! - Light space is the light's rotation only (as for cascades): the light looks along its local -z.
+//! - Level `l` (an absolute level, `first_level + index`) covers a square of half-size `2^l` world units
+//!   around the camera, so a texel is `2^(l+1) / virtual_size` wide.
+//! - Pages form a grid fixed in light space per level ("world pages", integer coordinates). A level's
+//!   region is the `pages_per_side`² world pages around the page holding the camera, so a camera that
+//!   moves less than a page keeps every page, and the texels never move relative to the world (no
+//!   swimming).
+//! - The page table of a level is *toroidal*: world page `(x, y)` lives in slot
+//!   `(x mod pages_per_side, y mod pages_per_side)`, and the slot remembers which world page owns it. A
+//!   level that scrolls by one page reuses every slot except one row, with no remapping.
+//! - Depth is linear along the light, per level: `0.5` at the level's depth anchor, larger nearer the
+//!   light (as Bevy's reverse-z), over `±depth_half_range`. The anchor snaps to a coarse grid along the
+//!   light and stays while the camera is near it, so cached depth stays valid.
+
+use bevy_ecs::prelude::*;
+use bevy_math::{IVec2, Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
+use bevy_reflect::prelude::*;
+
+use crate::WorldBox;
+
+/// Texels per side of a virtual shadow map page (Unreal's page size).
+pub const VSM_PAGE_SIZE: u32 = 128;
+
+/// Most clipmap levels a [`VirtualShadowMap`] may have.
+pub const VSM_MAX_LEVELS: u32 = 16;
+
+/// Casts a [`DirectionalLight`](crate::DirectionalLight)'s shadows from a virtual shadow map instead of
+/// cascades. See the [module docs](self).
+///
+/// The light still needs `shadow_maps_enabled`. Its [`CascadeShadowConfig`](crate::CascadeShadowConfig)
+/// is ignored while this component is present, and the renderer falls back to cascades on devices
+/// without 32-bit texture atomics.
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
+#[reflect(Component, Default, Debug, Clone, PartialEq)]
+pub struct VirtualShadowMap {
+    /// The finest clipmap level: its half-size is `2^first_level` world units.
+    pub first_level: i32,
+    /// Number of clipmap levels (at most [`VSM_MAX_LEVELS`]). Receivers farther than
+    /// `2^(first_level + level_count - 1)` from the camera get no shadow.
+    pub level_count: u32,
+    /// Texels per side of each level, a power of two and a multiple of [`VSM_PAGE_SIZE`]. Unreal uses
+    /// 16384.
+    pub virtual_size: u32,
+    /// Physical pages in the pool shared by all levels. Each takes `VSM_PAGE_SIZE`² × 4 bytes (64 KiB),
+    /// twice that with [`Self::static_separation`].
+    pub pool_pages: u32,
+    /// Added to the level a pixel picks: `1.0` halves the resolution everywhere (and quarters the
+    /// pages), `-1.0` doubles it.
+    pub resolution_lod_bias: f32,
+    /// Keep static casters' depth in its own layer, so that pages under moving or animated casters
+    /// re-render only those casters each frame (Unreal's static separation).
+    pub static_separation: bool,
+    /// The coarsest levels that are allocated in full around the camera, for receivers that write no
+    /// depth (transparent surfaces, volumetric fog). `0` allocates only what the depth buffer asks for.
+    pub coarse_levels: u32,
+    /// How far towards the light, beyond the receivers, shadow casters are kept in depth, in world
+    /// units. Casters farther still clamp to the nearest depth and keep casting.
+    pub caster_depth_margin: f32,
+    /// How the shadow is filtered.
+    pub filter: VirtualShadowFilter,
+}
+
+impl Default for VirtualShadowMap {
+    /// Unreal's directional light defaults where they apply: 16k virtual texels, 128² pages, 2048
+    /// physical pages, static separation, ray traced soft shadows.
+    fn default() -> Self {
+        Self {
+            first_level: 0,
+            level_count: 13,
+            virtual_size: 16384,
+            pool_pages: 2048,
+            resolution_lod_bias: 0.0,
+            static_separation: true,
+            coarse_levels: 2,
+            caster_depth_margin: 1000.0,
+            filter: VirtualShadowFilter::default(),
+        }
+    }
+}
+
+/// How a [`VirtualShadowMap`] is filtered when sampled.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Default, Debug, Clone, PartialEq)]
+pub enum VirtualShadowFilter {
+    /// One bilinear 2×2 depth comparison: hard shadows.
+    Hard,
+    /// Shadow map ray tracing (Unreal's SMRT): `rays` short rays from the receiver towards random
+    /// points on the light's disk, `samples` steps each. Penumbras widen with the distance to the
+    /// occluder. Noisy per frame; a temporal anti-aliasing pass resolves it.
+    RayTraced {
+        /// Rays per pixel.
+        rays: u32,
+        /// Steps per ray.
+        samples: u32,
+    },
+}
+
+impl Default for VirtualShadowFilter {
+    fn default() -> Self {
+        Self::RayTraced {
+            rays: 8,
+            samples: 8,
+        }
+    }
+}
+
+impl VirtualShadowMap {
+    /// Pages per side of a level.
+    pub fn pages_per_side(&self) -> u32 {
+        (self.virtual_size / VSM_PAGE_SIZE).max(1)
+    }
+
+    /// The settings with every field brought into its valid range.
+    pub fn sanitized(&self) -> Self {
+        let virtual_size = self
+            .virtual_size
+            .clamp(VSM_PAGE_SIZE, 16384)
+            .next_power_of_two()
+            .min(16384);
+        let level_count = self.level_count.clamp(1, VSM_MAX_LEVELS);
+        Self {
+            level_count,
+            virtual_size,
+            pool_pages: self.pool_pages.max(1),
+            resolution_lod_bias: if self.resolution_lod_bias.is_finite() {
+                self.resolution_lod_bias
+            } else {
+                0.0
+            },
+            coarse_levels: self.coarse_levels.min(level_count),
+            caster_depth_margin: self.caster_depth_margin.max(0.0),
+            ..self.clone()
+        }
+    }
+}
+
+/// One clipmap level placed around the camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipmapLevel {
+    /// The absolute level: the level's half-size is `2^level` world units.
+    pub level: i32,
+    /// Size of a texel in world units.
+    pub texel_size: f32,
+    /// Size of a page in world units.
+    pub page_size: f32,
+    /// The world page at the region's smallest corner (light-space x and y).
+    pub origin_page: IVec2,
+    /// Light-space z where depth is `0.5`.
+    pub depth_anchor: f32,
+    /// Light-space z distance from the anchor to depth `0` and `1`.
+    pub depth_half_range: f32,
+}
+
+impl ClipmapLevel {
+    /// The light-space x and y of the region's smallest corner.
+    pub fn origin(&self) -> Vec2 {
+        self.origin_page.as_vec2() * self.page_size
+    }
+
+    /// The world page holding light-space position `xy` (not limited to the region).
+    pub fn world_page(&self, xy: Vec2) -> IVec2 {
+        (xy / self.page_size).floor().as_ivec2()
+    }
+
+    /// Whether `page` lies in the level's region.
+    pub fn contains_page(&self, page: IVec2, pages_per_side: u32) -> bool {
+        let d = page - self.origin_page;
+        d.x >= 0 && d.y >= 0 && (d.x as u32) < pages_per_side && (d.y as u32) < pages_per_side
+    }
+
+    /// The virtual texel coordinates (`0..virtual_size`, fractional) of light-space position `xy`.
+    pub fn virtual_texel(&self, xy: Vec2) -> Vec2 {
+        (xy - self.origin()) / self.texel_size
+    }
+
+    /// The stored depth of light-space z: `0.5` at the anchor, larger nearer the light, clamped to
+    /// `0..=1`.
+    pub fn depth(&self, light_z: f32) -> f32 {
+        (0.5 + 0.5 * (light_z - self.depth_anchor) / self.depth_half_range).clamp(0.0, 1.0)
+    }
+
+    /// Maps light space to the level's clip space: x and y to `-1..1` over the region (texel row 0 at
+    /// the top, as a render target's viewport), z to the stored depth (unclamped).
+    pub fn clip_from_light(&self, virtual_size: u32) -> Mat4 {
+        let extent = virtual_size as f32 * self.texel_size;
+        let origin = self.origin();
+        // ndc.x = 2 (x - origin.x) / extent - 1, ndc.y = 1 - 2 (y - origin.y) / extent,
+        // depth = 0.5 + 0.5 (z - anchor) / half_range.
+        let sx = 2.0 / extent;
+        let sz = 0.5 / self.depth_half_range;
+        Mat4::from_cols(
+            Vec4::new(sx, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, -sx, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, sz, 0.0),
+            Vec4::new(
+                -sx * origin.x - 1.0,
+                sx * origin.y + 1.0,
+                0.5 - sz * self.depth_anchor,
+                1.0,
+            ),
+        )
+    }
+}
+
+/// The toroidal slot of world page `page` in a level's page table.
+pub fn page_slot(page: IVec2, pages_per_side: u32) -> UVec2 {
+    let n = pages_per_side as i32;
+    UVec2::new(page.x.rem_euclid(n) as u32, page.y.rem_euclid(n) as u32)
+}
+
+/// The world page that a level region starting at `origin_page` keeps in toroidal slot `slot`.
+///
+/// A slot whose stored owner differs from this holds a page that scrolled out of the region.
+pub fn region_page_in_slot(origin_page: IVec2, slot: UVec2, pages_per_side: u32) -> IVec2 {
+    let n = pages_per_side as i32;
+    let offset = (slot.as_ivec2() - origin_page).rem_euclid(IVec2::splat(n));
+    origin_page + offset
+}
+
+/// A light's clipmap around one camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualShadowClipmap {
+    /// World to light space (rotation only).
+    pub light_from_world: Mat4,
+    /// The camera position in light space.
+    pub camera_light: Vec3,
+    /// The levels, finest first.
+    pub levels: Vec<ClipmapLevel>,
+    /// Texels per side of a level.
+    pub virtual_size: u32,
+    /// Pages per side of a level.
+    pub pages_per_side: u32,
+    /// The settings' `first_level`.
+    pub first_level: i32,
+    /// The settings' `resolution_lod_bias`.
+    pub resolution_lod_bias: f32,
+}
+
+impl VirtualShadowClipmap {
+    /// Places the clipmap of a light with rotation-only `light_from_world` around a camera at world
+    /// position `camera`. `previous` is last frame's clipmap of the same light and camera: its depth
+    /// anchors are kept while the camera stays near them, so cached depth stays valid.
+    pub fn new(
+        settings: &VirtualShadowMap,
+        light_from_world: Mat4,
+        camera: Vec3,
+        previous: Option<&VirtualShadowClipmap>,
+    ) -> Self {
+        let settings = settings.sanitized();
+        let camera_light = light_from_world.transform_point3(camera);
+        let pages_per_side = settings.pages_per_side();
+        let half_pages = (pages_per_side / 2) as i32;
+        let levels = (0..settings.level_count)
+            .map(|index| {
+                let level = settings.first_level + index as i32;
+                let half_size = exp2i(level);
+                let texel_size = 2.0 * half_size / settings.virtual_size as f32;
+                let page_size = texel_size * VSM_PAGE_SIZE as f32;
+                let camera_page = (camera_light.truncate() / page_size).floor().as_ivec2();
+                let origin_page = camera_page - IVec2::splat(half_pages);
+                // Receivers of this level lie within `half_size` of the camera; casters up to the
+                // margin beyond them towards the light. The anchor moves in steps of `step`, only
+                // when the camera is more than a step away from it.
+                let step = half_size.max(settings.caster_depth_margin * 0.25);
+                let depth_half_range = half_size + step + settings.caster_depth_margin;
+                let kept = previous
+                    .and_then(|p| p.levels.get(index as usize))
+                    .filter(|p| {
+                        p.level == level
+                            && p.depth_half_range == depth_half_range
+                            && (camera_light.z - p.depth_anchor).abs() <= step
+                    })
+                    .map(|p| p.depth_anchor);
+                let depth_anchor = kept.unwrap_or_else(|| (camera_light.z / step).round() * step);
+                ClipmapLevel {
+                    level,
+                    texel_size,
+                    page_size,
+                    origin_page,
+                    depth_anchor,
+                    depth_half_range,
+                }
+            })
+            .collect();
+        Self {
+            light_from_world,
+            camera_light,
+            levels,
+            virtual_size: settings.virtual_size,
+            pages_per_side,
+            first_level: settings.first_level,
+            resolution_lod_bias: settings.resolution_lod_bias,
+        }
+    }
+
+    /// The level index (into [`Self::levels`]) a receiver at `distance` from the camera reads, before
+    /// checking that it lies in the region: the finest level whose half-size, less the page the
+    /// camera may be off-centre by, reaches `distance`, moved by the resolution bias. `None` beyond
+    /// the last level.
+    pub fn level_for_distance(&self, distance: f32) -> Option<usize> {
+        let reach = 1.0 - 1.0 / (self.pages_per_side as f32 * 0.5);
+        let level = (distance.max(f32::MIN_POSITIVE) / reach).log2().ceil()
+            + self.resolution_lod_bias.round();
+        let index = (level as i32 - self.first_level).max(0) as usize;
+        (index < self.levels.len()).then_some(index)
+    }
+
+    /// The level index a receiver at world position `world` reads: [`Self::level_for_distance`], then
+    /// coarser levels until one's region holds it.
+    pub fn level_for_position(&self, world: Vec3) -> Option<usize> {
+        let light = self.light_from_world.transform_point3(world);
+        let distance = (light - self.camera_light).length();
+        let first = self.level_for_distance(distance)?;
+        (first..self.levels.len()).find(|&i| {
+            let level = &self.levels[i];
+            level.contains_page(level.world_page(light.truncate()), self.pages_per_side)
+        })
+    }
+
+    /// The world pages of level `index` that a changed caster with world box `caster` touches,
+    /// clamped to the region: `(min, max)` inclusive, or `None` when it misses the region.
+    ///
+    /// A caster shades the receivers below it along the light, so its pages are its light-space x and
+    /// y extent, whatever its depth.
+    pub fn caster_pages(&self, index: usize, caster: &WorldBox) -> Option<(IVec2, IVec2)> {
+        let (min, max) = caster.light_bounds(&self.light_from_world);
+        self.light_rect_pages(index, min.truncate(), max.truncate())
+    }
+
+    /// The world pages of level `index` under the light-space rectangle `min..=max`, clamped to the
+    /// region; `None` when it misses the region.
+    pub fn light_rect_pages(&self, index: usize, min: Vec2, max: Vec2) -> Option<(IVec2, IVec2)> {
+        let level = self.levels.get(index)?;
+        let region_min = level.origin_page;
+        let region_max = region_min + IVec2::splat(self.pages_per_side as i32 - 1);
+        let lo = level.world_page(min).max(region_min);
+        let hi = level.world_page(max).min(region_max);
+        (lo.x <= hi.x && lo.y <= hi.y).then_some((lo, hi))
+    }
+
+    /// The light-space x and y bounds of the camera frustum's part that can read level `index`: the
+    /// frustum (given by its 8 world-space corners, near plane first, in matching order) cut at the
+    /// level's reach from the camera, clamped to the region. Shadow casters for the level lie over
+    /// this rectangle, towards the light.
+    ///
+    /// The cut is conservative: the frustum is cut by the plane at the reach's view depth (every point
+    /// within reach has a smaller depth) and by the box around the sphere of that radius.
+    pub fn receiver_rect(&self, index: usize, frustum_corners: &[Vec3A; 8]) -> Option<(Vec2, Vec2)> {
+        let level = self.levels.get(index)?;
+        let reach = exp2i(level.level);
+        let corners = frustum_corners.map(|c| self.light_from_world.transform_point3(Vec3::from(c)));
+        let eye = self.camera_light;
+        let near_center = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
+        let far_center = (corners[4] + corners[5] + corners[6] + corners[7]) * 0.25;
+        let forward = (far_center - near_center).normalize_or_zero();
+        let depth = |p: Vec3| (p - eye).dot(forward);
+        let mut min = Vec2::splat(f32::MAX);
+        let mut max = Vec2::splat(f32::MIN);
+        for i in 0..4 {
+            let (near, far) = (corners[i], corners[i + 4]);
+            let (dn, df) = (depth(near), depth(far));
+            let t = if df > dn {
+                ((reach - dn) / (df - dn)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            for p in [near, near.lerp(far, t)] {
+                min = min.min(p.truncate());
+                max = max.max(p.truncate());
+            }
+        }
+        let sphere_min = eye.truncate() - Vec2::splat(reach);
+        let sphere_max = eye.truncate() + Vec2::splat(reach);
+        let region_min = level.origin();
+        let region_max = region_min + Vec2::splat(self.virtual_size as f32 * level.texel_size);
+        let min = min.max(sphere_min).max(region_min);
+        let max = max.min(sphere_max).min(region_max);
+        (min.x < max.x && min.y < max.y).then_some((min, max))
+    }
+
+    /// The world to clip matrix of level `index` (see [`ClipmapLevel::clip_from_light`]).
+    pub fn clip_from_world(&self, index: usize) -> Mat4 {
+        self.levels[index].clip_from_light(self.virtual_size) * self.light_from_world
+    }
+}
+
+/// `2^level` for a whole level, exact for the range used here.
+fn exp2i(level: i32) -> f32 {
+    (level as f32).exp2()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_math::Quat;
+
+    fn settings() -> VirtualShadowMap {
+        VirtualShadowMap::default()
+    }
+
+    fn sun() -> Mat4 {
+        // A sun 40 degrees up, from the south-west.
+        let rotation = Quat::from_euler(bevy_math::EulerRot::YXZ, 0.8, -0.7, 0.0);
+        Mat4::from_quat(rotation).transpose()
+    }
+
+    #[test]
+    fn levels_double_and_texels_follow_the_virtual_size() {
+        let map = VirtualShadowClipmap::new(&settings(), sun(), Vec3::ZERO, None);
+        assert_eq!(map.levels.len(), 13);
+        assert_eq!(map.pages_per_side, 128);
+        for (i, level) in map.levels.iter().enumerate() {
+            assert_eq!(level.level, i as i32);
+            let half = (i as f32).exp2();
+            assert_eq!(level.texel_size, 2.0 * half / 16384.0);
+            assert_eq!(level.page_size, level.texel_size * 128.0);
+        }
+    }
+
+    #[test]
+    fn a_camera_moving_less_than_a_page_keeps_every_page() {
+        let s = settings();
+        let light_from_world = sun();
+        let world_from_light = light_from_world.inverse();
+        let p0 = settings_page(0);
+        let at = |x: f32| world_from_light.transform_point3(Vec3::new(x, 0.3 * p0, 5.0));
+        let a = VirtualShadowClipmap::new(&s, light_from_world, at(0.3 * p0), None);
+        // A quarter of a level-0 page along light x, staying inside page 0 of every level.
+        let b = VirtualShadowClipmap::new(&s, light_from_world, at(0.55 * p0), Some(&a));
+        for (la, lb) in a.levels.iter().zip(&b.levels) {
+            assert_eq!(la.origin_page, lb.origin_page, "level {}", la.level);
+            assert_eq!(la.depth_anchor, lb.depth_anchor);
+        }
+    }
+
+    #[test]
+    fn a_camera_moving_one_page_scrolls_the_region_by_one_page() {
+        let s = settings();
+        let light_from_world = Mat4::IDENTITY;
+        let camera = Vec3::new(0.5, 0.5, 0.0) * settings_page(0);
+        let a = VirtualShadowClipmap::new(&s, light_from_world, camera, None);
+        let b = VirtualShadowClipmap::new(
+            &s,
+            light_from_world,
+            camera + Vec3::X * settings_page(0),
+            Some(&a),
+        );
+        assert_eq!(b.levels[0].origin_page - a.levels[0].origin_page, IVec2::X);
+        // One column of slots changes owner; the others keep theirs.
+        let n = a.pages_per_side;
+        let mut changed = 0;
+        for y in 0..n {
+            for x in 0..n {
+                let slot = UVec2::new(x, y);
+                let owner_a = region_page_in_slot(a.levels[0].origin_page, slot, n);
+                let owner_b = region_page_in_slot(b.levels[0].origin_page, slot, n);
+                assert_eq!(page_slot(owner_a, n), slot);
+                assert!(a.levels[0].contains_page(owner_a, n));
+                if owner_a != owner_b {
+                    changed += 1;
+                }
+            }
+        }
+        assert_eq!(changed, n);
+    }
+
+    fn settings_page(level: i32) -> f32 {
+        2.0 * (level as f32).exp2() / 16384.0 * 128.0
+    }
+
+    #[test]
+    fn slots_wrap_around_for_negative_pages() {
+        assert_eq!(page_slot(IVec2::new(-1, -128), 128), UVec2::new(127, 0));
+        assert_eq!(page_slot(IVec2::new(128, 255), 128), UVec2::new(0, 127));
+        // Every region of 128 x 128 pages fills every slot exactly once.
+        let origin = IVec2::new(-77, 1000);
+        let mut seen = vec![false; 128 * 128];
+        for y in 0..128 {
+            for x in 0..128 {
+                let s = page_slot(origin + IVec2::new(x, y), 128);
+                let i = (s.y * 128 + s.x) as usize;
+                assert!(!seen[i]);
+                seen[i] = true;
+            }
+        }
+    }
+
+    #[test]
+    fn a_receiver_reads_the_finest_level_that_reaches_it() {
+        let map = VirtualShadowClipmap::new(&settings(), sun(), Vec3::ZERO, None);
+        assert_eq!(map.level_for_distance(0.0), Some(0));
+        assert_eq!(map.level_for_distance(0.5), Some(0));
+        // Level 0 reaches 63/64 of a world unit: one unit needs level 1.
+        assert_eq!(map.level_for_distance(1.0), Some(1));
+        assert_eq!(map.level_for_distance(30.0), Some(5));
+        assert_eq!(map.level_for_distance(4000.0), Some(12));
+        assert_eq!(map.level_for_distance(4100.0), None);
+        // Texels are at most about distance / 4096 wide.
+        for d in [1.0_f32, 3.0, 17.0, 250.0, 3000.0] {
+            let i = map.level_for_distance(d).unwrap();
+            assert!(map.levels[i].texel_size <= d * 1.02 / 4096.0, "{d}");
+        }
+        // Every receiver within reach lies in its level's region.
+        for p in [
+            Vec3::new(0.9, 0.0, 0.0),
+            Vec3::new(-20.0, 3.0, 11.0),
+            Vec3::new(700.0, -40.0, -2000.0),
+        ] {
+            let i = map.level_for_position(p).unwrap();
+            assert_eq!(Some(i), map.level_for_distance(p.length()), "{p}");
+        }
+    }
+
+    #[test]
+    fn the_bias_moves_the_level() {
+        let s = VirtualShadowMap {
+            resolution_lod_bias: 1.0,
+            ..settings()
+        };
+        let map = VirtualShadowClipmap::new(&s, sun(), Vec3::ZERO, None);
+        assert_eq!(map.level_for_distance(30.0), Some(6));
+    }
+
+    #[test]
+    fn depth_is_linear_larger_nearer_the_light_and_precise() {
+        let map = VirtualShadowClipmap::new(&settings(), Mat4::IDENTITY, Vec3::ZERO, None);
+        let level = &map.levels[0];
+        assert_eq!(level.depth(level.depth_anchor), 0.5);
+        assert!(level.depth(1.0) > level.depth(0.0));
+        // Half a millimetre apart stays distinguishable in f32 at level 0.
+        assert!(level.depth(0.0005) > level.depth(0.0));
+        // Far-away casters clamp instead of disappearing.
+        assert_eq!(level.depth(1.0e6), 1.0);
+        assert_eq!(level.depth(-1.0e6), 0.0);
+        // The coarsest level still resolves a centimetre.
+        let coarse = map.levels.last().unwrap();
+        assert!(coarse.depth(0.01) > coarse.depth(0.0));
+    }
+
+    #[test]
+    fn the_depth_anchor_stays_while_the_camera_stays_near_it() {
+        let s = settings();
+        let a = VirtualShadowClipmap::new(&s, Mat4::IDENTITY, Vec3::ZERO, None);
+        let b = VirtualShadowClipmap::new(&s, Mat4::IDENTITY, Vec3::new(0.0, 0.0, 200.0), Some(&a));
+        assert_eq!(
+            a.levels.iter().map(|l| l.depth_anchor).collect::<Vec<_>>(),
+            b.levels.iter().map(|l| l.depth_anchor).collect::<Vec<_>>()
+        );
+        // Far along the light, the fine levels move their anchor (and invalidate).
+        let c = VirtualShadowClipmap::new(&s, Mat4::IDENTITY, Vec3::new(0.0, 0.0, 600.0), Some(&b));
+        assert_ne!(c.levels[0].depth_anchor, b.levels[0].depth_anchor);
+        // Every receiver and caster in reach stays inside the depth range.
+        for level in &c.levels {
+            let half = (level.level as f32).exp2();
+            let z = c.camera_light.z;
+            assert!(level.depth(z - half) > 0.0);
+            assert!(level.depth(z + half + s.caster_depth_margin) < 1.0);
+        }
+    }
+
+    #[test]
+    fn the_clip_matrix_maps_the_region_to_the_viewport() {
+        let s = settings();
+        let map = VirtualShadowClipmap::new(&s, sun(), Vec3::new(3.0, 1.0, -2.0), None);
+        for index in [0, 4, 12] {
+            let level = map.levels[index];
+            let clip = map.clip_from_world(index);
+            let world_from_light = map.light_from_world.inverse();
+            // The region's corner with the smallest light x and y is the top left of the viewport.
+            let corner = world_from_light.transform_point3(level.origin().extend(level.depth_anchor));
+            let ndc = clip.project_point3(corner);
+            assert!((ndc - Vec3::new(-1.0, 1.0, 0.5)).abs().max_element() < 1e-3, "{ndc}");
+            // A point's virtual texel follows from its ndc (row 0 at the top).
+            let p = Vec3::new(3.3, 0.7, -2.2);
+            let ndc = clip.project_point3(p);
+            let light = map.light_from_world.transform_point3(p);
+            let texel = level.virtual_texel(light.truncate());
+            let from_ndc = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * s.virtual_size as f32;
+            assert!((texel - from_ndc).abs().max_element() < 0.05, "{texel} {from_ndc}");
+            assert!((ndc.z - level.depth(light.z)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_changed_caster_touches_the_pages_under_it() {
+        let map = VirtualShadowClipmap::new(&settings(), Mat4::IDENTITY, Vec3::ZERO, None);
+        let caster = WorldBox {
+            min: Vec3A::new(0.1, 0.1, -5.0),
+            max: Vec3A::new(0.2, 0.15, 3.0),
+        };
+        let (lo, hi) = map.caster_pages(0, &caster).unwrap();
+        let level = &map.levels[0];
+        assert_eq!(lo, level.world_page(Vec2::new(0.1, 0.1)));
+        assert_eq!(hi, level.world_page(Vec2::new(0.2, 0.15)));
+        // Outside a fine level's region: no pages there, but the coarse levels have them.
+        let far = WorldBox {
+            min: Vec3A::new(100.0, 100.0, 0.0),
+            max: Vec3A::new(101.0, 101.0, 1.0),
+        };
+        assert_eq!(map.caster_pages(0, &far), None);
+        let (lo, hi) = map.caster_pages(8, &far).unwrap();
+        assert_eq!(lo, hi);
+    }
+
+    #[test]
+    fn the_receiver_rect_covers_the_frustum_within_reach() {
+        let map = VirtualShadowClipmap::new(&settings(), Mat4::IDENTITY, Vec3::ZERO, None);
+        // A frustum looking along +x, 1 to 1000 units.
+        let corners = [
+            Vec3A::new(1.0, -0.5, -0.5),
+            Vec3A::new(1.0, 0.5, -0.5),
+            Vec3A::new(1.0, 0.5, 0.5),
+            Vec3A::new(1.0, -0.5, 0.5),
+            Vec3A::new(1000.0, -500.0, -500.0),
+            Vec3A::new(1000.0, 500.0, -500.0),
+            Vec3A::new(1000.0, 500.0, 500.0),
+            Vec3A::new(1000.0, -500.0, 500.0),
+        ];
+        let (min, max) = map.receiver_rect(4, &corners).unwrap();
+        // Level 4 reaches 16 units: the frustum from its near plane to depth 16, 8 units to the side.
+        assert!((min - Vec2::new(1.0, -8.0)).abs().max_element() < 1e-3, "{min}");
+        assert!((max - Vec2::new(16.0, 8.0)).abs().max_element() < 1e-3, "{max}");
+    }
+
+    #[test]
+    fn sanitizing_clamps_the_settings() {
+        let s = VirtualShadowMap {
+            level_count: 99,
+            virtual_size: 3000,
+            pool_pages: 0,
+            resolution_lod_bias: f32::NAN,
+            coarse_levels: 50,
+            ..settings()
+        }
+        .sanitized();
+        assert_eq!(s.level_count, VSM_MAX_LEVELS);
+        assert_eq!(s.virtual_size, 4096);
+        assert_eq!(s.pool_pages, 1);
+        assert_eq!(s.resolution_lod_bias, 0.0);
+        assert_eq!(s.coarse_levels, VSM_MAX_LEVELS);
+    }
+}
