@@ -149,6 +149,9 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
 #[derive(Component)]
 pub(crate) struct MeshletVirtualShadowResources {
     state: Buffer,
+    /// A copy of `state` for its indirect arguments: a buffer bound for writing cannot be read as
+    /// indirect arguments in the same dispatch.
+    indirect: Buffer,
     cull_bind_group: BindGroup,
     raster_bind_group: BindGroup,
     raster_vsm_bind_group: BindGroup,
@@ -205,11 +208,17 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 device.create_buffer(&BufferDescriptor {
                     label: Some("meshlet_virtual_shadow_cull_state"),
                     size: STATE_SIZE,
-                    usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
             })
             .clone();
+        let indirect_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_virtual_shadow_indirect"),
+            size: STATE_SIZE,
+            usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let sw_count = device.create_buffer(&BufferDescriptor {
             label: Some("meshlet_virtual_shadow_software_raster_count"),
             size: 4,
@@ -288,6 +297,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             .entity(entity)
             .insert(MeshletVirtualShadowResources {
                 state: state_buffer,
+                indirect: indirect_buffer,
                 cull_bind_group,
                 raster_bind_group,
                 raster_vsm_bind_group,
@@ -364,6 +374,7 @@ pub fn meshlet_virtual_shadow_raster(
             encoder.clear_buffer(&resources.state, BVH_COUNT[write], Some(4));
             encoder.clear_buffer(&resources.state, BVH_DISPATCH[write], Some(4));
         }
+        encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_cull_bvh"),
             timestamp_writes: None,
@@ -371,9 +382,10 @@ pub fn meshlet_virtual_shadow_raster(
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(read == 0));
         pass.set_pipeline(cull_bvh);
-        pass.dispatch_workgroups_indirect(&resources.state, BVH_DISPATCH[read]);
+        pass.dispatch_workgroups_indirect(&resources.indirect, BVH_DISPATCH[read]);
     }
     {
+        encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_cull_clusters"),
             timestamp_writes: None,
@@ -381,11 +393,12 @@ pub fn meshlet_virtual_shadow_raster(
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(true));
         pass.set_pipeline(cull_clusters);
-        pass.dispatch_workgroups_indirect(&resources.state, CLUSTER_DISPATCH);
+        pass.dispatch_workgroups_indirect(&resources.indirect, CLUSTER_DISPATCH);
         pass.set_pipeline(prepare_raster);
         pass.dispatch_workgroups(1, 1, 1);
     }
     {
+        encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_software_raster"),
             timestamp_writes: None,
@@ -394,9 +407,10 @@ pub fn meshlet_virtual_shadow_raster(
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
         pass.set_pipeline(software_raster);
-        pass.dispatch_workgroups_indirect(&resources.state, SW_DISPATCH);
+        pass.dispatch_workgroups_indirect(&resources.indirect, SW_DISPATCH);
     }
     {
+        encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("meshlet_virtual_shadow_hardware_raster"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -419,7 +433,7 @@ pub fn meshlet_virtual_shadow_raster(
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
         pass.set_pipeline(hardware_raster);
-        pass.draw_indirect(&resources.state, HW_DRAW);
+        pass.draw_indirect(&resources.indirect, HW_DRAW);
     }
     encoder.pop_debug_group();
 }
