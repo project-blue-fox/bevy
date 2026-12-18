@@ -1029,6 +1029,24 @@ impl BvhBuilder {
     }
 }
 
+/// The smallest slack [`verify_bvh`] gives a parent sphere over a child sphere.
+const SPHERE_TOLERANCE_MIN: f32 = 0.0001;
+
+/// How far a child sphere may stick out of its parent sphere (`verify_bvh`) and still count as
+/// inside: the merged spheres are computed in `f32`, so their rounding grows with the distance of
+/// the spheres from the mesh's origin. 64 f32 steps (`f32::EPSILON` is one step at 1.0) of the
+/// largest coordinate or radius involved, at least [`SPHERE_TOLERANCE_MIN`]. At 40 000 units from
+/// the origin (400 m in centimetres) that is 0.3 units, far below any level's error there.
+fn sphere_tolerance(parent: BoundingSphere, child: BoundingSphere) -> f32 {
+    let magnitude = parent
+        .center
+        .abs()
+        .max_element()
+        .max(child.center.abs().max_element())
+        + parent.radius().max(child.radius());
+    (64.0 * <f32>::EPSILON * magnitude).max(SPHERE_TOLERANCE_MIN)
+}
+
 fn verify_bvh(
     out: &[BvhNode],
     cull_data: &[TempMeshletCullData],
@@ -1051,8 +1069,12 @@ fn verify_bvh(
                 );
                 let sphere_error = (sphere.center - child.lod_bounds[i].center).length()
                     - (sphere.radius - child.lod_bounds[i].radius);
+                let tolerance = sphere_tolerance(
+                    BoundingSphere::new(sphere.center, sphere.radius),
+                    BoundingSphere::new(child.lod_bounds[i].center, child.lod_bounds[i].radius),
+                );
                 assert!(
-                    sphere_error <= 0.0001,
+                    sphere_error <= tolerance,
                     "BVH lod spheres are not monotonic ({sphere_error})"
                 );
             }
@@ -1065,8 +1087,12 @@ fn verify_bvh(
                 let sphere_error = (Vec3A::from(sphere.center) - meshlet.lod_group_sphere.center)
                     .length()
                     - (sphere.radius - meshlet.lod_group_sphere.radius());
+                let tolerance = sphere_tolerance(
+                    BoundingSphere::new(sphere.center, sphere.radius),
+                    meshlet.lod_group_sphere,
+                );
                 assert!(
-                    sphere_error <= 0.0001,
+                    sphere_error <= tolerance,
                     "meshlet lod spheres are not monotonic: ({sphere_error})"
                 );
                 reachable[mid] = true;
@@ -1140,6 +1166,7 @@ pub enum MeshToMeshletMeshConversionError {
 mod tests {
     use super::*;
     use bevy_asset::RenderAssetUsages;
+    use bevy_mesh::VertexAttributeValues;
     use bitvec::field::BitField;
 
     const SPACING: f32 = 0.5;
@@ -1289,6 +1316,49 @@ mod tests {
             1.0,
             "with locks every level keeps every border vertex"
         );
+    }
+
+    /// `mesh` with every position scaled by `scale` and moved by `offset`.
+    fn moved(mesh: &Mesh, scale: f32, offset: Vec3) -> Mesh {
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            unreachable!()
+        };
+        let positions: Vec<[f32; 3]> = positions
+            .iter()
+            .map(|p| (Vec3::from(*p) * scale + offset).to_array())
+            .collect();
+        mesh.clone()
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    }
+
+    #[test]
+    fn a_mesh_far_from_its_origin_builds() {
+        // Content in centimetres with vertices at their world position (as the Amazon Lumberyard
+        // Bistro's FBX): the BVH's bounding spheres sit 10^4..10^5 units from the origin, where
+        // one f32 step is 10^-3..10^-2, far above an absolute tolerance of 10^-4.
+        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        for offset in [
+            Vec3::new(-4_521.3, 812.7, 13_377.1),
+            Vec3::new(31_007.9, -2_048.3, -57_119.4),
+        ] {
+            let mesh = moved(&grid(), 100.0, offset);
+            let meshlets =
+                MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
+                    .unwrap();
+            let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
+            assert!(meshlets.meshlets.len() > level_0, "it simplifies");
+        }
+    }
+
+    #[test]
+    fn sphere_tolerance_scales_with_the_distance_from_the_origin() {
+        let near = BoundingSphere::new(Vec3A::new(1.0, 2.0, 3.0), 0.5);
+        let far = BoundingSphere::new(Vec3A::new(40_000.0, 0.0, -30_000.0), 0.5);
+        assert_eq!(sphere_tolerance(near, near), SPHERE_TOLERANCE_MIN);
+        let t = sphere_tolerance(far, far);
+        assert!(t > 1e-2 && t < 0.5, "{t}");
     }
 
     #[test]
