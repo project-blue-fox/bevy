@@ -747,6 +747,14 @@ bitflags::bitflags! {
         /// If false, this uses distance from the world-space translation of the
         /// mesh instead.
         const AABB_BASED_VISIBILITY_RANGE = 1 << 27;
+        /// Meshlet instances only: the instance's material draws both faces (its pipeline has no
+        /// cull mode, e.g. a `double_sided` [`StandardMaterial`](crate::StandardMaterial)). The
+        /// meshlet raster passes keep its back faces.
+        const MESHLET_TWO_SIDED           = 1 << 26;
+        /// Meshlet instances only: the instance's material culls front faces (`Face::Front`, as
+        /// the glTF loader gives nodes with a mirroring transform). The meshlet raster passes drop
+        /// the front faces instead of the back faces.
+        const MESHLET_CULL_FRONT          = 1 << 25;
         /// Disables frustum culling for this mesh.
         ///
         /// This corresponds to the

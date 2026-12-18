@@ -32,6 +32,9 @@ struct PartialDerivatives {
     barycentrics: vec3<f32>,
     ddx: vec3<f32>,
     ddy: vec3<f32>,
+    // Whether the triangle is counter-clockwise on screen: what `@builtin(front_facing)` would say
+    // when it is rasterized.
+    is_front: bool,
 }
 
 /// https://github.com/ConfettiFX/The-Forge/blob/9d43e69141a9cd0ce2ce2d2db5122234d3a2d5b5/Common_3/Renderer/VisibilityBuffer2/Shaders/FSL/vb_shading_utilities.h.fsl#L90-L150
@@ -42,6 +45,15 @@ fn compute_partial_derivatives(vertex_world_positions: array<vec4<f32>, 3>, ndc_
     let vertex_clip_position_0 = position_world_to_clip(vertex_world_positions[0].xyz);
     let vertex_clip_position_1 = position_world_to_clip(vertex_world_positions[1].xyz);
     let vertex_clip_position_2 = position_world_to_clip(vertex_world_positions[2].xyz);
+
+    // The sign of the homogeneous (x, y, w) determinant is the triangle's screen orientation, also
+    // when a vertex lies behind the eye (Olano and Greer, "Triangle Scan Conversion using 2D
+    // Homogeneous Coordinates").
+    result.is_front = determinant(mat3x3(
+        vertex_clip_position_0.xyw,
+        vertex_clip_position_1.xyw,
+        vertex_clip_position_2.xyw,
+    )) > 0.0;
 
     let inv_w = 1.0 / vec3(vertex_clip_position_0.w, vertex_clip_position_1.w, vertex_clip_position_2.w);
     let ndc_0 = vertex_clip_position_0.xy * inv_w[0];
@@ -96,6 +108,9 @@ struct VertexOutput {
     ddx_world_position: vec3<f32>,
     ddy_world_position: vec3<f32>,
     world_tangent: vec4<f32>,
+    // Whether the pixel shows the triangle's front face, as `@builtin(front_facing)` on the
+    // standard path (only two-sided materials show back faces).
+    is_front: bool,
     mesh_flags: u32,
     cluster_id: u32,
     material_bind_group_slot: u32,
@@ -175,6 +190,7 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     out.ddx_world_position = ddx_world_position;
     out.ddy_world_position = ddy_world_position;
     out.world_tangent = world_tangent;
+    out.is_front = partial_derivatives.is_front;
     out.mesh_flags = instance_uniform.flags;
     out.cluster_id = instance_id ^ meshlet_id;
     out.material_bind_group_slot = instance_uniform.material_and_lightmap_bind_group_slot & 0xffffu;

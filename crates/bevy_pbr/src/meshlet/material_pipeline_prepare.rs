@@ -39,7 +39,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     // Keyed by the whole material pipeline key: materials of one type can need different shader defs
     // (e.g. `StandardMaterial` with and without a normal map), so the first material of a type must not
     // decide the pipeline for all others.
-    mut cache: Local<HashMap<ErasedMaterialPipelineKey, CachedRenderPipelineId>>,
+    mut cache: Local<HashMap<ErasedMaterialPipelineKey, (CachedRenderPipelineId, Option<Face>)>>,
     pipeline_cache: Res<PipelineCache>,
     material_pipeline: Res<MaterialPipeline>,
     mesh_pipeline: Res<MeshPipeline>,
@@ -187,8 +187,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 material_key: material.properties.material_key.clone(),
                 type_id,
             };
-            let pipeline_id = if let Some(&id) = cache.get(&erased_key) {
-                id
+            // With the pipeline: the faces the material culls.
+            let (pipeline_id, cull_mode) = if let Some(&cached) = cache.get(&erased_key) {
+                cached
             } else {
                 let material_pipeline_specializer = MaterialPipelineSpecializer {
                     pipeline: material_pipeline.clone(),
@@ -199,6 +200,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 else {
                     continue;
                 };
+                let cull_mode = material_pipeline_descriptor.primitive.cull_mode;
                 let material_fragment = material_pipeline_descriptor.fragment.unwrap();
 
                 let mut shader_defs = material_fragment.shader_defs;
@@ -251,9 +253,10 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 };
 
                 let pipeline_id = pipeline_cache.queue_render_pipeline(pipeline_descriptor);
-                cache.insert(erased_key, pipeline_id);
-                pipeline_id
+                cache.insert(erased_key, (pipeline_id, cull_mode));
+                (pipeline_id, cull_mode)
             };
+            instance_manager.set_material_cull_mode(material_id, cull_mode);
 
             let material_id = instance_manager.get_material_id(material_id);
             let Some(material_bind_group) =
@@ -288,7 +291,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
     // Keyed by the whole material pipeline key: materials of one type can need different shader defs
     // (e.g. `StandardMaterial` with and without a normal map), so the first material of a type must not
     // decide the pipeline for all others.
-    mut cache: Local<HashMap<ErasedMaterialPipelineKey, CachedRenderPipelineId>>,
+    mut cache: Local<HashMap<ErasedMaterialPipelineKey, (CachedRenderPipelineId, Option<Face>)>>,
     pipeline_cache: Res<PipelineCache>,
     prepass_pipeline: Res<PrepassPipeline>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
@@ -369,8 +372,9 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 material_key: material.properties.material_key.clone(),
                 type_id,
             };
-            let pipeline_id = if let Some(&id) = cache.get(&erased_key) {
-                id
+            // With the pipeline: the faces the material culls.
+            let (pipeline_id, cull_mode) = if let Some(&cached) = cache.get(&erased_key) {
+                cached
             } else {
                 let material_pipeline_specializer = PrepassPipelineSpecializer {
                     pipeline: prepass_pipeline.clone(),
@@ -381,6 +385,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 else {
                     continue;
                 };
+                let cull_mode = material_pipeline_descriptor.primitive.cull_mode;
                 let material_fragment = material_pipeline_descriptor.fragment.unwrap();
 
                 let mut shader_defs = material_fragment.shader_defs;
@@ -451,9 +456,10 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 };
 
                 let pipeline_id = pipeline_cache.queue_render_pipeline(pipeline_descriptor);
-                cache.insert(erased_key, pipeline_id);
-                pipeline_id
+                cache.insert(erased_key, (pipeline_id, cull_mode));
+                (pipeline_id, cull_mode)
             };
+            instance_manager.set_material_cull_mode(material_id, cull_mode);
 
             let material_id = instance_manager.get_material_id(material_id);
             let Some(material_bind_group) =

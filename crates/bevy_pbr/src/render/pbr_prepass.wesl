@@ -33,7 +33,7 @@ fn fragment(
 @if(MESHLET_MESH_MATERIAL_PASS)
     let in = resolve_vertex_output(frag_coord);
 @if(MESHLET_MESH_MATERIAL_PASS)
-    let is_front = true;
+    let is_front = in.is_front;
 
 @if(MESHLET_MESH_MATERIAL_PASS && BINDLESS)
     // The fullscreen draw of one material can also run on pixels of other materials (helper

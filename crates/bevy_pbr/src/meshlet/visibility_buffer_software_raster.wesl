@@ -18,6 +18,7 @@ import package::{
     },
     render::{
         mesh_functions::mesh_position_local_to_world,
+        mesh_types::{MESH_FLAGS_MESHLET_CULL_FRONT_BIT, MESH_FLAGS_MESHLET_TWO_SIDED_BIT},
         view_transformations::ndc_to_uv,
     },
 };
@@ -76,13 +77,27 @@ fn rasterize_cluster(
     let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
     let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[0]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[2]));
     let vertex_0 = viewport_vertices[vertex_ids[2]];
-    let vertex_1 = viewport_vertices[vertex_ids[1]];
-    let vertex_2 = viewport_vertices[vertex_ids[0]];
+    var vertex_1 = viewport_vertices[vertex_ids[1]];
+    var vertex_2 = viewport_vertices[vertex_ids[0]];
     let packed_ids = (cluster_id << 7u) | triangle_id;
 
-    // Backface culling
-    let triangle_double_area = edge_function(vertex_0.xy, vertex_1.xy, vertex_2.xy);
-    if triangle_double_area <= 0.0 { return; }
+    // Face culling as the material's pipeline would cull on the standard path: a positive area is
+    // a counter-clockwise (front) face (`viewport_vertices` has y down and the vertices are taken in
+    // reverse order). Back faces are dropped, front faces for `Face::Front` materials, none for
+    // two-sided ones. A kept clockwise face is drawn with two vertices swapped, so the scan below
+    // always sees a positive area.
+    var triangle_double_area = edge_function(vertex_0.xy, vertex_1.xy, vertex_2.xy);
+    if triangle_double_area == 0.0 { return; }
+    if (instance_uniform.flags & MESH_FLAGS_MESHLET_TWO_SIDED_BIT) == 0u {
+        let cull_front = (instance_uniform.flags & MESH_FLAGS_MESHLET_CULL_FRONT_BIT) != 0u;
+        if (triangle_double_area > 0.0) == cull_front { return; }
+    }
+    if triangle_double_area < 0.0 {
+        let swap = vertex_1;
+        vertex_1 = vertex_2;
+        vertex_2 = swap;
+        triangle_double_area = -triangle_double_area;
+    }
 
     // Setup triangle gradients
     let w_x = vec3(vertex_1.y - vertex_2.y, vertex_2.y - vertex_0.y, vertex_0.y - vertex_1.y);

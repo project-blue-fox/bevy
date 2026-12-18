@@ -14,7 +14,10 @@ import package::{
         get_meshlet_vertex_id,
         get_meshlet_vertex_position,
     },
-    render::mesh_functions::mesh_position_local_to_world,
+    render::{
+        mesh_functions::mesh_position_local_to_world,
+        mesh_types::{MESH_FLAGS_MESHLET_CULL_FRONT_BIT, MESH_FLAGS_MESHLET_TWO_SIDED_BIT},
+    },
 };
 import bevy_render::maths::affine3_to_square;
 var<immediate> meshlet_raster_cluster_rightmost_slot: u32;
@@ -23,6 +26,8 @@ struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
     @location(0) @interpolate(flat) packed_ids: u32,
+    // The instance's `MESH_FLAGS_MESHLET_*` face bits: which faces `fragment` drops.
+    @location(1) @interpolate(flat) face_flags: u32,
 }
 
 @vertex
@@ -46,19 +51,29 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     let world_position = mesh_position_local_to_world(world_from_local, vec4(vertex_position, 1.0));
     let clip_position = view.clip_from_world * vec4(world_position.xyz, 1.0);
 
+    let face_flags = instance_uniform.flags & (MESH_FLAGS_MESHLET_TWO_SIDED_BIT | MESH_FLAGS_MESHLET_CULL_FRONT_BIT);
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
     return VertexOutput(
         clip_position,
         (cluster_id << 7u) | triangle_id,
+        face_flags,
     );
     @else
     return VertexOutput(
         clip_position,
+        face_flags,
     );
 }
 
 @fragment
-fn fragment(vertex_output: VertexOutput) {
+fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) {
+    // Face culling as the material's pipeline would cull on the standard path (the pipeline
+    // itself culls nothing: one draw holds clusters of every material). Back faces are dropped,
+    // front faces for `Face::Front` materials, none for two-sided ones.
+    if (vertex_output.face_flags & MESH_FLAGS_MESHLET_TWO_SIDED_BIT) == 0u
+        && is_front == ((vertex_output.face_flags & MESH_FLAGS_MESHLET_CULL_FRONT_BIT) != 0u) {
+        return;
+    }
     let depth = bitcast<u32>(vertex_output.position.z);
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
     let visibility = (u64(depth) << 32u) | u64(vertex_output.packed_ids);
@@ -72,10 +87,12 @@ fn dummy_vertex() -> VertexOutput {
     return VertexOutput(
         vec4(divide(0.0, 0.0)), // NaN vertex position
         0u,
+        0u,
     );
     @else
     return VertexOutput(
         vec4(divide(0.0, 0.0)),
+        0u,
     );
 }
 

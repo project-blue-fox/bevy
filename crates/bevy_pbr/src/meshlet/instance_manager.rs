@@ -16,7 +16,7 @@ use bevy_light::{NotShadowCaster, NotShadowReceiver};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     material_bind_groups::{MaterialBindingId, RenderMaterialBindings},
-    render_resource::StorageBuffer,
+    render_resource::{Face, StorageBuffer},
     sync_world::MainEntity,
     MainWorld,
 };
@@ -54,6 +54,10 @@ pub struct InstanceManager {
     material_id_lookup: HashMap<UntypedAssetId, u32>,
     /// Set of material IDs used in the scene.
     material_ids_present_in_scene: HashSet<u32>,
+    /// Materials whose pipeline does not cull back faces, found by the material prepare systems,
+    /// with the flags their instances get ([`MeshFlags::MESHLET_TWO_SIDED`] or
+    /// [`MeshFlags::MESHLET_CULL_FRONT`]).
+    material_face_flags: HashMap<UntypedAssetId, MeshFlags>,
 }
 
 impl InstanceManager {
@@ -93,6 +97,7 @@ impl InstanceManager {
             next_material_id: 0,
             material_id_lookup: HashMap::default(),
             material_ids_present_in_scene: HashSet::default(),
+            material_face_flags: HashMap::default(),
         }
     }
 
@@ -179,6 +184,18 @@ impl InstanceManager {
             })
     }
 
+    /// Records the cull mode of a material's specialized pipeline, so the meshlet raster passes
+    /// keep the faces the standard path keeps. Called every frame by the material prepare systems,
+    /// before [`queue_material_meshlet_meshes`]; [`Self::reset`] forgets it.
+    pub fn set_material_cull_mode(&mut self, material_asset_id: UntypedAssetId, cull_mode: Option<Face>) {
+        let flags = match cull_mode {
+            None => MeshFlags::MESHLET_TWO_SIDED,
+            Some(Face::Front) => MeshFlags::MESHLET_CULL_FRONT,
+            Some(Face::Back) => return,
+        };
+        self.material_face_flags.insert(material_asset_id, flags);
+    }
+
     pub fn material_present_in_scene(&self, material_id: &u32) -> bool {
         self.material_ids_present_in_scene.contains(material_id)
     }
@@ -202,6 +219,7 @@ impl InstanceManager {
         self.next_material_id = 0;
         self.material_id_lookup.clear();
         self.material_ids_present_in_scene.clear();
+        self.material_face_flags.clear();
     }
 }
 
@@ -320,11 +338,19 @@ pub fn queue_material_meshlet_meshes(
         let Some(material_instance) = render_material_instances.instances.get(instance) else {
             continue;
         };
+        let uniform = &mut instance_manager.instance_uniforms.get_mut()[i];
         if let Some(binding) = render_material_bindings.get(&material_instance.asset_id) {
-            let uniform = &mut instance_manager.instance_uniforms.get_mut()[i];
             uniform.material_and_lightmap_bind_group_slot =
                 (uniform.material_and_lightmap_bind_group_slot & 0xffff_0000)
                     | u32::from(binding.slot);
+        }
+        // Two-sided materials keep their back faces in the raster passes (and shade them with the
+        // flipped normal, `visibility_buffer_resolve`); front-culling ones keep only those.
+        if let Some(flags) = instance_manager
+            .material_face_flags
+            .get(&material_instance.asset_id)
+        {
+            uniform.flags |= flags.bits();
         }
         if let Some(material_id) = instance_manager
             .material_id_lookup
