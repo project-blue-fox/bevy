@@ -74,7 +74,10 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
         && is_front == ((vertex_output.face_flags & MESH_FLAGS_MESHLET_CULL_FRONT_BIT) != 0u) {
         return;
     }
-    let depth = bitcast<u32>(vertex_output.position.z);
+    // Unclipped (directional shadow) views also rasterize beyond the far plane: a negative depth
+    // would win `textureAtomicMax` as a huge u32, so it is clamped to 0 (empty), as the depth
+    // attachment would clamp it. Depths above 1 (in front of the near plane) stay and sort right.
+    let depth = bitcast<u32>(max(vertex_output.position.z, 0.0));
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
     let visibility = (u64(depth) << 32u) | u64(vertex_output.packed_ids);
     @else

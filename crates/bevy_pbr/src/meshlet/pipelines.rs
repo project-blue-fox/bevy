@@ -371,6 +371,13 @@ pub fn init_meshlet_pipelines(
                     shader_defs: vec!["MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into()],
                     ..default()
                 },
+                // Directional cascades: casters in front of the near plane are clamped onto it (as
+                // `UNCLIPPED_DEPTH_ORTHO` on the standard shadow path), not clipped away. Lost in
+                // upstream #19903 (`..default()` replaced the primitive state); bluefox-engine#519.
+                primitive: PrimitiveState {
+                    unclipped_depth: true,
+                    ..default()
+                },
                 fragment: Some(FragmentState {
                     shader: visibility_buffer_hardware_raster,
                     shader_defs: vec!["MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into()],
