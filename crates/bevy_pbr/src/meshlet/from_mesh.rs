@@ -514,11 +514,17 @@ fn group_meshlets(
     for (i, meshlet_group) in group_per_meshlet.into_iter().enumerate() {
         let group = &mut groups[meshlet_group as usize];
         let meshlet_id = simplification_queue[i];
-
-        group.meshlets.push(meshlet_id);
         let data = &meshlet_cull_data[meshlet_id as usize];
+
         group.aabb = group.aabb.merge(&data.aabb);
-        group.lod_bounds = merge_spheres(group.lod_bounds, data.lod_group_sphere);
+        // The default group's zero-radius sphere is no empty accumulator: a meshlet whose
+        // triangles are all degenerate has exactly such a sphere (see `merge_spheres`).
+        group.lod_bounds = if group.meshlets.is_empty() {
+            data.lod_group_sphere
+        } else {
+            merge_spheres(group.lod_bounds, data.lod_group_sphere)
+        };
+        group.meshlets.push(meshlet_id);
     }
     groups
 }
@@ -708,7 +714,10 @@ fn merge_spheres(a: BoundingSphere, b: BoundingSphere) -> BoundingSphere {
     let sr = a.radius().min(b.radius());
     let br = a.radius().max(b.radius());
     let len = a.center.distance(b.center);
-    if len + sr <= br || sr == 0.0 || len == 0.0 {
+    // A sphere contains the other. `len == 0` is part of this (same center, bigger radius).
+    // A radius of zero is a point, not an empty sphere: meshopt gives a meshlet whose triangles
+    // are all degenerate a zero radius at the origin, and it must still be enclosed.
+    if len + sr <= br {
         if a.radius() > b.radius() {
             a
         } else {
@@ -927,7 +936,7 @@ impl BvhBuilder {
                 let child = &out[child_id as usize];
                 let mut aabb = aabb_default();
                 let mut parent_error = 0.0f32;
-                let mut lod_bounds = BoundingSphere::new(Vec3A::ZERO, 0.0);
+                let mut lod_bounds: Option<BoundingSphere> = None;
                 for i in 0..8 {
                     if child.child_counts[i] == 0 {
                         break;
@@ -937,16 +946,19 @@ impl BvhBuilder {
                         child.aabbs[i].center,
                         child.aabbs[i].half_extent,
                     ));
-                    lod_bounds = merge_spheres(
-                        lod_bounds,
-                        BoundingSphere::new(child.lod_bounds[i].center, child.lod_bounds[i].radius),
-                    );
+                    let child_bounds =
+                        BoundingSphere::new(child.lod_bounds[i].center, child.lod_bounds[i].radius);
+                    lod_bounds = Some(match lod_bounds {
+                        Some(lod_bounds) => merge_spheres(lod_bounds, child_bounds),
+                        None => child_bounds,
+                    });
                     parent_error = parent_error.max(child.aabbs[i].error);
                 }
 
                 let out = &mut out[onode];
                 out.aabbs[i] = aabb_to_meshlet(aabb, parent_error, child_id);
-                out.lod_bounds[i] = sphere_to_meshlet(lod_bounds);
+                out.lod_bounds[i] =
+                    sphere_to_meshlet(lod_bounds.unwrap_or(BoundingSphere::new(Vec3A::ZERO, 0.0)));
                 out.child_counts[i] = u8::MAX;
             }
         }
@@ -1368,5 +1380,66 @@ mod tests {
             MeshletMesh::from_mesh_with_locks(&grid(), 4, &[true; 3]),
             Err(MeshToMeshletMeshConversionError::WrongLockCount { locks: 3, .. })
         ));
+    }
+
+    /// A copy of `mesh` with a connected strip of `triangles` collinear (zero-area) triangles far
+    /// from it added. meshopt gives a meshlet made only of such triangles a zero-radius sphere at
+    /// the origin (`meshopt_computeClusterBounds` returns its default bounds when every triangle
+    /// is degenerate), which the builder must still enclose.
+    fn with_degenerate_strip(mesh: &Mesh, triangles: usize) -> Mesh {
+        let mut positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
+            VertexAttributeValues::Float32x3(positions) => positions.clone(),
+            _ => unreachable!(),
+        };
+        let mut normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap() {
+            VertexAttributeValues::Float32x3(normals) => normals.clone(),
+            _ => unreachable!(),
+        };
+        let mut uvs = match mesh.attribute(Mesh::ATTRIBUTE_UV_0).unwrap() {
+            VertexAttributeValues::Float32x2(uvs) => uvs.clone(),
+            _ => unreachable!(),
+        };
+        let mut indices = match mesh.indices().unwrap() {
+            Indices::U32(indices) => indices.clone(),
+            _ => unreachable!(),
+        };
+        let start = positions.len() as u32;
+        for i in 0..triangles as u32 + 2 {
+            positions.push([i as f32 * 0.25, 1000.0, 1000.0]);
+            normals.push([0.0, 1.0, 0.0]);
+            uvs.push([0.0, 0.0]);
+        }
+        for i in 0..triangles as u32 {
+            indices.extend_from_slice(&[start + i, start + i + 1, start + i + 2]);
+        }
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    #[test]
+    fn a_meshlet_of_only_degenerate_triangles_builds() {
+        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        let mesh = with_degenerate_strip(&moved(&grid(), 1.0, Vec3::new(1000.0, 0.0, 0.0)), 126);
+        MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR).unwrap();
+    }
+
+    #[test]
+    fn merge_spheres_encloses_a_zero_radius_sphere() {
+        let point = BoundingSphere::new(Vec3A::ZERO, 0.0);
+        let near = BoundingSphere::new(Vec3A::new(2.4, 0.0, 2.3), 1.3);
+        for (a, b) in [(point, near), (near, point)] {
+            let merged = merge_spheres(a, b);
+            for inner in [a, b] {
+                let overflow =
+                    (merged.center - inner.center).length() - (merged.radius() - inner.radius());
+                assert!(overflow <= sphere_tolerance(merged, inner), "{overflow}");
+            }
+        }
     }
 }
