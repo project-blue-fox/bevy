@@ -143,7 +143,7 @@ var<immediate> virtual_shadow_immediates: VirtualShadowImmediates;
 /// Per level, every mip of the pages rendered this frame.
 @group(1) @binding(1) var<storage> vsm_render_mask: array<u32>;
 /// Statistics: instances tested, (instance, level) draws, draws dropped for lack of slots, dynamic
-/// instances, static draws, dynamic draws.
+/// instances, static draws, dynamic draws, second-rectangle draws (`vsm_footprint_render_rects`).
 @group(1) @binding(2) var<storage, read_write> vsm_stats: array<atomic<u32>, 8>;
 /// The clipmap level and page rectangle of every output slot (`virtual_shadows/raster.wesl`).
 @group(1) @binding(3) var<storage, read_write> vsm_instance_levels: array<vec2<u32>>;
@@ -232,49 +232,189 @@ fn vsm_mark_dynamic(level_index: u32, pages: vec4<u32>) {
     }
 }
 
-/// The pages of level `level_index` a draw of the light-space footprint `footprint`
-/// (`vsm_light_footprint`) must cover this frame: the bounding rectangle (region-relative pages,
-/// `min.xy`, `max.xy` inclusive) of the pages with render mask bits `bits` under the footprint, found
-/// on the coarsest render mask mip where the footprint spans at most 8 cells. `max < min` when no page
-/// under it is rendered.
+/// Cells per side of the grid `vsm_footprint_render_rects` searches (a footprint spans at most 16
+/// cells of a render mask mip, plus one for alignment).
+const VSM_RECT_GRID: u32 = 17u;
+
+/// Up to two rectangles of region-relative pages (`min.xy`, `max.xy` inclusive; `max < min`: none).
+struct VsmRects {
+    a: vec4<u32>,
+    b: vec4<u32>,
+}
+
+/// The bounding box (cells: `x0, y0, x1, y1`) of the set cells of rows `r0..=r1` of `rows`, `max <
+/// min` when there are none.
 @if(VIRTUAL_SHADOW_MAP)
-fn vsm_footprint_render_rect(level_index: u32, footprint: vec4<f32>, bits: u32) -> vec4<u32> {
+fn vsm_rows_box(rows: ptr<function, array<u32, VSM_RECT_GRID>>, r0: u32, r1: u32) -> vec4<u32> {
+    var mask = 0u;
+    var y0 = 0xffffffffu;
+    var y1 = 0u;
+    for (var y = r0; y <= r1; y += 1u) {
+        let row = (*rows)[y];
+        if row != 0u {
+            mask |= row;
+            y0 = min(y0, y);
+            y1 = max(y1, y);
+        }
+    }
+    if mask == 0u {
+        return vec4(1u, 1u, 0u, 0u);
+    }
+    return vec4(firstTrailingBit(mask), y0, firstLeadingBit(mask), y1);
+}
+
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_box_area(box: vec4<u32>) -> u32 {
+    if any(box.zw < box.xy) {
+        return 0u;
+    }
+    let size = box.zw - box.xy + 1u;
+    return size.x * size.y;
+}
+
+/// The best split of the set cells of `rows` (`height` rows) into two boxes along a row: the two
+/// boxes, the second on rows `k..`, with the least total area (`vec4` pairs in `out`). Returns that
+/// area, or `u32::MAX` without a split.
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_best_split(
+    rows: ptr<function, array<u32, VSM_RECT_GRID>>,
+    height: u32,
+    out: ptr<function, VsmRects>,
+) -> u32 {
+    var best = 0xffffffffu;
+    for (var k = 1u; k < height; k += 1u) {
+        let top = vsm_rows_box(rows, 0u, k - 1u);
+        let bottom = vsm_rows_box(rows, k, height - 1u);
+        let area_top = vsm_box_area(top);
+        let area_bottom = vsm_box_area(bottom);
+        if area_top == 0u || area_bottom == 0u {
+            continue;
+        }
+        if area_top + area_bottom < best {
+            best = area_top + area_bottom;
+            (*out).a = top;
+            (*out).b = bottom;
+        }
+    }
+    return best;
+}
+
+/// Whether any page of level `level_index` in the region-relative page rectangle `rect` has a render
+/// mask bit of `bits` (mip 0).
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_pages_have(level_index: u32, rect: vec4<u32>, bits: u32) -> bool {
+    let n = vsm.pages_per_side;
+    let base = level_index * mask_level_size(n);
+    for (var y = rect.y; y <= rect.w; y += 1u) {
+        for (var x = rect.x; x <= rect.z; x += 1u) {
+            if (vsm_render_mask[base + y * n + x] & bits) != 0u {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// `rect` (pages, from a coarser mask mip) shrunk to the pages with render mask bits `bits` along its
+/// edges: an edge moves inwards while its row or column of pages has none. A strip one page wide
+/// found on cells of eight pages is cut to that page.
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_tighten(level_index: u32, rect: vec4<u32>, bits: u32) -> vec4<u32> {
+    var r = rect;
+    while r.y < r.w && !vsm_pages_have(level_index, vec4(r.x, r.y, r.z, r.y), bits) {
+        r.y += 1u;
+    }
+    while r.w > r.y && !vsm_pages_have(level_index, vec4(r.x, r.w, r.z, r.w), bits) {
+        r.w -= 1u;
+    }
+    while r.x < r.z && !vsm_pages_have(level_index, vec4(r.x, r.y, r.x, r.w), bits) {
+        r.x += 1u;
+    }
+    while r.z > r.x && !vsm_pages_have(level_index, vec4(r.z, r.y, r.z, r.w), bits) {
+        r.z -= 1u;
+    }
+    return r;
+}
+
+/// The pages of level `level_index` that draws of the light-space footprint `footprint`
+/// (`vsm_light_footprint`) must cover this frame: the pages with render mask bits `bits` under the
+/// footprint, found on the coarsest render mask mip where the footprint spans at most 16 cells. One
+/// rectangle is their bounding box; two when splitting the set cells along a row or a column halves
+/// the area (the pages rendered when the camera moves are strips along the region's edges, an L
+/// whose bounding box is the whole region). Their edges are then tightened to the pages
+/// (`vsm_tighten`).
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_footprint_render_rects(level_index: u32, footprint: vec4<f32>, bits: u32) -> VsmRects {
     let none = vec4(1u, 1u, 0u, 0u);
+    var out = VsmRects(none, none);
     let pages = vsm_footprint_pages(level_index, footprint);
     if any(pages.zw < pages.xy) {
-        return none;
+        return out;
     }
     let lo = pages.xy;
     let hi = pages.zw;
     // Most footprints are over no page to render: a look at a few cells first.
     if !vsm_rect_needs_render(level_index, lo, hi, bits) {
-        return none;
+        return out;
     }
     let n = vsm.pages_per_side;
     var mip = 0u;
-    while any(((hi - lo) >> vec2(mip)) > vec2(7u)) {
+    while any(((hi - lo) >> vec2(mip)) > vec2(VSM_RECT_GRID - 2u)) {
         mip += 1u;
     }
     let a = lo >> vec2(mip);
     let b = hi >> vec2(mip);
     let size = n >> mip;
     let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
-    var cells_min = vec2(0xffffffffu);
-    var cells_max = vec2(0u);
-    for (var y = a.y; y <= b.y; y += 1u) {
-        for (var x = a.x; x <= b.x; x += 1u) {
-            if (vsm_render_mask[base + y * size + x] & bits) != 0u {
-                cells_min = min(cells_min, vec2(x, y));
-                cells_max = max(cells_max, vec2(x, y));
+    let grid = b - a + 1u;
+    // The set cells, by row and by column (bit x of `rows[y]` and bit y of `cols[x]`).
+    var rows: array<u32, VSM_RECT_GRID>;
+    var cols: array<u32, VSM_RECT_GRID>;
+    for (var y = 0u; y < grid.y; y += 1u) {
+        for (var x = 0u; x < grid.x; x += 1u) {
+            if (vsm_render_mask[base + (a.y + y) * size + a.x + x] & bits) != 0u {
+                rows[y] |= 1u << x;
+                cols[x] |= 1u << y;
             }
         }
     }
-    if any(cells_min > cells_max) {
-        return none;
+    let bounds = vsm_rows_box(&rows, 0u, grid.y - 1u);
+    if any(bounds.zw < bounds.xy) {
+        return out;
     }
-    let rect_min = max(cells_min << vec2(mip), lo);
-    let rect_max = min(((cells_max + 1u) << vec2(mip)) - 1u, hi);
-    return vec4(rect_min, rect_max);
+    var cells = VsmRects(bounds, none);
+    // Two boxes when they cover at most half the bounding box: along a row, or along a column (the
+    // boxes of `cols` come back transposed).
+    var by_rows = VsmRects(none, none);
+    var by_cols = VsmRects(none, none);
+    let area_rows = vsm_best_split(&rows, grid.y, &by_rows);
+    let area_cols = vsm_best_split(&cols, grid.x, &by_cols);
+    let area = vsm_box_area(bounds);
+    if min(area_rows, area_cols) * 2u <= area {
+        if area_rows <= area_cols {
+            cells = by_rows;
+        } else {
+            cells = VsmRects(by_cols.a.yxwz, by_cols.b.yxwz);
+        }
+    }
+    // Cells to pages, within the footprint, tightened to the pages.
+    out.a = vec4(
+        max((cells.a.xy + a) << vec2(mip), lo),
+        min(((cells.a.zw + a + 1u) << vec2(mip)) - 1u, hi),
+    );
+    if mip > 0u {
+        out.a = vsm_tighten(level_index, out.a, bits);
+    }
+    if all(cells.b.zw >= cells.b.xy) {
+        out.b = vec4(
+            max((cells.b.xy + a) << vec2(mip), lo),
+            min(((cells.b.zw + a + 1u) << vec2(mip)) - 1u, hi),
+        );
+        if mip > 0u {
+            out.b = vsm_tighten(level_index, out.b, bits);
+        }
+    }
+    return out;
 }
 
 /// A slot of `vsm_instance_levels`: the level, the page rectangle and whether the draw is a dynamic
@@ -544,24 +684,30 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         atomicAdd(&vsm_stats[3], 1u);
         if (cull_levels) {
             for (var level = 0u; level < vsm.level_count; level += 1u) {
-                let pages = vsm_footprint_render_rect(level, footprint, MASK_REQUESTED);
-                if all(pages.zw >= pages.xy) {
-                    vsm_mark_dynamic(level, pages);
+                let pages = vsm_footprint_render_rects(level, footprint, MASK_REQUESTED);
+                if all(pages.a.zw >= pages.a.xy) {
+                    vsm_mark_dynamic(level, pages.a);
+                }
+                if all(pages.b.zw >= pages.b.xy) {
+                    vsm_mark_dynamic(level, pages.b);
                 }
             }
         }
     }
     // The levels to draw into, at most `max_draws` (the slots batching reserved per instance), and
     // the pages each draw covers.
+    // A level whose pages split into two rectangles gets a second draw while slots are left over.
     var rects: array<vec4<u32>, 16>;
+    var second_rects: array<vec4<u32>, 16>;
     var levels = 0u;
+    var split_levels = 0u;
     var draws = 0u;
     let full = vec4(0u, 0u, vsm.pages_per_side - 1u, vsm.pages_per_side - 1u);
     for (var level = 0u; level < vsm.level_count; level += 1u) {
-        var rect = full;
+        var found = VsmRects(full, vec4(1u, 1u, 0u, 0u));
         if (cull_levels) {
-            rect = vsm_footprint_render_rect(level, footprint, class_bits);
-            if any(rect.zw < rect.xy) {
+            found = vsm_footprint_render_rects(level, footprint, class_bits);
+            if any(found.a.zw < found.a.xy) {
                 continue;
             }
         }
@@ -569,13 +715,34 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             atomicAdd(&vsm_stats[2], 1u);
             break;
         }
-        rects[level] = rect;
+        rects[level] = found.a;
+        second_rects[level] = found.b;
         levels |= 1u << level;
+        if all(found.b.zw >= found.b.xy) {
+            split_levels |= 1u << level;
+        }
         draws += 1u;
     }
     if (draws == 0u) {
         return;
     }
+    // Second rectangles in the slots left; a level without a slot for its second keeps one
+    // rectangle around both.
+    var splits = 0u;
+    var pending = split_levels;
+    while (pending != 0u) {
+        let level = firstTrailingBit(pending);
+        pending &= pending - 1u;
+        if (draws + splits < virtual_shadow_immediates.max_draws) {
+            splits += 1u;
+        } else {
+            split_levels &= ~(1u << level);
+            let a = rects[level];
+            let b = second_rects[level];
+            rects[level] = vec4(min(a.xy, b.xy), max(a.zw, b.zw));
+        }
+    }
+    draws += splits;
     var vsm_output_index =
         indirect_parameters_metadata[indirect_parameters_index].base_output_index + atomicAdd(
             &indirect_parameters_metadata[indirect_parameters_index].early_instance_count,
@@ -601,8 +768,27 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             atomicAdd(&vsm_stats[2], 1u);
         }
         vsm_output_index += 1u;
+        if (split_levels & (1u << level)) != 0u {
+            write_output(
+                vsm_output_index,
+                input_index,
+                world_from_local_affine_transpose,
+                previous_world_from_local_affine_transpose,
+                local_from_world_transpose_a,
+                local_from_world_transpose_b
+            );
+            if (vsm_output_index < arrayLength(&vsm_instance_levels)) {
+                vsm_instance_levels[vsm_output_index] =
+                    vsm_pack_slot(level, second_rects[level], dynamic_draw);
+            } else {
+                output[vsm_output_index].world_from_local = mat3x4<f32>();
+                atomicAdd(&vsm_stats[2], 1u);
+            }
+            vsm_output_index += 1u;
+        }
     }
     atomicAdd(&vsm_stats[1], draws);
+    atomicAdd(&vsm_stats[6], splits);
     atomicAdd(&vsm_stats[select(4u, 5u, dynamic_draw)], draws);
 } @else {
     // Figure out the output index. In indirect mode, this involves bumping the

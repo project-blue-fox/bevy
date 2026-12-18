@@ -228,6 +228,13 @@ pub struct VirtualShadowMapFrameStats {
     pub standard_static_draws: u32,
     /// Standard-mesh draws of dynamic casters.
     pub standard_dynamic_draws: u32,
+    /// Debug (counted only while this module's debug log is on): fragments of the standard-mesh
+    /// raster that wrote a page, and those whose page was not to be rendered (clipped too loosely).
+    pub standard_fragments_written: u32,
+    pub standard_fragments_discarded: u32,
+    /// The same for the meshlet hardware raster.
+    pub meshlet_fragments_written: u32,
+    pub meshlet_fragments_discarded: u32,
 }
 
 /// Page statistics of the camera's virtual shadow map, shared between the main and the render world.
@@ -328,6 +335,7 @@ pub(crate) fn mask_level_size(pages_per_side: u32) -> u32 {
 
 const FLAG_INVALIDATE_ALL: u32 = 1;
 const FLAG_STATIC_SEPARATION: u32 = 2;
+const FLAG_COUNT_FRAGMENTS: u32 = 4;
 const LEVEL_FLAG_RESET: u32 = 1;
 /// Physical pages per row of the pool texture (8192 texels).
 const POOL_COLUMNS: u32 = 64;
@@ -340,7 +348,7 @@ const CLEAR_DISPATCH_OFFSET: u64 = 88;
 /// Bytes of raster counters read back after the page statistics.
 const RASTER_STATS_SIZE: u64 = 96;
 /// Bytes of the standard-mesh counters (`vsm_stats` in `mesh_preprocess.wesl`), read back last.
-const STANDARD_STATS_SIZE: u64 = 32;
+const STANDARD_STATS_SIZE: u64 = 48;
 /// The readback: page statistics, meshlet counters, standard-mesh counters.
 const READBACK_SIZE: u64 = ALLOC_STATE_SIZE + RASTER_STATS_SIZE + STANDARD_STATS_SIZE;
 
@@ -814,6 +822,13 @@ impl VirtualShadowMapState {
         &self.gpu.pool_view
     }
 
+    /// The raster counters cleared every frame (`vsm_stats` of `mesh_preprocess.wesl`, 12 words);
+    /// words 10 and 11 count the meshlet hardware raster's fragments that wrote a page and that did
+    /// not (with `FLAG_COUNT_FRAGMENTS`).
+    pub fn standard_stats(&self) -> &Buffer {
+        &self.gpu.standard_stats
+    }
+
     /// Where the meshlet chain copies its counters (`CullState`, 96 bytes) at the end of its passes.
     pub fn raster_stats(&self) -> &Buffer {
         &self.gpu.raster_stats
@@ -863,7 +878,7 @@ fn prepare_virtual_shadow_maps(
 
         // Statistics of an earlier frame, once read back.
         if state.gpu.stats_state.load(Ordering::Acquire) == STATS_MAPPED {
-            let words: Option<[u32; 61]> = state
+            let words: Option<[u32; 65]> = state
                 .gpu
                 .stats_readback
                 .slice(..)
@@ -882,9 +897,11 @@ fn prepare_virtual_shadow_maps(
                      allocated {} overflow {}; \
                      meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {}) dropped {}; \
                      standard: instances tested {} drawn {} dropped {} dynamic instances {} \
-                     static draws {} dynamic draws {}",
+                     static draws {} dynamic draws {} split draws {}; \
+                     fragments written/discarded: standard {}/{} meshlet hw {}/{}",
                     w[25], w[26], w[1], w[27], w[28], w[0], w[2], r[20], r[21], r[22], r[13], r[17],
-                    r[3], standard[0], standard[1], standard[2], standard[3], standard[4], standard[5]
+                    r[3], standard[0], standard[1], standard[2], standard[3], standard[4], standard[5],
+                    standard[6], standard[8], standard[9], standard[10], standard[11]
                 );
                 // Draws without an output slot left their pages without those casters.
                 if standard[2] > 0 {
@@ -905,6 +922,10 @@ fn prepare_virtual_shadow_maps(
                     standard_dynamic_instances: standard[3],
                     standard_static_draws: standard[4],
                     standard_dynamic_draws: standard[5],
+                    standard_fragments_written: standard[8],
+                    standard_fragments_discarded: standard[9],
+                    meshlet_fragments_written: standard[10],
+                    meshlet_fragments_discarded: standard[11],
                 });
             }
         }
@@ -930,6 +951,10 @@ fn prepare_virtual_shadow_maps(
         } else {
             0
         };
+        // The raster passes count their fragments only for the debug log (an atomic each).
+        if bevy_log::tracing::enabled!(bevy_log::Level::DEBUG) {
+            flags |= FLAG_COUNT_FRAGMENTS;
+        }
         if is_fresh
             || state.light_from_world != view.light_from_world
             || state.incomplete.swap(false, Ordering::Relaxed)

@@ -132,6 +132,7 @@ pub fn virtual_shadow_raster_layout() -> BindGroupLayoutDescriptor {
                 texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::Atomic),
                 storage_buffer_read_only_sized(false, None)
                     .visibility(ShaderStages::VERTEX_FRAGMENT),
+                storage_buffer_sized(false, None),
             ),
         ),
     )
@@ -222,6 +223,7 @@ pub fn prepare_virtual_shadow_standard_resources(
                 gpu.page_table.as_entire_binding(),
                 &gpu.pool_view,
                 levels.as_entire_binding(),
+                gpu.standard_stats.as_entire_binding(),
             )),
         );
         commands
@@ -602,5 +604,58 @@ mod tests {
         // Cascades scale light-space x and y by positive factors: triangles keep their winding, so
         // the same faces are culled.
         assert!(view.x_axis.x > 0.0 && view.y_axis.y > 0.0);
+    }
+
+    /// `mesh_preprocess.wesl`'s `vsm_rows_box`: the box (`x0, y0, x1, y1`) of the set cells of rows
+    /// `r0..=r1`, `None` without any.
+    fn rows_box(rows: &[u32], r0: usize, r1: usize) -> Option<[u32; 4]> {
+        let mut mask = 0;
+        let (mut y0, mut y1) = (u32::MAX, 0);
+        for (y, &row) in rows.iter().enumerate().take(r1 + 1).skip(r0) {
+            if row != 0 {
+                mask |= row;
+                y0 = y0.min(y as u32);
+                y1 = y1.max(y as u32);
+            }
+        }
+        (mask != 0).then(|| [mask.trailing_zeros(), y0, 31 - mask.leading_zeros(), y1])
+    }
+
+    fn area(b: [u32; 4]) -> u32 {
+        (b[2] - b[0] + 1) * (b[3] - b[1] + 1)
+    }
+
+    /// `vsm_best_split`: the split along a row with the least total area.
+    fn best_split(rows: &[u32]) -> Option<(u32, [u32; 4], [u32; 4])> {
+        (1..rows.len())
+            .filter_map(|k| {
+                let top = rows_box(rows, 0, k - 1)?;
+                let bottom = rows_box(rows, k, rows.len() - 1)?;
+                Some((area(top) + area(bottom), top, bottom))
+            })
+            .min_by_key(|(a, _, _)| *a)
+    }
+
+    #[test]
+    fn an_l_of_edge_strips_splits_into_two_thin_boxes() {
+        // 16 x 16 cells: the top row and the left column set (a camera moving diagonally).
+        let mut rows = vec![0b1u32; 16];
+        rows[0] = 0xffff;
+        let bounds = rows_box(&rows, 0, 15).unwrap();
+        assert_eq!(area(bounds), 256);
+        let (split, top, rest) = best_split(&rows).unwrap();
+        assert_eq!((top, rest), ([0, 0, 15, 0], [0, 1, 0, 15]));
+        assert_eq!(split, 16 + 15);
+        // Worth a second draw: at most half the bounding box.
+        assert!(split * 2 <= area(bounds));
+    }
+
+    #[test]
+    fn a_compact_block_keeps_one_box() {
+        let rows = [0, 0b0110, 0b0110, 0];
+        let bounds = rows_box(&rows, 0, 3).unwrap();
+        assert_eq!(bounds, [1, 1, 2, 2]);
+        let (split, _, _) = best_split(&rows).unwrap();
+        assert!(split * 2 > area(bounds));
     }
 }

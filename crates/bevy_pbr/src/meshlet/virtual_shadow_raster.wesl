@@ -25,7 +25,7 @@ import package::meshlet::bindings::{
 import package::render::mesh_functions::mesh_position_local_to_world;
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_STATIC_RENDER, ENTRY_STATIC_VALID, VirtualShadowUniform,
-    page_slot, entry_index, pool_page_origin,
+    page_slot, entry_index, pool_page_origin, FLAG_COUNT_FRAGMENTS,
 };
 import bevy_render::maths::affine3_to_square;
 
@@ -40,6 +40,9 @@ const INSTANCE_MASK: u32 = 0x0FFFFFFFu;
 /// The pages each hardware-rasterized cluster covers (`pack_rect` in `virtual_shadow_cull.wesl`), by
 /// its draw instance.
 @group(1) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
+/// The virtual shadow map's raster counters: with `FLAG_COUNT_FRAGMENTS`, words 10 and 11 count the
+/// hardware raster's fragments that wrote a page and those whose page was not to be rendered.
+@group(1) @binding(3) var<storage, read_write> raster_stats: array<atomic<u32>, 12>;
 
 var<immediate> rightmost_slot: u32;
 
@@ -59,9 +62,10 @@ fn physical_texel(level: u32, texel: vec2<u32>) -> vec3<u32> {
     );
 }
 
-fn write_depth(level: u32, texel: vec2<u32>, depth: f32) {
+/// Whether the texel's page was rendered (and written).
+fn write_depth(level: u32, texel: vec2<u32>, depth: f32) -> bool {
     let physical = physical_texel(level, texel);
-    if physical.x == 0xFFFFFFFFu { return; }
+    if physical.x == 0xFFFFFFFFu { return false; }
     let bits = bitcast<u32>(clamp(depth, 0.0, 1.0));
     textureAtomicMax(meshlet_visibility_buffer, physical.xy, bits);
     if physical.z != 0u {
@@ -70,6 +74,7 @@ fn write_depth(level: u32, texel: vec2<u32>, depth: f32) {
         let static_texel = physical.xy + vec2(0u, vsm.static_row_offset);
         textureAtomicMax(meshlet_visibility_buffer, static_texel, bits);
     }
+    return true;
 }
 
 var<workgroup> viewport_vertices: array<vec3f, 256>;
@@ -208,7 +213,10 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
 
 @fragment
 fn fragment(in: FragmentInput) {
-    write_depth(in.level, vec2<u32>(in.position.xy), in.depth);
+    let written = write_depth(in.level, vec2<u32>(in.position.xy), in.depth);
+    if (vsm.flags & FLAG_COUNT_FRAGMENTS) != 0u {
+        atomicAdd(&raster_stats[select(11u, 10u, written)], 1u);
+    }
 }
 
 fn edge_function(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {

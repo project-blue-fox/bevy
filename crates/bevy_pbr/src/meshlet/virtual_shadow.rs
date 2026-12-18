@@ -87,6 +87,8 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
                 uniform_buffer::<crate::virtual_shadows::VirtualShadowUniform>(false),
                 read(),
                 read(),
+                storage_buffer_sized(false, None)
+                    .visibility(ShaderStages::COMPUTE | ShaderStages::FRAGMENT),
             ),
         ),
     );
@@ -387,6 +389,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 uniform,
                 state.page_table().as_entire_binding(),
                 raster_rects.as_entire_binding(),
+                state.standard_stats().as_entire_binding(),
             )),
         );
         let virtual_size = state.settings().virtual_size;

@@ -34,7 +34,7 @@
 
 import package::virtual_shadows::types::{
     PAGE_SIZE, MAX_LEVELS, ENTRY_PHYS_MASK, ENTRY_RENDER, ENTRY_STATIC_RENDER, ENTRY_STATIC_VALID,
-    VirtualShadowUniform, page_slot, entry_index, pool_page_origin,
+    VirtualShadowUniform, page_slot, entry_index, pool_page_origin, FLAG_COUNT_FRAGMENTS,
 };
 
 @group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
@@ -43,6 +43,9 @@ import package::virtual_shadows::types::{
 /// The clipmap level and page rectangle of every `Mesh` slot the virtual shadow map's view draws
 /// (`vsm_pack_slot` in `mesh_preprocess.wesl`).
 @group(1) @binding(3) var<storage, read> instance_levels: array<vec2<u32>>;
+/// The raster counters (`vsm_stats` of `mesh_preprocess.wesl`); with `FLAG_COUNT_FRAGMENTS`, words 8
+/// and 9 count the fragments that wrote a page and those whose page was not to be rendered.
+@group(1) @binding(4) var<storage, read_write> raster_stats: array<atomic<u32>, 12>;
 
 /// The level of the instance the vertex shader draws (`select_instance`).
 var<private> selected_level: u32;
@@ -118,7 +121,11 @@ fn write_depth(frag_coord: vec4<f32>, world_position: vec3<f32>) {
     let n = vsm.pages_per_side;
     let page = vsm.levels[level].origin_page + vec2<i32>(texel / PAGE_SIZE);
     let entry = page_table[entry_index(level, page_slot(page, n), n)];
-    if (entry & select(ENTRY_STATIC_RENDER, ENTRY_RENDER, dynamic)) == 0u {
+    let writes = (entry & select(ENTRY_STATIC_RENDER, ENTRY_RENDER, dynamic)) != 0u;
+    if (vsm.flags & FLAG_COUNT_FRAGMENTS) != 0u {
+        atomicAdd(&raster_stats[select(9u, 8u, writes)], 1u);
+    }
+    if !writes {
         return;
     }
     let physical = pool_page_origin(entry & ENTRY_PHYS_MASK, vsm.pool_columns) + texel % PAGE_SIZE;

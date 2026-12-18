@@ -40,6 +40,9 @@ const FLAG_INVALIDATE_ALL: u32 = 1u;
 /// Uniform flag: static separation. The pool has a static layer `static_row_offset` texel rows below
 /// the combined one, which samplers read.
 const FLAG_STATIC_SEPARATION: u32 = 2u;
+/// Uniform flag: the raster passes count their fragments that write a page and those that do not
+/// (debug statistics, an atomic per fragment).
+const FLAG_COUNT_FRAGMENTS: u32 = 4u;
 
 /// Render mask bits (all mips): a page under the cell is rendered this frame / its static casters are
 /// / it is requested this frame.
