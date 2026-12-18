@@ -1,23 +1,31 @@
-//! The standard-mesh path of virtual shadow maps: one shadow view per clipmap level, as Bevy has one per
-//! cascade, rendered after the page management into the pages to render only (Unreal's non-Nanite
-//! virtual shadow map path).
+//! The standard-mesh path of virtual shadow maps: one shadow view per camera draws every clipmap
+//! level, after the page management, into the pages to render only (Unreal's non-Nanite virtual
+//! shadow map path).
 //!
-//! - `prepare_lights` spawns the level views (a [`VirtualShadowLevelView`] each): their CPU visibility
-//!   comes from the main world's per-level culling volumes (`bevy_light`'s
-//!   `level_culling_cascades`), and [`update_virtual_shadow_level_views`] gives them the level's own
-//!   matrices.
-//! - Bin unpacking and uniform allocation run early with the other views; the mesh preprocessing of
-//!   a level view runs here, after the page management, and also culls every instance against the
-//!   level's render mask (`mesh_preprocess.wesl`, `VIRTUAL_SHADOW_MAP`): an instance over no page to
-//!   render draws nothing, so a still camera draws no instance.
-//! - The level's shadow phase draws with prepass pipelines specialized with
+//! - `prepare_lights` spawns the view (a [`VirtualShadowStandardView`]): its CPU visibility comes
+//!   from the main world's culling volume of all levels (`bevy_light`'s
+//!   `virtual_shadow_culling_cascade`), so visibility, specialization and batching run once.
+//! - Batching reserves an output slot per level for every instance of the view
+//!   ([`ViewOutputReplication`](bevy_render::batching::gpu_preprocessing::ViewOutputReplication)).
+//!   Bin unpacking and uniform allocation run early with the other views; the mesh preprocessing of
+//!   the view runs here, after the page management (`mesh_preprocess.wesl`, `VIRTUAL_SHADOW_MAP`):
+//!   it emits an instance once per level with a page to render under it, and writes the level of
+//!   each output slot, with the rectangle of rendered pages under the instance, to
+//!   [`VirtualShadowInstanceLevels`]. A still camera draws no instance.
+//! - The shadow phase draws with prepass pipelines specialized with
 //!   [`MeshPipelineKey::VIRTUAL_SHADOW_MAP_PASS`](crate::MeshPipelineKey::VIRTUAL_SHADOW_MAP_PASS):
-//!   the material's vertex shader, its alpha discard, then `raster.wesl`'s `write_depth` (page lookup,
-//!   `textureAtomicMax` into the pool) in the fragment shader. The render target is a transient depth
-//!   attachment of the level's virtual size (memoryless on Apple GPUs); the depth test is off, as the
-//!   atomics keep the nearest caster.
+//!   the material's vertex shader (placed in its instance's level by `position_world_to_clip`, see
+//!   `raster.wesl`; Bevy's prepass vertex shader also clips the draw to its page rectangle with clip
+//!   distances where the device has them), its alpha discard, then `raster.wesl`'s `write_depth` (page lookup,
+//!   `textureAtomicMax` into the pool) in the fragment shader. One render pass covers all levels; its
+//!   only attachment is a transient `R8Uint` target of the virtual size that is never written
+//!   (memoryless on Apple GPUs); there is no depth test, as the atomics keep the nearest caster.
 //!
-//! # Materials with their own prepass fragment shader
+//! # Materials with their own shaders
+//!
+//! A material vertex shader must place its vertices with `position_world_to_clip` (or
+//! `mesh_position_local_to_clip`) after calling `mesh_functions::get_world_from_local` for the
+//! instance, as Bevy's own do: under `VIRTUAL_SHADOW_MAP_PASS` the two pick the instance's level.
 //!
 //! Opaque materials run no fragment code of their own in shadow passes: the default prepass shader
 //! writes their depth. A material that may discard (alpha mask or blend) and has its own
@@ -26,13 +34,17 @@
 //! `package::virtual_shadows::raster::write_depth(in.position, in.world_position.xyz)`; with that
 //! shader def, its usual `fragment` entry point must be left out (see `pbr_prepass.wesl`).
 
-use bevy_ecs::{entity::EntityHashMap, prelude::*};
+use core::any::TypeId;
+
+use bevy_ecs::prelude::*;
+#[cfg(test)]
 use bevy_light::virtual_shadow::VirtualShadowClipmap;
+#[cfg(test)]
 use bevy_math::{Mat4, Vec3};
 use bevy_render::{
     batching::gpu_preprocessing::{
         BatchedInstanceBuffers, BuildIndirectParametersMetadata, IndirectParametersBuffers,
-        PreprocessWorkItemBuffers,
+        PreprocessWorkItemBuffers, ViewOutputReplication,
     },
     render_phase::ViewBinnedRenderPhases,
     render_resource::{binding_types::*, *},
@@ -40,7 +52,6 @@ use bevy_render::{
     texture::{CachedTexture, TextureCache},
     view::{ExtractedView, NoIndirectDrawing, ViewUniformOffset},
 };
-use bevy_transform::components::GlobalTransform;
 
 use super::{VirtualShadowMapState, VirtualShadowUniform};
 use crate::{
@@ -49,32 +60,35 @@ use crate::{
     ViewLightEntities,
 };
 
-/// Render world: a shadow view that renders one clipmap level of a camera's virtual shadow map, for
-/// standard meshes.
+/// Render world: the shadow view that draws the standard meshes into every clipmap level of a
+/// camera's virtual shadow map.
 #[derive(Component, Clone, Copy, Debug)]
-pub struct VirtualShadowLevelView {
+pub struct VirtualShadowStandardView {
     /// The camera's render entity (it holds the [`VirtualShadowMapState`]).
     pub camera: Entity,
-    /// The level's index in the clipmap (finest first).
-    pub level_index: u32,
 }
 
-/// Render world: group 1 of a level view's prepass pipelines (`raster.wesl`).
+/// Render world: group 1 of the view's prepass pipelines (`raster.wesl`).
 #[derive(Component)]
-pub struct VirtualShadowLevelBindGroup(pub BindGroup);
+pub struct VirtualShadowStandardBindGroup(pub BindGroup);
 
-/// Render world, on a camera: what the standard raster of its levels needs this frame.
+/// Render world, on a camera: what the standard raster of its map needs this frame.
 #[derive(Component)]
 pub struct VirtualShadowStandardResources {
     cull_bind_group: BindGroup,
-    depth: CachedTexture,
-    /// The level views, by level index.
-    levels: Vec<(Entity, u32)>,
+    /// The pass's attachment: never stored.
+    target: CachedTexture,
+    /// The [`VirtualShadowStandardView`].
+    view: Entity,
 }
 
-/// Render world: the clipmaps placed this frame, by camera (`VirtualShadowSystems::Prepare`).
+/// Render world: the clipmap level and page rectangle of every output `MeshUniform` slot of the
+/// shadow phase ([`INSTANCE_LEVEL_SIZE`] bytes each), written by the mesh preprocessing of the virtual
+/// shadow maps' views and read by their vertex shaders. Slots of other views are left alone.
 #[derive(Resource, Default)]
-pub struct VirtualShadowClipmaps(pub EntityHashMap<VirtualShadowClipmap>);
+pub struct VirtualShadowInstanceLevels {
+    buffer: Option<Buffer>,
+}
 
 /// Group 1 of `mesh_preprocess.wesl` with `VIRTUAL_SHADOW_MAP`.
 pub fn virtual_shadow_cull_layout() -> BindGroupLayoutDescriptor {
@@ -86,88 +100,95 @@ pub fn virtual_shadow_cull_layout() -> BindGroupLayoutDescriptor {
                 uniform_buffer::<VirtualShadowUniform>(false),
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
             ),
         ),
     )
 }
 
 /// Group 1 of the prepass pipelines with `VIRTUAL_SHADOW_MAP_PASS` (`raster.wesl`).
-pub fn virtual_shadow_level_layout() -> BindGroupLayoutDescriptor {
+pub fn virtual_shadow_raster_layout() -> BindGroupLayoutDescriptor {
     BindGroupLayoutDescriptor::new(
-        "virtual_shadow_level_layout",
+        "virtual_shadow_raster_layout",
         &BindGroupLayoutEntries::sequential(
             ShaderStages::FRAGMENT,
             (
-                uniform_buffer::<VirtualShadowUniform>(false),
+                uniform_buffer::<VirtualShadowUniform>(false)
+                    .visibility(ShaderStages::VERTEX_FRAGMENT),
                 storage_buffer_read_only_sized(false, None),
                 texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::Atomic),
-                uniform_buffer_sized(false, core::num::NonZero::new(16)),
+                storage_buffer_read_only_sized(false, None)
+                    .visibility(ShaderStages::VERTEX_FRAGMENT),
             ),
         ),
     )
 }
 
-/// The clip space of a level view: the level's own with y negated, so that triangles keep the
-/// winding they have in Bevy's cascades (the level's clip space has texel row 0 at the top).
-pub(crate) fn level_view_clip_from_light(clipmap: &VirtualShadowClipmap, index: usize) -> Mat4 {
+/// Bytes per slot of [`VirtualShadowInstanceLevels`] (`vec2<u32>`: the level and the pages).
+const INSTANCE_LEVEL_SIZE: u64 = 8;
+
+/// The format of the raster pass's attachment (never written: the write mask is empty).
+pub(crate) const VIRTUAL_SHADOW_TARGET_FORMAT: TextureFormat = TextureFormat::R8Uint;
+
+/// The clip space a level draws in (`raster.wesl`'s `clip_from_world_position`, before the level goes
+/// into z): the level's own with y negated, so that triangles keep the winding they have in Bevy's
+/// cascades (the level's clip space has texel row 0 at the top).
+#[cfg(test)]
+fn level_view_clip_from_light(clipmap: &VirtualShadowClipmap, index: usize) -> Mat4 {
     Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0))
         * clipmap.levels[index].clip_from_light(clipmap.virtual_size)
 }
 
-/// Gives the level views the matrices of their level (until now the level's culling volume), before
-/// the view uniforms are written.
-pub fn update_virtual_shadow_level_views(
-    clipmaps: Res<VirtualShadowClipmaps>,
-    mut levels: Query<(&VirtualShadowLevelView, &mut ExtractedView)>,
-) {
-    for (level, mut view) in &mut levels {
-        let Some(clipmap) = clipmaps.0.get(&level.camera) else {
-            continue;
-        };
-        let index = level.level_index as usize;
-        if index >= clipmap.levels.len() {
-            continue;
-        }
-        let clip_from_light = level_view_clip_from_light(clipmap, index);
-        view.world_from_view = GlobalTransform::from(clipmap.light_from_world.transpose());
-        view.clip_from_view = clip_from_light;
-        view.clip_from_world = Some(clip_from_light * clipmap.light_from_world);
-    }
-}
-
-/// The bind groups of the level views and the camera's culling bind group and depth target.
+/// The view's bind group, the camera's culling bind group and target, and the level buffer.
 pub fn prepare_virtual_shadow_standard_resources(
     mut commands: Commands,
     device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     mut texture_cache: ResMut<TextureCache>,
+    mut instance_levels: ResMut<VirtualShadowInstanceLevels>,
+    batched_instance_buffers: Option<Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
     cameras: Query<(Entity, &VirtualShadowMapState, Option<&ViewLightEntities>)>,
-    level_views: Query<&VirtualShadowLevelView>,
+    standard_views: Query<&VirtualShadowStandardView>,
 ) {
+    // A level and page rectangle per output slot of the shadow phase.
+    let slots = batched_instance_buffers
+        .as_ref()
+        .and_then(|buffers| buffers.phase_instance_buffers.get(&TypeId::of::<Shadow>()))
+        .map_or(0, |buffers| buffers.data_buffer.len());
+    let needed = slots.max(1) as u64 * INSTANCE_LEVEL_SIZE;
+    if instance_levels
+        .buffer
+        .as_ref()
+        .is_none_or(|buffer| buffer.size() < needed)
+        && !cameras.is_empty()
+    {
+        instance_levels.buffer = Some(device.create_buffer(&BufferDescriptor {
+            label: Some("virtual_shadow_instance_levels"),
+            size: needed.next_power_of_two().max(4096),
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        }));
+    }
+
     for (camera, state, lights) in &cameras {
-        let mut levels: Vec<(Entity, u32)> = lights
+        let view = lights
             .into_iter()
             .flat_map(|lights| lights.lights.iter().copied())
-            .filter_map(|entity| {
-                level_views
-                    .get(entity)
-                    .ok()
-                    .filter(|level| {
-                        level.camera == camera && level.level_index < state.settings.level_count
-                    })
-                    .map(|level| (entity, level.level_index))
-            })
-            .collect();
-        levels.sort_by_key(|(_, index)| *index);
-        let Some(uniform) = state.uniform_binding() else {
-            continue;
-        };
-        if levels.is_empty() {
+            .find(|entity| {
+                standard_views
+                    .get(*entity)
+                    .is_ok_and(|view| view.camera == camera)
+            });
+        let (Some(view), Some(uniform), Some(levels)) = (
+            view,
+            state.uniform_binding(),
+            instance_levels.buffer.as_ref(),
+        ) else {
             commands
                 .entity(camera)
                 .remove::<VirtualShadowStandardResources>();
             continue;
-        }
+        };
         let gpu = &state.gpu;
         let cull_bind_group = device.create_bind_group(
             "virtual_shadow_cull",
@@ -176,33 +197,29 @@ pub fn prepare_virtual_shadow_standard_resources(
                 uniform.clone(),
                 gpu.render_mask.as_entire_binding(),
                 gpu.standard_stats.as_entire_binding(),
+                levels.as_entire_binding(),
             )),
         );
-        let level_layout = pipeline_cache.get_bind_group_layout(&virtual_shadow_level_layout());
-        for &(entity, index) in &levels {
-            let bind_group = device.create_bind_group(
-                "virtual_shadow_level",
-                &level_layout,
-                &BindGroupEntries::sequential((
-                    uniform.clone(),
-                    gpu.page_table.as_entire_binding(),
-                    &gpu.pool_view,
-                    BufferBinding {
-                        buffer: &gpu.level_indices,
-                        offset: u64::from(index) * LEVEL_INDEX_STRIDE,
-                        size: core::num::NonZero::new(16),
-                    },
-                )),
-            );
-            commands
-                .entity(entity)
-                .insert(VirtualShadowLevelBindGroup(bind_group));
-        }
+        let raster_bind_group = device.create_bind_group(
+            "virtual_shadow_raster",
+            &pipeline_cache.get_bind_group_layout(&virtual_shadow_raster_layout()),
+            &BindGroupEntries::sequential((
+                uniform,
+                gpu.page_table.as_entire_binding(),
+                &gpu.pool_view,
+                levels.as_entire_binding(),
+            )),
+        );
+        commands
+            .entity(view)
+            .insert(VirtualShadowStandardBindGroup(raster_bind_group));
         let size = state.settings.virtual_size;
-        let depth = texture_cache.get(
+        // The raster needs a target as large as its viewport (the virtual size). It is never
+        // stored: memoryless on Apple GPUs.
+        let target = texture_cache.get(
             &device,
             TextureDescriptor {
-                label: Some("virtual_shadow_level_depth"),
+                label: Some("virtual_shadow_standard_target"),
                 size: Extent3d {
                     width: size,
                     height: size,
@@ -211,7 +228,7 @@ pub fn prepare_virtual_shadow_standard_resources(
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
-                format: bevy_core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
+                format: VIRTUAL_SHADOW_TARGET_FORMAT,
                 usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT,
                 view_formats: &[],
             },
@@ -220,29 +237,26 @@ pub fn prepare_virtual_shadow_standard_resources(
             .entity(camera)
             .insert(VirtualShadowStandardResources {
                 cull_bind_group,
-                depth,
-                levels,
+                target,
+                view,
             });
     }
 }
 
-/// Bytes between two levels' indices in `VirtualShadowGpu::level_indices` (the largest uniform offset
-/// alignment WebGPU allows).
-pub(crate) const LEVEL_INDEX_STRIDE: u64 = 256;
-
-/// Core3d, [`VirtualShadowSystems::Raster`](super::VirtualShadowSystems::Raster): culls and draws the
-/// standard meshes of every clipmap level into the camera's pages to render.
+/// Core3d, [`VirtualShadowSystems::Raster`](super::VirtualShadowSystems::Raster): culls the standard
+/// meshes against every clipmap level and draws them into the camera's pages to render, in one pass.
 ///
-/// When a level cannot be drawn completely (pipelines still compiling, meshes or materials not ready),
-/// the map is marked incomplete: the pages rendered this frame would be cached without those casters,
-/// so the next frame renders every page again.
+/// When the levels cannot be drawn completely (pipelines still compiling, meshes or materials not
+/// ready), the map is marked incomplete: the pages rendered this frame would be cached without those
+/// casters, so the next frame renders every page again.
 pub fn virtual_shadow_standard_raster(
     world: &World,
     view: ViewQuery<(&VirtualShadowMapState, &VirtualShadowStandardResources)>,
-    level_views: Query<(
+    standard_views: Query<(
         &ExtractedView,
         Option<&PreprocessBindGroups>,
         Option<&ViewUniformOffset>,
+        Option<&ViewOutputReplication>,
         Has<NoIndirectDrawing>,
     )>,
     shadow_phases: Res<ViewBinnedRenderPhases<Shadow>>,
@@ -256,127 +270,110 @@ pub fn virtual_shadow_standard_raster(
     mut ctx: RenderContext,
 ) {
     let (state, resources) = view.into_inner();
-    let (Some(preprocess_pipelines), Some(batched_instance_buffers)) =
-        (preprocess_pipelines, batched_instance_buffers)
+    let Ok((view, bind_groups, view_uniform_offset, replication, no_indirect_drawing)) =
+        standard_views.get(resources.view)
     else {
         state.mark_incomplete();
         return;
     };
-    let preprocess = |id: Option<CachedComputePipelineId>| {
-        id.and_then(|id| pipeline_cache.get_compute_pipeline(id))
+    let retained = view.retained_view_entity;
+    let Some(phase) = shadow_phases.get(&retained) else {
+        return;
     };
-    let (Some(cull_pipeline), Some(direct_pipeline)) = (
-        preprocess(
-            preprocess_pipelines
-                .gpu_virtual_shadow_culling_preprocess
-                .pipeline_id,
-        ),
-        preprocess(preprocess_pipelines.direct_preprocess.pipeline_id),
-    ) else {
+    if no_indirect_drawing {
+        // Without GPU culling, the preprocessing cannot emit an instance per level.
+        bevy_log::warn_once!(
+            "Virtual shadow maps need GPU culling for standard meshes: they cast no shadow"
+        );
+        return;
+    }
+    let (Some(preprocess_pipelines), Some(batched_instance_buffers), Some(replication)) =
+        (preprocess_pipelines, batched_instance_buffers, replication)
+    else {
+        state.mark_incomplete();
+        return;
+    };
+    let Some(cull_pipeline) = preprocess_pipelines
+        .gpu_virtual_shadow_culling_preprocess
+        .pipeline_id
+        .and_then(|id| pipeline_cache.get_compute_pipeline(id))
+    else {
         state.mark_incomplete();
         return;
     };
 
     let mut incomplete: Option<&'static str> = None;
+    if pending_shadow_queues
+        .get(&retained)
+        .is_some_and(|queues| !queues.current_frame.is_empty())
+    {
+        incomplete = Some("meshes or materials not ready");
+    }
+    if !phase_pipelines_ready(phase, &pipeline_cache) {
+        incomplete = Some("pipelines compiling");
+    }
+    let (Some(bind_groups), Some(view_uniform_offset)) = (bind_groups, view_uniform_offset) else {
+        if !phase.is_empty() {
+            state.mark_incomplete();
+        }
+        return;
+    };
     ctx.command_encoder()
         .push_debug_group("virtual_shadow_standard");
-    for &(level_entity, level_index) in &resources.levels {
-        let Ok((view, bind_groups, view_uniform_offset, no_indirect_drawing)) =
-            level_views.get(level_entity)
-        else {
-            incomplete = Some("level view missing");
-            continue;
-        };
-        let retained = view.retained_view_entity;
-        let Some(phase) = shadow_phases.get(&retained) else {
-            continue;
-        };
-        if pending_shadow_queues
-            .get(&retained)
-            .is_some_and(|queues| !queues.current_frame.is_empty())
-        {
-            incomplete = Some("meshes or materials not ready");
-        }
-        if !phase_pipelines_ready(phase, &pipeline_cache) {
-            incomplete = Some("pipelines compiling");
-        }
-        if phase.is_empty() {
-            continue;
-        }
-        let (Some(bind_groups), Some(view_uniform_offset)) = (bind_groups, view_uniform_offset)
-        else {
-            incomplete = Some("bind groups not ready");
-            continue;
-        };
 
-        // Transform and cull the level's instances.
-        {
-            let mut pass = ctx
-                .command_encoder()
-                .begin_compute_pass(&ComputePassDescriptor {
-                    label: Some("virtual_shadow_standard_preprocess"),
-                    timestamp_writes: None,
-                });
-            pass.set_pipeline(if no_indirect_drawing {
-                direct_pipeline
-            } else {
-                cull_pipeline
+    // Cull every instance against every level, emit one draw per level with a page to render.
+    if !phase.is_empty() {
+        let mut pass = ctx
+            .command_encoder()
+            .begin_compute_pass(&ComputePassDescriptor {
+                label: Some("virtual_shadow_standard_preprocess"),
+                timestamp_writes: None,
             });
-            if !no_indirect_drawing {
-                pass.set_bind_group(1, &resources.cull_bind_group, &[]);
-                pass.set_immediates(0, &level_index.to_le_bytes());
-            }
-            for (phase_type_id, phase_buffers) in &batched_instance_buffers.phase_instance_buffers {
-                let (Some(work_items), Some(phase_bind_groups)) = (
-                    phase_buffers.work_item_buffers.get(&retained),
-                    bind_groups.get(phase_type_id),
-                ) else {
-                    continue;
-                };
-                let offsets = [view_uniform_offset.offset];
-                match (phase_bind_groups, work_items) {
-                    (
-                        PhasePreprocessBindGroups::Direct(bind_group),
-                        PreprocessWorkItemBuffers::Direct(buffer),
-                    ) => {
+        pass.set_pipeline(cull_pipeline);
+        pass.set_bind_group(1, &resources.cull_bind_group, &[]);
+        pass.set_immediates(0, &replication.0.get().to_le_bytes());
+        for (phase_type_id, phase_buffers) in &batched_instance_buffers.phase_instance_buffers {
+            let (Some(work_items), Some(phase_bind_groups)) = (
+                phase_buffers.work_item_buffers.get(&retained),
+                bind_groups.get(phase_type_id),
+            ) else {
+                continue;
+            };
+            let offsets = [view_uniform_offset.offset];
+            match (phase_bind_groups, work_items) {
+                (
+                    PhasePreprocessBindGroups::IndirectFrustumCulling {
+                        indexed,
+                        non_indexed,
+                    },
+                    PreprocessWorkItemBuffers::Indirect {
+                        indexed: indexed_buffer,
+                        non_indexed: non_indexed_buffer,
+                        ..
+                    },
+                ) => {
+                    for (bind_group, len) in [
+                        (indexed, indexed_buffer.len()),
+                        (non_indexed, non_indexed_buffer.len()),
+                    ] {
+                        let Some(bind_group) = bind_group else {
+                            continue;
+                        };
                         pass.set_bind_group(0, bind_group, &offsets);
-                        let groups = buffer.len().div_ceil(WORKGROUP_SIZE) as u32;
+                        let groups = len.div_ceil(WORKGROUP_SIZE) as u32;
                         if groups > 0 {
                             pass.dispatch_workgroups(groups, 1, 1);
                         }
                     }
-                    (
-                        PhasePreprocessBindGroups::IndirectFrustumCulling {
-                            indexed,
-                            non_indexed,
-                        },
-                        PreprocessWorkItemBuffers::Indirect {
-                            indexed: indexed_buffer,
-                            non_indexed: non_indexed_buffer,
-                            ..
-                        },
-                    ) => {
-                        for (bind_group, len) in [
-                            (indexed, indexed_buffer.len()),
-                            (non_indexed, non_indexed_buffer.len()),
-                        ] {
-                            let Some(bind_group) = bind_group else {
-                                continue;
-                            };
-                            pass.set_bind_group(0, bind_group, &offsets);
-                            let groups = len.div_ceil(WORKGROUP_SIZE) as u32;
-                            if groups > 0 {
-                                pass.dispatch_workgroups(groups, 1, 1);
-                            }
-                        }
-                    }
-                    _ => incomplete = Some("unexpected preprocessing bind groups"),
                 }
+                _ => incomplete = Some("unexpected preprocessing bind groups"),
             }
         }
+    }
 
-        // Indirect draw arguments from the instances kept.
-        if !no_indirect_drawing && let Some(metadata) = &build_indirect_parameters_metadata {
+    if !phase.is_empty() {
+        // Indirect draw arguments from the draws emitted.
+        if let Some(metadata) = &build_indirect_parameters_metadata {
             crate::run_build_indirect_parameters(
                 &mut ctx,
                 retained,
@@ -389,24 +386,26 @@ pub fn virtual_shadow_standard_raster(
             );
         }
 
-        // Draw: the fragment shaders write the pages to render.
+        // Draw: the vertex shaders place each draw in its level, the fragment shaders write the
+        // pages to render.
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("virtual_shadow_standard_raster"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                view: &resources.depth.default_view,
-                depth_ops: Some(Operations {
-                    load: LoadOp::Clear(0.0),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &resources.target.default_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(bevy_color::LinearRgba::BLACK.into()),
                     store: StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
+                },
+            })],
+            depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if let Err(err) = phase.render(&mut pass, world, level_entity) {
-            bevy_log::error!("Error rendering a virtual shadow map level: {err:?}");
+        if let Err(err) = phase.render(&mut pass, world, resources.view) {
+            bevy_log::error!("Error rendering a virtual shadow map: {err:?}");
             incomplete = Some("draw error");
         }
     }
@@ -437,11 +436,116 @@ fn phase_pipelines_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_light::VirtualShadowMap;
+    use bevy_light::{
+        virtual_shadow::{VSM_MAX_LEVELS, VSM_PAGE_SIZE},
+        VirtualShadowMap,
+    };
     use bevy_math::Vec2;
 
+    /// `raster.wesl`'s `level_depth`.
+    fn level_depth(level: u32) -> f32 {
+        (level as f32 + 0.5) / VSM_MAX_LEVELS as f32
+    }
+
+    /// `raster.wesl`'s `level_from_depth`.
+    fn level_from_depth(depth: f32) -> u32 {
+        ((depth * VSM_MAX_LEVELS as f32) as u32).min(VSM_MAX_LEVELS - 1)
+    }
+
     #[test]
-    fn a_level_view_writes_the_texel_the_level_samples() {
+    fn the_level_rides_in_the_depth_inside_the_clip_volume() {
+        for level in 0..VSM_MAX_LEVELS {
+            let depth = level_depth(level);
+            assert!(depth > 0.0 && depth < 1.0);
+            // Interpolation may move a constant depth by a few ulps.
+            for nudge in [-1e-5, 0.0, 1e-5] {
+                assert_eq!(level_from_depth(depth + nudge), level);
+            }
+        }
+    }
+
+    /// `mesh_preprocess.wesl`'s `vsm_pack_slot`.
+    fn pack_slot(level: u32, rect: [u32; 4]) -> [u32; 2] {
+        [
+            level | (rect[0] << 4) | (rect[2] << 18),
+            rect[1] | (rect[3] << 16),
+        ]
+    }
+
+    /// `raster.wesl`'s `select_instance`.
+    fn unpack_slot(slot: [u32; 2], level_count: u32) -> (u32, [u32; 4]) {
+        (
+            (slot[0] & 15).min(level_count - 1),
+            [
+                (slot[0] >> 4) & 0x3fff,
+                slot[1] & 0xffff,
+                slot[0] >> 18,
+                slot[1] >> 16,
+            ],
+        )
+    }
+
+    #[test]
+    fn a_slot_keeps_its_level_and_pages() {
+        let pages = VirtualShadowMap::default().pages_per_side();
+        for (level, rect) in [
+            (0, [0, 0, 0, 0]),
+            (15, [0, 0, pages - 1, pages - 1]),
+            (7, [3, pages - 2, 9, pages - 1]),
+            (12, [16383, 65535, 16383, 65535]),
+        ] {
+            assert_eq!(unpack_slot(pack_slot(level, rect), 16), (level, rect));
+        }
+    }
+
+    /// `raster.wesl`'s `clip_distances`, from a level's clip position.
+    fn clip_distances(clip: Vec2, size: u32, pages: [u32; 4]) -> [f32; 4] {
+        let texel = Vec2::new(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5) * size as f32;
+        let page = VSM_PAGE_SIZE as f32;
+        let lo = Vec2::new(pages[0] as f32, pages[1] as f32) * page;
+        let hi = Vec2::new(pages[2] as f32 + 1.0, pages[3] as f32 + 1.0) * page;
+        [
+            texel.x - lo.x,
+            hi.x - texel.x,
+            texel.y - lo.y,
+            hi.y - texel.y,
+        ]
+    }
+
+    #[test]
+    fn a_draw_is_clipped_to_the_texels_of_its_pages() {
+        let settings = VirtualShadowMap::default();
+        let camera = Vec3::new(-3.0, 1.0, 2.0);
+        let map = VirtualShadowClipmap::new(&settings, Mat4::IDENTITY, camera, None);
+        let size = map.virtual_size;
+        let page = VSM_PAGE_SIZE;
+        let pages = [3, 10, 4, 12];
+        let level = &map.levels[5];
+        let clip_from_light = level.clip_from_light(size);
+        // The clip position of the centre of a virtual texel.
+        let clip_at = |texel: (u32, u32)| {
+            let xy = level.origin()
+                + (Vec2::new(texel.0 as f32, texel.1 as f32) + 0.5) * level.texel_size;
+            (clip_from_light * xy.extend(camera.z).extend(1.0))
+                .truncate()
+                .truncate()
+        };
+        let inside = |texel| {
+            clip_distances(clip_at(texel), size, pages)
+                .iter()
+                .all(|d| *d > 0.0)
+        };
+        // The first and last texels of the rectangle are drawn, their neighbours outside are not.
+        assert!(inside((3 * page, 10 * page)));
+        assert!(inside((5 * page - 1, 13 * page - 1)));
+        assert!(!inside((3 * page - 1, 10 * page)));
+        assert!(!inside((3 * page, 10 * page - 1)));
+        assert!(!inside((5 * page, 11 * page)));
+        assert!(!inside((4 * page, 13 * page)));
+    }
+
+    #[test]
+    fn a_level_writes_the_texel_the_level_samples() {
         let settings = VirtualShadowMap::default();
         let camera = Vec3::new(10.3, -4.2, 7.0);
         let map = VirtualShadowClipmap::new(&settings, Mat4::IDENTITY, camera, None);
@@ -463,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn a_level_view_keeps_the_orientation_of_cascades() {
+    fn a_level_keeps_the_orientation_of_cascades() {
         let map = VirtualShadowClipmap::new(
             &VirtualShadowMap::default(),
             Mat4::IDENTITY,
@@ -471,8 +575,8 @@ mod tests {
             None,
         );
         let view = level_view_clip_from_light(&map, 2);
-        // Cascades scale light-space x, y and z by positive factors (larger depth nearer the
-        // light): triangles keep their winding, so the same faces are culled.
-        assert!(view.x_axis.x > 0.0 && view.y_axis.y > 0.0 && view.z_axis.z > 0.0);
+        // Cascades scale light-space x and y by positive factors: triangles keep their winding, so
+        // the same faces are culled.
+        assert!(view.x_axis.x > 0.0 && view.y_axis.y > 0.0);
     }
 }

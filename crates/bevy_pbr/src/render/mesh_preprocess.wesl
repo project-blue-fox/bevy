@@ -130,17 +130,20 @@ struct Immediates {
 var<immediate> immediates: Immediates;
 
 @if(VIRTUAL_SHADOW_MAP) {
-/// The clipmap level the view renders.
 struct VirtualShadowImmediates {
-    level: u32,
+    /// The output slots batching reserved per instance (`ViewOutputReplication`): the most levels
+    /// an instance may be drawn into.
+    max_draws: u32,
 }
 var<immediate> virtual_shadow_immediates: VirtualShadowImmediates;
 
 @group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
 /// Per level, every mip of the pages rendered this frame.
 @group(1) @binding(1) var<storage> vsm_render_mask: array<u32>;
-/// Statistics: instances tested, instances drawn.
+/// Statistics: instances tested, (instance, level) draws, draws dropped for lack of slots.
 @group(1) @binding(2) var<storage, read_write> vsm_stats: array<atomic<u32>, 4>;
+/// The clipmap level and page rectangle of every output slot (`virtual_shadows/raster.wesl`).
+@group(1) @binding(3) var<storage, read_write> vsm_instance_levels: array<vec2<u32>>;
 }
 
 /// Whether any page of `level_index` in the region-relative page rectangle `lo..=hi` is rendered this
@@ -166,35 +169,77 @@ fn vsm_rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool
     return false;
 }
 
-/// Whether the light-space footprint of a box (center `aabb_center`, half extents
-/// `aabb_half_extents`, local space placed by `world_from_local`) touches a page of the view's level
-/// that is rendered this frame. A caster shades what lies below it along the light, so only its
-/// light-space x and y matter.
+/// The light-space x and y bounds (`min.xy`, `max.xy`) of a box (center `aabb_center`, half extents
+/// `aabb_half_extents`, local space placed by `world_from_local`). A caster shades what lies below it
+/// along the light, so only its light-space x and y matter.
 @if(VIRTUAL_SHADOW_MAP)
-fn vsm_instance_needs_render(
+fn vsm_light_footprint(
     world_from_local: mat4x4<f32>,
     aabb_center: vec3<f32>,
     aabb_half_extents: vec3<f32>,
-) -> bool {
-    let level_index = virtual_shadow_immediates.level;
-    let level = vsm.levels[level_index];
+) -> vec4<f32> {
     let light_from_local = vsm.light_from_world * world_from_local;
     let center = (light_from_local * vec4(aabb_center, 1.0)).xy;
     let half = (abs(light_from_local[0].xyz) * aabb_half_extents.x
         + abs(light_from_local[1].xyz) * aabb_half_extents.y
         + abs(light_from_local[2].xyz) * aabb_half_extents.z).xy;
+    return vec4(center - half, center + half);
+}
+
+/// The pages of level `level_index` a draw of the light-space footprint `footprint`
+/// (`vsm_light_footprint`) must cover this frame: the bounding rectangle (region-relative pages,
+/// `min.xy`, `max.xy` inclusive) of the pages rendered this frame under the footprint, found on the
+/// coarsest render mask mip where the footprint spans at most 8 cells. `max < min` when no page under
+/// it is rendered.
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_footprint_render_rect(level_index: u32, footprint: vec4<f32>) -> vec4<u32> {
+    let none = vec4(1u, 1u, 0u, 0u);
+    let level = vsm.levels[level_index];
     let page_size = level.texel_size * f32(PAGE_SIZE);
-    let lo = vec2<i32>(floor((center - half) / page_size)) - level.origin_page;
-    let hi = vec2<i32>(floor((center + half) / page_size)) - level.origin_page;
+    let first = vec2<i32>(floor(footprint.xy / page_size)) - level.origin_page;
+    let last_page = vec2<i32>(floor(footprint.zw / page_size)) - level.origin_page;
     let last = i32(vsm.pages_per_side) - 1;
-    if any(hi < vec2(0)) || any(lo > vec2(last)) {
-        return false;
+    if any(last_page < vec2(0)) || any(first > vec2(last)) {
+        return none;
     }
-    return vsm_rect_needs_render(
-        level_index,
-        vec2<u32>(clamp(lo, vec2(0), vec2(last))),
-        vec2<u32>(clamp(hi, vec2(0), vec2(last))),
-    );
+    let lo = vec2<u32>(clamp(first, vec2(0), vec2(last)));
+    let hi = vec2<u32>(clamp(last_page, vec2(0), vec2(last)));
+    // Most footprints are over no page to render: a look at a few cells first.
+    if !vsm_rect_needs_render(level_index, lo, hi) {
+        return none;
+    }
+    let n = vsm.pages_per_side;
+    var mip = 0u;
+    while any(((hi - lo) >> vec2(mip)) > vec2(7u)) {
+        mip += 1u;
+    }
+    let a = lo >> vec2(mip);
+    let b = hi >> vec2(mip);
+    let size = n >> mip;
+    let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
+    var cells_min = vec2(0xffffffffu);
+    var cells_max = vec2(0u);
+    for (var y = a.y; y <= b.y; y += 1u) {
+        for (var x = a.x; x <= b.x; x += 1u) {
+            if vsm_render_mask[base + y * size + x] != 0u {
+                cells_min = min(cells_min, vec2(x, y));
+                cells_max = max(cells_max, vec2(x, y));
+            }
+        }
+    }
+    if any(cells_min > cells_max) {
+        return none;
+    }
+    let rect_min = max(cells_min << vec2(mip), lo);
+    let rect_max = min(((cells_max + 1u) << vec2(mip)) - 1u, hi);
+    return vec4(rect_min, rect_max);
+}
+
+/// A slot of `vsm_instance_levels`: the level and the page rectangle (`raster.wesl`'s
+/// `select_instance` unpacks it).
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_pack_slot(level: u32, rect: vec4<u32>) -> vec2<u32> {
+    return vec2(level | (rect.x << 4u) | (rect.z << 18u), rect.y | (rect.w << 16u));
 }
 
 @if(FRUSTUM_CULLING)
@@ -304,20 +349,6 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             return;
         }
     }
-}
-
-    // A clipmap level of a virtual shadow map draws only the instances over its pages to render.
-@if(VIRTUAL_SHADOW_MAP) {
-    atomicAdd(&vsm_stats[0], 1u);
-    if ((current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
-        if (!vsm_instance_needs_render(
-                world_from_local,
-                mesh_culling_data[input_index].aabb_center.xyz,
-                mesh_culling_data[input_index].aabb_half_extents.xyz)) {
-            return;
-        }
-    }
-    atomicAdd(&vsm_stats[1], 1u);
 }
 
     // See whether the `MeshInputUniform` was updated on this frame. If it
@@ -444,6 +475,68 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         vec4<f32>(local_from_world_transpose[1].yz, local_from_world_transpose[2].xy));
     let local_from_world_transpose_b = local_from_world_transpose[2].z;
 
+    // A virtual shadow map draws the instance once per clipmap level that renders a page under it,
+    // each copy in its own output slot with its level beside it (`virtual_shadows/raster.wesl`).
+@if(VIRTUAL_SHADOW_MAP) {
+    atomicAdd(&vsm_stats[0], 1u);
+    let cull_levels =
+        (current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u;
+    let footprint = vsm_light_footprint(
+        world_from_local,
+        mesh_culling_data[input_index].aabb_center.xyz,
+        mesh_culling_data[input_index].aabb_half_extents.xyz);
+    // The levels to draw into, at most `max_draws` (the slots batching reserved per instance), and
+    // the pages each draw covers.
+    var rects: array<vec4<u32>, 16>;
+    var levels = 0u;
+    var draws = 0u;
+    let full = vec4(0u, 0u, vsm.pages_per_side - 1u, vsm.pages_per_side - 1u);
+    for (var level = 0u; level < vsm.level_count; level += 1u) {
+        var rect = full;
+        if (cull_levels) {
+            rect = vsm_footprint_render_rect(level, footprint);
+            if any(rect.zw < rect.xy) {
+                continue;
+            }
+        }
+        if (draws == virtual_shadow_immediates.max_draws) {
+            atomicAdd(&vsm_stats[2], 1u);
+            break;
+        }
+        rects[level] = rect;
+        levels |= 1u << level;
+        draws += 1u;
+    }
+    if (draws == 0u) {
+        return;
+    }
+    var vsm_output_index =
+        indirect_parameters_metadata[indirect_parameters_index].base_output_index + atomicAdd(
+            &indirect_parameters_metadata[indirect_parameters_index].early_instance_count,
+            draws
+        );
+    while (levels != 0u) {
+        let level = firstTrailingBit(levels);
+        levels &= levels - 1u;
+        write_output(
+            vsm_output_index,
+            input_index,
+            world_from_local_affine_transpose,
+            previous_world_from_local_affine_transpose,
+            local_from_world_transpose_a,
+            local_from_world_transpose_b
+        );
+        if (vsm_output_index < arrayLength(&vsm_instance_levels)) {
+            vsm_instance_levels[vsm_output_index] = vsm_pack_slot(level, rects[level]);
+        } else {
+            // No level for the slot: collapse the copy to a point, it draws nothing.
+            output[vsm_output_index].world_from_local = mat3x4<f32>();
+            atomicAdd(&vsm_stats[2], 1u);
+        }
+        vsm_output_index += 1u;
+    }
+    atomicAdd(&vsm_stats[1], draws);
+} @else {
     // Figure out the output index. In indirect mode, this involves bumping the
     // instance index in the indirect parameters metadata, which
     // `build_indirect_params.wesl` will use to generate the actual indirect
@@ -466,7 +559,26 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         indirect_parameters_metadata[indirect_parameters_index].base_output_index +
         batch_output_index;
 
-    // Write the output.
+    write_output(
+        mesh_output_index,
+        input_index,
+        world_from_local_affine_transpose,
+        previous_world_from_local_affine_transpose,
+        local_from_world_transpose_a,
+        local_from_world_transpose_b
+    );
+}
+}
+
+/// Writes the output `Mesh` of the input `input_index` at `mesh_output_index`.
+fn write_output(
+    mesh_output_index: u32,
+    input_index: u32,
+    world_from_local_affine_transpose: mat3x4<f32>,
+    previous_world_from_local_affine_transpose: mat3x4<f32>,
+    local_from_world_transpose_a: mat2x4<f32>,
+    local_from_world_transpose_b: f32,
+) {
     output[mesh_output_index].world_from_local = world_from_local_affine_transpose;
     output[mesh_output_index].previous_world_from_local =
         previous_world_from_local_affine_transpose;

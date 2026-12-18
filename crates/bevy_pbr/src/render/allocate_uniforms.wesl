@@ -46,8 +46,14 @@ struct UniformAllocationMetadata {
     /// The index of the first `MeshUniform` slot for this batch set.
     first_output_mesh_uniform_index: u32,
 
+    /// The `MeshUniform` slots each instance reserves (`ViewOutputReplication`; 1 for most views).
+    output_replication: u32,
+
     /// Padding.
-    pad: array<vec4<f32>, 15u>,
+    pad_a: u32,
+    pad_b: u32,
+    pad_c: u32,
+    pad: array<vec4<u32>, 14u>,
 };
 
 /// The number of threads in a workgroup.
@@ -105,7 +111,7 @@ fn allocate_local_scan(
 
     // We're doing an inclusive sum, so put the instance count in the *next* bin.
     if (global_id.x < block_end && local_id.x < WORKGROUP_SIZE - 1u) {
-        output_offsets[local_id.x + 1] = bin_metadata[global_id.x].instance_count;
+        output_offsets[local_id.x + 1] = bin_slots(global_id.x);
     }
     workgroupBarrier();
 
@@ -138,7 +144,7 @@ fn allocate_local_scan(
     if (local_id.x == WORKGROUP_SIZE - 1u) {
         var chunk_total = output_offsets[WORKGROUP_SIZE - 1u];
         if (global_id.x < block_end) {
-            chunk_total += bin_metadata[global_id.x].instance_count;
+            chunk_total += bin_slots(global_id.x);
         }
         fan_buffer[group_id.x] = chunk_total;
     }
@@ -207,6 +213,11 @@ fn allocate_fan(
         allocate_uniforms_metadata.first_indirect_parameters_index +
         bin_metadata[id].indirect_parameters_offset;
     indirect_parameters_metadata[indirect_parameters_offset].base_output_index += fan_value;
+}
+
+/// The `MeshUniform` slots bin `bin` reserves: its instances times the view's output replication.
+fn bin_slots(bin: u32) -> u32 {
+    return bin_metadata[bin].instance_count * max(allocate_uniforms_metadata.output_replication, 1u);
 }
 
 /// Calculates a running exclusive sum.

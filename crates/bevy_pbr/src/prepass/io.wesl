@@ -1,3 +1,9 @@
+// A virtual shadow map's vertex shaders clip each draw to the pages it covers
+// (`virtual_shadows/raster.wesl`). Vertex stage only: the fragment stage's `VertexOutput` has no
+// clip distances.
+@if(VSM_CLIP_DISTANCES)
+enable clip_distances;
+
 // Most of these attributes are not used in the default prepass fragment shader, but they are still needed so we can
 // pass them to custom prepass shaders like pbr_prepass.wesl.
 struct UncompressedVertex {
@@ -134,6 +140,9 @@ struct VertexOutput {
 
     @if(VISIBILITY_RANGE_DITHER)
     @location(9) @interpolate(flat) visibility_range_dither: i32,
+
+    @if(VSM_CLIP_DISTANCES)
+    @builtin(clip_distances) clip_distances: array<f32, 4>,
 }
 
 @if(PREPASS_FRAGMENT)

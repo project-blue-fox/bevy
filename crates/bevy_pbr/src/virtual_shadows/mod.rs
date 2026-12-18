@@ -51,11 +51,11 @@ use bevy_utils::default;
 mod model;
 mod standard;
 
+pub(crate) use standard::VIRTUAL_SHADOW_TARGET_FORMAT;
 pub use standard::{
-    prepare_virtual_shadow_standard_resources, update_virtual_shadow_level_views,
-    virtual_shadow_cull_layout, virtual_shadow_level_layout, virtual_shadow_standard_raster,
-    VirtualShadowClipmaps, VirtualShadowLevelBindGroup, VirtualShadowLevelView,
-    VirtualShadowStandardResources,
+    prepare_virtual_shadow_standard_resources, virtual_shadow_cull_layout,
+    virtual_shadow_raster_layout, virtual_shadow_standard_raster, VirtualShadowInstanceLevels,
+    VirtualShadowStandardBindGroup, VirtualShadowStandardResources, VirtualShadowStandardView,
 };
 
 /// Adds virtual shadow maps for directional lights with [`VirtualShadowMap`].
@@ -78,7 +78,7 @@ impl Plugin for VirtualShadowMapPlugin {
         render_app
             .insert_resource(stats)
             .init_resource::<VirtualShadowCasterBoxes>()
-            .init_resource::<VirtualShadowClipmaps>()
+            .init_resource::<VirtualShadowInstanceLevels>()
             .add_systems(RenderStartup, init_virtual_shadow_pipelines)
             .add_systems(ExtractSchedule, extract_virtual_shadow_views)
             .add_systems(
@@ -87,10 +87,6 @@ impl Plugin for VirtualShadowMapPlugin {
                     prepare_virtual_shadow_maps
                         .in_set(RenderSystems::PrepareResources)
                         .in_set(VirtualShadowSystems::Prepare),
-                    update_virtual_shadow_level_views
-                        .in_set(RenderSystems::PrepareResources)
-                        .after(VirtualShadowSystems::Prepare)
-                        .before(bevy_render::view::prepare_view_uniforms),
                     prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     prepare_virtual_shadow_standard_resources
                         .in_set(RenderSystems::PrepareBindGroups),
@@ -155,11 +151,14 @@ pub struct VirtualShadowMapFrameStats {
     pub allocated: u32,
     /// Physical pages in the pool.
     pub pool_pages: u32,
-    /// Standard-mesh instances the clipmap levels tested against their pages to render (an instance
-    /// counts once per level it is visible to on the CPU).
+    /// Standard-mesh instances tested against the levels' pages to render (those visible to the
+    /// map's view on the CPU and in its culling volume).
     pub standard_instances_tested: u32,
-    /// Standard-mesh instances drawn into a level: over a page to render.
+    /// Standard-mesh draws: an instance counts once per level it is drawn into (over a page to
+    /// render).
     pub standard_instances_drawn: u32,
+    /// Standard-mesh draws dropped for lack of output slots (the map is then rendered again).
+    pub standard_draws_dropped: u32,
 }
 
 /// Page statistics of the camera's virtual shadow map, shared between the main and the render world.
@@ -514,11 +513,8 @@ struct VirtualShadowGpu {
     /// Indirect arguments copied out of `alloc`: a buffer bound for writing cannot be read as
     /// indirect arguments in the same dispatch.
     indirect: Buffer,
-    /// Counters of the standard-mesh preprocessing of the level views, cleared every frame.
+    /// Counters of the standard-mesh preprocessing, cleared every frame.
     standard_stats: Buffer,
-    /// The index of every level, [`standard::LEVEL_INDEX_STRIDE`] bytes apart: a level view binds its
-    /// own.
-    level_indices: Buffer,
     stats_state: Arc<AtomicU8>,
 }
 
@@ -628,17 +624,6 @@ impl VirtualShadowGpu {
                 STANDARD_STATS_SIZE,
                 BufferUsages::COPY_SRC,
             ),
-            level_indices: device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("virtual_shadow_level_indices"),
-                contents: &(0..VSM_MAX_LEVELS)
-                    .flat_map(|level| {
-                        let mut bytes = [0u8; standard::LEVEL_INDEX_STRIDE as usize];
-                        bytes[..4].copy_from_slice(&level.to_le_bytes());
-                        bytes
-                    })
-                    .collect::<Vec<u8>>(),
-                usage: BufferUsages::UNIFORM,
-            }),
             stats_state: Arc::new(AtomicU8::new(STATS_IDLE)),
         }
     }
@@ -704,7 +689,6 @@ fn prepare_virtual_shadow_maps(
     queue: Res<RenderQueue>,
     boxes: Res<VirtualShadowCasterBoxes>,
     stats: Res<VirtualShadowMapStats>,
-    mut clipmaps: ResMut<VirtualShadowClipmaps>,
     mut views: Query<(
         Entity,
         &ViewVirtualShadowMap,
@@ -713,7 +697,6 @@ fn prepare_virtual_shadow_maps(
         Option<&mut VirtualShadowMapState>,
     )>,
 ) {
-    clipmaps.0.clear();
     for (entity, view, extracted_view, resolution_override, state) in &mut views {
         let settings = &view.settings;
         let is_fresh = !matches!(&state, Some(state) if state.settings == *settings);
@@ -755,10 +738,14 @@ fn prepare_virtual_shadow_maps(
                 bevy_log::debug!(
                     "virtual shadow pages: requested {} cached {} rendered {} allocated {} overflow {}; \
                      meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {}) dropped {}; \
-                     standard: instances tested {} drawn {}",
+                     standard: instances tested {} drawn {} dropped {}",
                     w[25], w[26], w[1], w[0], w[2], r[20], r[21], r[22], r[13], r[17], r[3],
-                    standard[0], standard[1]
+                    standard[0], standard[1], standard[2]
                 );
+                // Draws without an output slot left their pages without those casters.
+                if standard[2] > 0 {
+                    state.mark_incomplete();
+                }
                 stats.set(VirtualShadowMapFrameStats {
                     allocated: w[0],
                     rendered: w[1],
@@ -768,6 +755,7 @@ fn prepare_virtual_shadow_maps(
                     pool_pages: settings.pool_pages,
                     standard_instances_tested: standard[0],
                     standard_instances_drawn: standard[1],
+                    standard_draws_dropped: standard[2],
                 });
             }
         }
@@ -875,7 +863,6 @@ fn prepare_virtual_shadow_maps(
         } else {
             rects.len() as u32
         };
-        clipmaps.0.insert(entity, clipmap.clone());
         state.clipmap = Some(clipmap);
         state.light_from_world = view.light_from_world;
         state.frame = state.frame.wrapping_add(1).max(1);

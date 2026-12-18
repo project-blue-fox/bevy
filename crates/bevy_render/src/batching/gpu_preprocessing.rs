@@ -5,6 +5,7 @@ use core::{
     any::TypeId,
     marker::PhantomData,
     mem,
+    num::NonZero,
     ops::Range,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -12,6 +13,7 @@ use core::{
 use bevy_app::{App, Plugin};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
+    component::Component,
     prelude::Entity,
     query::{Has, With},
     resource::Resource,
@@ -779,6 +781,16 @@ impl PreprocessWorkItemBuffers {
     }
 }
 
+/// A view whose mesh preprocessing may emit each mesh instance up to this many
+/// times, every copy with its own output `MeshUniform` (for example one per
+/// clipmap level of a virtual shadow map, all drawn by one view).
+///
+/// Batching reserves this many output slots per mesh instance of the view, so
+/// a batch of `n` instances may draw up to `n * replication` instances. Only
+/// views with indirect drawing honor it.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct ViewOutputReplication(pub NonZero<u32>);
+
 /// One invocation of the preprocessing shader: i.e. one mesh instance in a
 /// view.
 #[derive(Clone, Copy, Default, Pod, Zeroable, ShaderType)]
@@ -1122,8 +1134,12 @@ pub struct GpuUniformAllocationMetadata {
     /// The index of the first `MeshUniform` slot for this batch set.
     pub first_output_mesh_uniform_index: u32,
 
+    /// The output slots each mesh instance reserves (see
+    /// [`ViewOutputReplication`]); 1 for most views.
+    pub output_replication: u32,
+
     /// Padding.
-    pub pad: [u32; 60],
+    pub pad: [u32; 59],
 }
 
 /// CPU-side information needed to construct the bind groups and issue the
@@ -2085,6 +2101,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
             &ExtractedView,
             Has<NoIndirectDrawing>,
             Has<OcclusionCulling>,
+            Option<&ViewOutputReplication>,
         ),
         With<ExtractedView>,
     >,
@@ -2123,9 +2140,14 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
 
     // Prepare unbatchables and batchables.
 
-    for (extracted_view, no_indirect_drawing, gpu_occlusion_culling) in &mut views {
+    for (extracted_view, no_indirect_drawing, gpu_occlusion_culling, replication) in &mut views {
         let Some(phase) = binned_render_phases.get_mut(&extracted_view.retained_view_entity) else {
             continue;
+        };
+        // Output slots per mesh instance (only indirect drawing can use more than one).
+        let replication = match replication {
+            Some(replication) if !no_indirect_drawing => replication.0.get() as usize,
+            _ => 1,
         };
 
         // Create the work item buffer if necessary; otherwise, just mark it as
@@ -2171,7 +2193,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
                 else {
                     continue;
                 };
-                let output_index = data_buffer.add() as u32;
+                let output_index = data_buffer.add_multiple(replication) as u32;
 
                 if let Some(ref mut indirect_parameters_index) = indirect_parameters_offset {
                     // We're in indirect mode, so add an indirect parameters
@@ -2228,7 +2250,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
         for (key, bin) in &phase.batchable_meshes {
             let mut batch: Option<BinnedRenderPhaseBatch> = None;
             for (&main_entity, &input_index) in bin.entities() {
-                let output_index = data_buffer.add() as u32;
+                let output_index = data_buffer.add_multiple(replication) as u32;
 
                 match batch {
                     Some(ref mut batch) => {
@@ -2360,7 +2382,11 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
 
     // Prepare multidrawables.
 
-    for (extracted_view, _, _) in &mut views {
+    for (extracted_view, no_indirect_drawing, _, replication) in &mut views {
+        let replication = match replication {
+            Some(replication) if !no_indirect_drawing => replication.0.get(),
+            _ => 1,
+        };
         // We should have created the work item buffer for the view in the loop
         // above.
         let (Some(phase), Some(work_item_buffer)) = (
@@ -2409,6 +2435,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
             if batch_set_key.indexed() {
                 indexed_preparer.prepare_multidrawable_binned_batch_set(
                     bins,
+                    replication,
                     data_buffer,
                     indexed_work_item_buffer,
                     &mut phase_indirect_parameters_buffers.buffers.indexed,
@@ -2417,6 +2444,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
             } else {
                 non_indexed_preparer.prepare_multidrawable_binned_batch_set(
                     bins,
+                    replication,
                     data_buffer,
                     non_indexed_work_item_buffer,
                     &mut phase_indirect_parameters_buffers.buffers.non_indexed,
@@ -2497,6 +2525,7 @@ where
     fn prepare_multidrawable_binned_batch_set<IP>(
         &mut self,
         batch_set: &RenderMultidrawableBatchSet<BPI>,
+        replication: u32,
         data_buffer: &mut UninitBufferVec<GFBD::BufferData>,
         work_item_buffer: &mut PartialBufferVec<PreprocessWorkItem>,
         mesh_class_buffers: &mut MeshClassIndirectParametersBuffers<IP>,
@@ -2538,8 +2567,10 @@ where
 
         // Next, reserve space for the mesh uniforms and work items that this
         // batch set will need.
-        let first_output_mesh_uniform_index =
-            data_buffer.add_multiple(batch_set.instance_count as usize) as u32;
+        // `replication` slots per instance (see `ViewOutputReplication`).
+        let first_output_mesh_uniform_index = data_buffer
+            .add_multiple(batch_set.instance_count as usize * replication as usize)
+            as u32;
         work_item_buffer.push_multiple_uninit(batch_set.instance_count as usize);
         self.work_item_count += batch_set.instance_count as usize;
 
@@ -2838,7 +2869,7 @@ pub fn write_batched_instance_buffers<GFBD>(
 /// The bin data consists of the IDs of the mesh instances, as well as the
 /// metadata needed for the `unpack_bins` shader to unpack them.
 pub fn write_binned_instance_buffers<BPI, GFBD>(
-    mut views: Query<&ExtractedView>,
+    mut views: Query<(&ExtractedView, Option<&ViewOutputReplication>)>,
     mut view_binned_render_phases: ResMut<ViewBinnedRenderPhases<BPI>>,
     bin_unpacking_buffers: ResMut<SceneUnpackingBuffers>,
     render_device: Res<RenderDevice>,
@@ -2855,8 +2886,10 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
     // delete buffers corresponding to views that went away.
     let mut all_seen_view_entities = HashSet::new();
 
-    for extracted_view in &mut views {
+    for (extracted_view, replication) in &mut views {
         all_seen_view_entities.insert(extracted_view.retained_view_entity);
+        // Multidrawn batch sets are drawn indirectly: every instance reserves its output slots.
+        let output_replication = replication.map_or(1, |replication| replication.0.get());
 
         let Some(view_binned_render_phase) =
             view_binned_render_phases.get_mut(&extracted_view.retained_view_entity)
@@ -3010,6 +3043,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                         .first_indirect_parameters_index,
                     first_output_mesh_uniform_index: scene_unpacking_metadata
                         .first_output_mesh_uniform_index,
+                    output_replication,
                     pad: [0; _],
                 });
 

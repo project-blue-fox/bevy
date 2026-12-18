@@ -98,10 +98,11 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     out.unclipped_depth = out.position.z;
     out.position.z = min(out.position.z, 1.0); // Clamp depth to avoid clipping
 }
-    // A virtual shadow map level clips nothing along the light: the fragment shader writes the
-    // depth of the world position, clamped to the level's range.
-@if(VIRTUAL_SHADOW_MAP_PASS)
-    out.position.z = clamp(out.position.z, 0.0, 1.0);
+    // A virtual shadow map clips nothing along the light: `position_world_to_clip` puts the clipmap
+    // level in z, the fragment shader writes the depth of the world position. The draw is clipped to
+    // the pages it covers.
+@if(VSM_CLIP_DISTANCES)
+    out.clip_distances = raster::clip_distances(out.world_position.xyz);
 
 @if(VERTEX_UVS_A)
     out.uv = vertex.uv;
@@ -216,8 +217,9 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     return out;
 }
 
-/// A clipmap level of a virtual shadow map: writes the fragment's depth into the level's page.
-@if(VIRTUAL_SHADOW_MAP_PASS)
+/// A clipmap level of a virtual shadow map: writes the fragment's depth into the level's page. (Not
+/// in the vertex stage's module when that has clip distances: a fragment input cannot.)
+@if(VIRTUAL_SHADOW_MAP_PASS && !VSM_CLIP_DISTANCES)
 @fragment
 fn fragment_virtual_shadow(in: VertexOutput) {
     raster::write_depth(in.position, in.world_position.xyz);

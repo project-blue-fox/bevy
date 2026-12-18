@@ -37,7 +37,7 @@ use bevy_mesh::{Mesh3d, MeshVertexBufferLayoutRef};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
 use bevy_render::batching::gpu_preprocessing::{
-    BuildIndirectParametersMetadata, IndirectParametersBuffers,
+    BuildIndirectParametersMetadata, IndirectParametersBuffers, ViewOutputReplication,
 };
 use bevy_render::camera::{DirtySpecializations, PendingQueues};
 use bevy_render::diagnostic::RecordDiagnostics;
@@ -70,7 +70,7 @@ use bevy_render::{
 use bevy_shape::{HalfSpace, ViewFrustum};
 use bevy_transform::{components::GlobalTransform, prelude::Transform};
 use bevy_utils::default;
-use core::{any::TypeId, hash::Hash, mem, ops::Range};
+use core::{any::TypeId, hash::Hash, mem, num::NonZero, ops::Range};
 use decal::clustered::RenderClusteredDecals;
 #[cfg(feature = "trace")]
 use tracing::info_span;
@@ -807,7 +807,7 @@ pub fn extract_lights(
             for (main_auxiliary_entity, visible_mesh_entities_list) in
                 visible_entities.entities.iter()
             {
-                // The cascades, then the clipmap levels of a virtual shadow map (see `Cascades`).
+                // The cascades, then the culling volume of a virtual shadow map (see `Cascades`).
                 for subview_index in 0..(visible_mesh_entities_list.len() as u32) {
                     let retained_view_entity = RetainedViewEntity {
                         main_entity: MainEntity::from(main_entity),
@@ -1985,85 +1985,87 @@ pub fn prepare_lights(
                 continue;
             }
 
-            // A light with a virtual shadow map in this view draws no cascades for it, but one
-            // view per clipmap level for its standard meshes (`virtual_shadows::standard`).
+            // A light with a virtual shadow map in this view draws no cascades for it, but one view
+            // for the standard meshes of all its clipmap levels (`virtual_shadows::standard`).
             if gpu_light.flags & DirectionalLightFlags::VIRTUAL_SHADOW_MAP.bits() != 0 {
                 let light_view_entities = light_view_entities.entry(entity).or_default();
+                // The culling volume of the levels follows the cascades (see `Cascades`).
                 let first = light.cascade_shadow_config.bounds.len();
-                let levels = light
+                let volume = light
                     .cascades
                     .get(&entity)
                     .unwrap()
-                    .iter()
-                    .zip(light.frusta.get(&entity).unwrap())
-                    .skip(first)
-                    .collect::<Vec<_>>();
-                if light_view_entities.len() != levels.len() {
+                    .get(first)
+                    .zip(light.frusta.get(&entity).unwrap().get(first));
+                let wanted = usize::from(volume.is_some());
+                if light_view_entities.len() != wanted {
                     let entities = mem::take(light_view_entities);
                     despawn_entities(&mut commands, entities);
-                    light_view_entities
-                        .extend((0..levels.len()).map(|_| commands.spawn_empty().id()));
+                    light_view_entities.extend((0..wanted).map(|_| commands.spawn_empty().id()));
                 }
-                let virtual_size = virtual_shadow_map.map_or(1, |vsm| vsm.settings.virtual_size);
-                for (level_index, ((cascade, frustum), view_light_entity)) in levels
-                    .into_iter()
-                    .zip(light_view_entities.iter().copied())
-                    .enumerate()
-                {
-                    let retained_view_entity = RetainedViewEntity::new(
-                        *light_main_entity,
-                        Some(camera_main_entity.into()),
-                        (first + level_index) as u32,
-                    );
-                    let mut frustum = *frustum;
-                    frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX] = HalfSpace::new(
-                        frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX]
-                            .normal()
-                            .extend(f32::INFINITY),
-                    );
-                    // The matrices are the level's culling volume until
-                    // `virtual_shadows::standard` sets the level's own (`VirtualShadowSystems::Prepare`).
-                    commands.entity(view_light_entity).insert((
-                        ExtractedView {
-                            retained_view_entity,
-                            viewport: UVec4::new(0, 0, virtual_size, virtual_size),
-                            world_from_view: GlobalTransform::from(cascade.world_from_cascade),
-                            clip_from_view: cascade.clip_from_cascade,
-                            clip_from_world: Some(cascade.clip_from_world),
-                            target_format: CORE_3D_SHADOW_MAP_FORMAT,
-                            color_grading: Default::default(),
-                            invert_culling: false,
-                        },
-                        frustum,
-                        LightEntity::Directional {
-                            light_entity: *light_entity,
-                            cascade_index: first + level_index,
-                        },
-                        (*light_render_layers).clone(),
-                        virtual_shadows::VirtualShadowLevelView {
-                            camera: entity,
-                            level_index: level_index as u32,
-                        },
-                    ));
-                    // An entity that was a cascade view before.
-                    commands.entity(view_light_entity).remove::<(
-                        ShadowView,
-                        CachedShadowView,
-                        OcclusionCulling,
-                        OcclusionCullingSubview,
-                    )>();
-                    #[cfg(feature = "meshlet")]
-                    commands
-                        .entity(view_light_entity)
-                        .insert(meshlet::NoMeshletRendering);
-                    if !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling) {
-                        commands.entity(view_light_entity).insert(NoIndirectDrawing);
-                    }
-                    view_lights.push(view_light_entity);
-                    shadow_render_phases
-                        .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
-                    live_shadow_mapping_lights.insert(retained_view_entity);
+                let (Some((cascade, frustum)), Some(settings)) =
+                    (volume, virtual_shadow_map.map(|vsm| &vsm.settings))
+                else {
+                    continue;
+                };
+                let view_light_entity = light_view_entities[0];
+                let retained_view_entity = RetainedViewEntity::new(
+                    *light_main_entity,
+                    Some(camera_main_entity.into()),
+                    first as u32,
+                );
+                // The near side is not culled (casters above the levels' depth ranges).
+                let mut frustum = *frustum;
+                frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX] = HalfSpace::new(
+                    frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX]
+                        .normal()
+                        .extend(f32::INFINITY),
+                );
+                let virtual_size = settings.virtual_size;
+                // The view's matrices are the culling volume's: the raster places each instance
+                // with its clipmap level's own (`virtual_shadows/raster.wesl`).
+                commands.entity(view_light_entity).insert((
+                    ExtractedView {
+                        retained_view_entity,
+                        viewport: UVec4::new(0, 0, virtual_size, virtual_size),
+                        world_from_view: GlobalTransform::from(cascade.world_from_cascade),
+                        clip_from_view: cascade.clip_from_cascade,
+                        clip_from_world: Some(cascade.clip_from_world),
+                        target_format: CORE_3D_SHADOW_MAP_FORMAT,
+                        color_grading: Default::default(),
+                        invert_culling: false,
+                    },
+                    frustum,
+                    LightEntity::Directional {
+                        light_entity: *light_entity,
+                        cascade_index: first,
+                    },
+                    (*light_render_layers).clone(),
+                    virtual_shadows::VirtualShadowStandardView { camera: entity },
+                    // The mesh preprocessing emits an instance once per level over a page to
+                    // render.
+                    ViewOutputReplication(
+                        NonZero::new(settings.level_count.max(1)).unwrap_or(NonZero::<u32>::MIN),
+                    ),
+                ));
+                // An entity that was a cascade view before.
+                commands.entity(view_light_entity).remove::<(
+                    ShadowView,
+                    CachedShadowView,
+                    OcclusionCulling,
+                    OcclusionCullingSubview,
+                )>();
+                #[cfg(feature = "meshlet")]
+                commands
+                    .entity(view_light_entity)
+                    .insert(meshlet::NoMeshletRendering);
+                if !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling) {
+                    commands.entity(view_light_entity).insert(NoIndirectDrawing);
                 }
+                view_lights.push(view_light_entity);
+                shadow_render_phases
+                    .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                live_shadow_mapping_lights.insert(retained_view_entity);
                 continue;
             }
 
@@ -2186,10 +2188,11 @@ pub fn prepare_lights(
                 if !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling) {
                     commands.entity(view_light_entity).insert(NoIndirectDrawing);
                 }
-                // An entity that was a virtual shadow map level view before.
+                // An entity that was a virtual shadow map view before.
                 commands.entity(view_light_entity).remove::<(
-                    virtual_shadows::VirtualShadowLevelView,
-                    virtual_shadows::VirtualShadowLevelBindGroup,
+                    virtual_shadows::VirtualShadowStandardView,
+                    virtual_shadows::VirtualShadowStandardBindGroup,
+                    ViewOutputReplication,
                 )>();
                 #[cfg(feature = "meshlet")]
                 commands
@@ -2547,13 +2550,13 @@ pub fn check_views_lights_need_specialization(
     view_light_entities: Query<(
         &LightEntity,
         &ExtractedView,
-        Has<virtual_shadows::VirtualShadowLevelView>,
+        Has<virtual_shadows::VirtualShadowStandardView>,
     )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     mut light_key_cache: ResMut<LightKeyCache>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
 ) {
-    for (light_entity, extracted_view_light, virtual_shadow_level) in &view_light_entities {
+    for (light_entity, extracted_view_light, virtual_shadow_map) in &view_light_entities {
         if !shadow_render_phases.contains_key(&extracted_view_light.retained_view_entity) {
             continue;
         }
@@ -2568,10 +2571,7 @@ pub fn check_views_lights_need_specialization(
             MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE,
             !is_directional_light,
         );
-        light_key.set(
-            MeshPipelineKey::VIRTUAL_SHADOW_MAP_PASS,
-            virtual_shadow_level,
-        );
+        light_key.set(MeshPipelineKey::VIRTUAL_SHADOW_MAP_PASS, virtual_shadow_map);
         if let Some(current_key) =
             light_key_cache.get_mut(&extracted_view_light.retained_view_entity)
         {

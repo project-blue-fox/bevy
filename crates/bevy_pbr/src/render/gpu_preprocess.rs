@@ -108,8 +108,8 @@ pub struct PreprocessPipelines {
     ///
     /// This pipeline populates indirect parameter metadata.
     pub gpu_frustum_culling_preprocess: PreprocessPipeline,
-    /// The frustum culling pipeline of the clipmap level views of a virtual shadow map: it also
-    /// culls each instance against the level's pages to render this frame
+    /// The frustum culling pipeline of the standard-mesh view of a virtual shadow map: it emits each
+    /// instance once per clipmap level with a page to render under it this frame
     /// ([`crate::virtual_shadows`]).
     pub gpu_virtual_shadow_culling_preprocess: PreprocessPipeline,
     /// The pipeline used for the first phase of occlusion culling.
@@ -291,8 +291,8 @@ bitflags! {
         ///
         /// This `#define`'s `EARLY_PHASE` in the shader.
         const EARLY_PHASE = 4;
-        /// Whether the view renders a clipmap level of a virtual shadow map: instances are also
-        /// culled against the level's pages to render.
+        /// Whether the view renders the clipmap levels of a virtual shadow map: each instance is
+        /// emitted once per level with a page to render under it.
         ///
         /// This `#define`'s `VIRTUAL_SHADOW_MAP` in the shader.
         const VIRTUAL_SHADOW_MAP = 8;
@@ -810,7 +810,7 @@ pub fn early_gpu_preprocess(
             Without<SkipGpuPreprocess>,
             // Culled against the pages the frame renders, after the page management
             // (`virtual_shadows::standard`).
-            Without<crate::virtual_shadows::VirtualShadowLevelView>,
+            Without<crate::virtual_shadows::VirtualShadowStandardView>,
         ),
     >,
     light_query: Query<&LightEntity, Without<CachedShadowView>>,

@@ -259,7 +259,7 @@ pub struct PrepassPipeline {
     pub view_layout_no_motion_vectors: BindGroupLayoutDescriptor,
     pub mesh_layouts: MeshLayouts,
     pub empty_layout: BindGroupLayoutDescriptor,
-    /// Group 1 of the views that render a clipmap level of a virtual shadow map
+    /// Group 1 of the views that render the clipmap levels of a virtual shadow map
     /// ([`MeshPipelineKey::VIRTUAL_SHADOW_MAP_PASS`]).
     pub virtual_shadow_layout: BindGroupLayoutDescriptor,
     pub default_prepass_shader: Handle<Shader>,
@@ -273,6 +273,10 @@ pub struct PrepassPipeline {
     pub metadata_use_uniform_buffers: bool,
 
     pub depth_clip_control_supported: bool,
+
+    /// Whether vertex shaders can write clip distances: a virtual shadow map's draws are then
+    /// clipped to the pages they cover (`VSM_CLIP_DISTANCES`).
+    pub clip_distances_supported: bool,
 
     /// Whether binding arrays (a.k.a. bindless textures) are usable on the
     /// current render device.
@@ -352,9 +356,12 @@ pub fn init_prepass_pipeline(
             &render_device.limits(),
         ),
         depth_clip_control_supported,
+        clip_distances_supported: render_device
+            .features()
+            .contains(WgpuFeatures::CLIP_DISTANCES),
         binding_arrays_are_usable: binding_arrays_are_usable(&render_device, &render_adapter),
         empty_layout: BindGroupLayoutDescriptor::new("prepass_empty_layout", &[]),
-        virtual_shadow_layout: crate::virtual_shadows::virtual_shadow_level_layout(),
+        virtual_shadow_layout: crate::virtual_shadows::virtual_shadow_raster_layout(),
         material_pipeline: material_pipeline.clone(),
     });
 }
@@ -414,8 +421,9 @@ impl PrepassPipeline {
         material_properties: &MaterialProperties,
     ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError> {
         let mut shader_defs = shader_defs;
-        // A clipmap level of a virtual shadow map: the fragment shader writes the depth into the
-        // level's pages with atomics (`virtual_shadows/raster.wesl`), group 1 holds the map.
+        // The clipmap levels of a virtual shadow map: the vertex shader places each instance in its
+        // level, the fragment shader writes the depth into the level's pages with atomics
+        // (`virtual_shadows/raster.wesl`), group 1 holds the map.
         let virtual_shadow_map = mesh_key.contains(MeshPipelineKey::VIRTUAL_SHADOW_MAP_PASS);
         let mut bind_group_layouts = vec![
             if mesh_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS) {
@@ -634,6 +642,14 @@ impl PrepassPipeline {
             // (though one may still be used for discarding depth buffer writes)
             targets.clear();
         }
+        if virtual_shadow_map {
+            // The pass's only attachment, never written (see `virtual_shadows::standard`).
+            targets = vec![Some(ColorTargetState {
+                format: crate::virtual_shadows::VIRTUAL_SHADOW_TARGET_FORMAT,
+                blend: None,
+                write_mask: ColorWrites::empty(),
+            })];
+        }
 
         // The fragment shader is only used when the normal prepass or motion vectors prepass
         // is enabled, the material uses alpha cutoff values and doesn't rely on the standard
@@ -686,6 +702,15 @@ impl PrepassPipeline {
         } else {
             self.default_prepass_shader.clone()
         };
+        // Bevy's vertex shader clips a virtual shadow map's draws to their pages. Only in the vertex
+        // stage's module (a fragment input cannot have clip distances), and only for Bevy's own
+        // shader: a material's shader module may hold fragment entry points too.
+        if virtual_shadow_map
+            && self.clip_distances_supported
+            && vert_shader_handle == self.default_prepass_shader
+        {
+            shader_defs.push("VSM_CLIP_DISTANCES".into());
+        }
         let descriptor = RenderPipelineDescriptor {
             vertex: VertexState {
                 shader: vert_shader_handle,
@@ -702,17 +727,13 @@ impl PrepassPipeline {
                 ..default()
             },
             // The virtual shadow map pass keeps the nearest depth with atomics in the fragment
-            // shader; its depth target is a transient attachment of the level's size. (A depth
-            // test could not reject fragments early: shaders with side effects run late depth
-            // tests on Metal, and naga's MSL backend has no forced early fragment tests.)
-            depth_stencil: Some(DepthStencilState {
+            // shader and has no depth attachment. (A depth test could not reject fragments early:
+            // shaders with side effects run late depth tests on Metal, and naga's MSL backend has
+            // no forced early fragment tests.)
+            depth_stencil: (!virtual_shadow_map).then_some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: Some(!virtual_shadow_map),
-                depth_compare: Some(if virtual_shadow_map {
-                    CompareFunction::Always
-                } else {
-                    CompareFunction::GreaterEqual
-                }),
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: StencilState {
                     front: StencilFaceState::IGNORE,
                     back: StencilFaceState::IGNORE,
@@ -1596,17 +1617,17 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassViewBindGroup<
 }
 
 /// Binds group `I` of a prepass pipeline: empty, or the virtual shadow map of a view that renders
-/// one of its clipmap levels ([`crate::virtual_shadows::VirtualShadowLevelBindGroup`]).
+/// its clipmap levels ([`crate::virtual_shadows::VirtualShadowStandardBindGroup`]).
 pub struct SetPrepassViewEmptyBindGroup<const I: usize>;
 impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassViewEmptyBindGroup<I> {
     type Param = SRes<PrepassViewBindGroup>;
-    type ViewQuery = Option<Read<crate::virtual_shadows::VirtualShadowLevelBindGroup>>;
+    type ViewQuery = Option<Read<crate::virtual_shadows::VirtualShadowStandardBindGroup>>;
     type ItemQuery = ();
 
     #[inline]
     fn render<'w>(
         _item: &P,
-        virtual_shadow: Option<&'w crate::virtual_shadows::VirtualShadowLevelBindGroup>,
+        virtual_shadow: Option<&'w crate::virtual_shadows::VirtualShadowStandardBindGroup>,
         _entity: Option<()>,
         prepass_view_bind_group: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,

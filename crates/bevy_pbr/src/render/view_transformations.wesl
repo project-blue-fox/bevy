@@ -26,6 +26,8 @@
 
 import package::render::mesh_view_bindings as view_bindings;
 import package::prepass::bindings as prepass_bindings;
+@if(VIRTUAL_SHADOW_MAP_PASS)
+import package::virtual_shadows::raster;
 
 // -----------------
 // TO WORLD --------
@@ -116,9 +118,16 @@ fn position_world_to_prev_ndc(world_pos: vec3<f32>) -> vec3<f32> {
 // -----------------
 
 /// Convert a world space position to clip space
+///
+/// In a virtual shadow map pass, the clip space of the drawn instance's clipmap level (see
+/// `virtual_shadows::raster`).
 fn position_world_to_clip(world_pos: vec3<f32>) -> vec4<f32> {
+@if(VIRTUAL_SHADOW_MAP_PASS) {
+    return raster::clip_from_world_position(world_pos);
+} @else {
     let clip_pos = view_bindings::view.clip_from_world * vec4(world_pos, 1.0);
     return clip_pos;
+}
 }
 
 /// Convert a view space position to clip space

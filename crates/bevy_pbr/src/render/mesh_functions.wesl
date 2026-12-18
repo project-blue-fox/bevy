@@ -10,9 +10,15 @@ import package::render::{
 };
 import bevy_render::maths::{affine3_to_square, mat2x4_f32_to_mat3x3_unpack};
 import bevy_render::mesh::metadata_types::MeshMetadata;
+@if(VIRTUAL_SHADOW_MAP_PASS)
+import package::virtual_shadows::raster;
 
 @if(!MESHLET_MESH_MATERIAL_PASS)
 fn get_world_from_local(instance_index: u32) -> mat4x4<f32> {
+    // A virtual shadow map draws the instance into one of its clipmap levels: `position_world_to_clip`
+    // places the vertices in that level.
+@if(VIRTUAL_SHADOW_MAP_PASS)
+    raster::select_instance(instance_index);
     return affine3_to_square(mesh[instance_index].world_from_local);
 }
 

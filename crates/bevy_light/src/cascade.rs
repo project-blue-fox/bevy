@@ -7,7 +7,7 @@ use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
 use crate::{
-    virtual_shadow::level_culling_cascades, DirectionalLight, DirectionalLightShadowMap,
+    virtual_shadow::virtual_shadow_culling_cascade, DirectionalLight, DirectionalLightShadowMap,
     ShadowCasterChanges, VirtualShadowMap,
 };
 
@@ -174,8 +174,8 @@ pub struct Cascades {
     /// Map from a view to the configuration of each of its [`Cascade`]s.
     ///
     /// For a light with a [`VirtualShadowMap`], the cascades of
-    /// [`CascadeShadowConfig::bounds`] are followed by one culling volume per clipmap level (see
-    /// [`level_culling_cascades`]).
+    /// [`CascadeShadowConfig::bounds`] are followed by the culling volume of the map's clipmap levels
+    /// (see [`virtual_shadow_culling_cascade`]).
     pub cascades: EntityHashMap<Vec<Cascade>>,
 }
 
@@ -345,12 +345,12 @@ pub fn build_directional_light_cascades(
                 .into_iter()
                 .chain(far_bounds.clone().map(|bound| overlap_factor * bound));
             let num_cascades = cascades_config.bounds.len();
-            // A light with a virtual shadow map appends one culling volume per clipmap level after
-            // its cascades (which cameras without the virtual shadow map still draw).
-            let num_levels = virtual_shadow.map_or(0, |vsm| vsm.sanitized().level_count as usize);
+            // A light with a virtual shadow map appends the culling volume of its clipmap levels
+            // after its cascades (which cameras without the virtual shadow map still draw).
+            let num_volumes = usize::from(virtual_shadow.is_some());
             let previous_cascades = previous
                 .get(&view_entity)
-                .filter(|previous| previous.len() == num_cascades + num_levels);
+                .filter(|previous| previous.len() == num_cascades + num_volumes);
             let view_cascades = near_bounds
                 .zip(far_bounds)
                 .enumerate()
@@ -407,7 +407,7 @@ pub fn build_directional_light_cascades(
                 .collect::<Vec<_>>();
             let mut view_cascades = view_cascades;
             if let Some(virtual_shadow) = virtual_shadow {
-                view_cascades.extend(level_culling_cascades(
+                view_cascades.push(virtual_shadow_culling_cascade(
                     virtual_shadow,
                     light_from_world,
                     world_from_view,
