@@ -108,6 +108,10 @@ pub struct PreprocessPipelines {
     ///
     /// This pipeline populates indirect parameter metadata.
     pub gpu_frustum_culling_preprocess: PreprocessPipeline,
+    /// The frustum culling pipeline of the clipmap level views of a virtual shadow map: it also
+    /// culls each instance against the level's pages to render this frame
+    /// ([`crate::virtual_shadows`]).
+    pub gpu_virtual_shadow_culling_preprocess: PreprocessPipeline,
     /// The pipeline used for the first phase of occlusion culling.
     ///
     /// This pipeline culls, transforms meshes, and populates indirect parameter
@@ -287,6 +291,11 @@ bitflags! {
         ///
         /// This `#define`'s `EARLY_PHASE` in the shader.
         const EARLY_PHASE = 4;
+        /// Whether the view renders a clipmap level of a virtual shadow map: instances are also
+        /// culled against the level's pages to render.
+        ///
+        /// This `#define`'s `VIRTUAL_SHADOW_MAP` in the shader.
+        const VIRTUAL_SHADOW_MAP = 8;
     }
 
     /// Specifies variants of the indirect parameter building shader.
@@ -797,7 +806,12 @@ pub fn early_gpu_preprocess(
             Has<NoIndirectDrawing>,
             Has<OcclusionCulling>,
         ),
-        Without<SkipGpuPreprocess>,
+        (
+            Without<SkipGpuPreprocess>,
+            // Culled against the pages the frame renders, after the page management
+            // (`virtual_shadows::standard`).
+            Without<crate::virtual_shadows::VirtualShadowLevelView>,
+        ),
     >,
     light_query: Query<&LightEntity, Without<CachedShadowView>>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
@@ -1466,6 +1480,12 @@ impl SpecializedComputePipeline for PreprocessPipeline {
                 shader_defs.push("LATE_PHASE".into());
             }
         }
+        let mut layout = vec![self.bind_group_layout.clone()];
+        let virtual_shadow_map = key.contains(PreprocessPipelineKey::VIRTUAL_SHADOW_MAP);
+        if virtual_shadow_map {
+            shader_defs.push("VIRTUAL_SHADOW_MAP".into());
+            layout.push(crate::virtual_shadows::virtual_shadow_cull_layout());
+        }
 
         ComputePipelineDescriptor {
             label: Some(
@@ -1478,6 +1498,8 @@ impl SpecializedComputePipeline for PreprocessPipeline {
                         "early GPU occlusion culling"
                     } else if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
                         "late GPU occlusion culling"
+                    } else if virtual_shadow_map {
+                        "GPU virtual shadow map culling"
                     } else if key.contains(PreprocessPipelineKey::FRUSTUM_CULLING) {
                         "GPU frustum culling"
                     } else {
@@ -1486,8 +1508,11 @@ impl SpecializedComputePipeline for PreprocessPipeline {
                 )
                 .into(),
             ),
-            layout: vec![self.bind_group_layout.clone()],
-            immediate_size: if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
+            layout,
+            immediate_size: if key.intersects(
+                PreprocessPipelineKey::OCCLUSION_CULLING
+                    | PreprocessPipelineKey::VIRTUAL_SHADOW_MAP,
+            ) {
                 4
             } else {
                 0
@@ -1617,6 +1642,11 @@ impl FromWorld for PreprocessPipelines {
                 pipeline_id: None,
             },
             gpu_frustum_culling_preprocess: PreprocessPipeline {
+                bind_group_layout: gpu_frustum_culling_bind_group_layout.clone(),
+                shader: preprocess_shader.clone(),
+                pipeline_id: None,
+            },
+            gpu_virtual_shadow_culling_preprocess: PreprocessPipeline {
                 bind_group_layout: gpu_frustum_culling_bind_group_layout,
                 shader: preprocess_shader.clone(),
                 pipeline_id: None,
@@ -1850,6 +1880,13 @@ pub fn prepare_preprocess_pipelines(
     );
 
     if gpu_preprocessing_support.is_culling_supported() {
+        preprocess_pipelines
+            .gpu_virtual_shadow_culling_preprocess
+            .prepare(
+                &pipeline_cache,
+                &mut specialized_preprocess_pipelines,
+                PreprocessPipelineKey::FRUSTUM_CULLING | PreprocessPipelineKey::VIRTUAL_SHADOW_MAP,
+            );
         preprocess_pipelines
             .early_gpu_occlusion_culling_preprocess
             .prepare(

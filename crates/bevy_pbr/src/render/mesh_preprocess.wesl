@@ -30,6 +30,10 @@ import package::render::view_transformations::{
 };
 import bevy_render::maths;
 import bevy_render::view::View;
+@if(VIRTUAL_SHADOW_MAP)
+import package::virtual_shadows::types::{
+    PAGE_SIZE, VirtualShadowUniform, mask_level_size, mask_mip_offset,
+};
 
 /// Information about each mesh instance needed to cull it on GPU.
 ///
@@ -124,6 +128,74 @@ struct Immediates {
 
 @if(OCCLUSION_CULLING)
 var<immediate> immediates: Immediates;
+
+@if(VIRTUAL_SHADOW_MAP) {
+/// The clipmap level the view renders.
+struct VirtualShadowImmediates {
+    level: u32,
+}
+var<immediate> virtual_shadow_immediates: VirtualShadowImmediates;
+
+@group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
+/// Per level, every mip of the pages rendered this frame.
+@group(1) @binding(1) var<storage> vsm_render_mask: array<u32>;
+/// Statistics: instances tested, instances drawn.
+@group(1) @binding(2) var<storage, read_write> vsm_stats: array<atomic<u32>, 4>;
+}
+
+/// Whether any page of `level_index` in the region-relative page rectangle `lo..=hi` is rendered this
+/// frame, from the render mask's mips (as `rect_needs_render` of the meshlet chain).
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
+    let n = vsm.pages_per_side;
+    var mip = 0u;
+    while any(((hi - lo) >> vec2(mip)) > vec2(1u)) {
+        mip += 1u;
+    }
+    let a = lo >> vec2(mip);
+    let b = hi >> vec2(mip);
+    let size = n >> mip;
+    let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
+    for (var y = a.y; y <= b.y; y += 1u) {
+        for (var x = a.x; x <= b.x; x += 1u) {
+            if vsm_render_mask[base + y * size + x] != 0u {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether the light-space footprint of a box (center `aabb_center`, half extents
+/// `aabb_half_extents`, local space placed by `world_from_local`) touches a page of the view's level
+/// that is rendered this frame. A caster shades what lies below it along the light, so only its
+/// light-space x and y matter.
+@if(VIRTUAL_SHADOW_MAP)
+fn vsm_instance_needs_render(
+    world_from_local: mat4x4<f32>,
+    aabb_center: vec3<f32>,
+    aabb_half_extents: vec3<f32>,
+) -> bool {
+    let level_index = virtual_shadow_immediates.level;
+    let level = vsm.levels[level_index];
+    let light_from_local = vsm.light_from_world * world_from_local;
+    let center = (light_from_local * vec4(aabb_center, 1.0)).xy;
+    let half = (abs(light_from_local[0].xyz) * aabb_half_extents.x
+        + abs(light_from_local[1].xyz) * aabb_half_extents.y
+        + abs(light_from_local[2].xyz) * aabb_half_extents.z).xy;
+    let page_size = level.texel_size * f32(PAGE_SIZE);
+    let lo = vec2<i32>(floor((center - half) / page_size)) - level.origin_page;
+    let hi = vec2<i32>(floor((center + half) / page_size)) - level.origin_page;
+    let last = i32(vsm.pages_per_side) - 1;
+    if any(hi < vec2(0)) || any(lo > vec2(last)) {
+        return false;
+    }
+    return vsm_rect_needs_render(
+        level_index,
+        vec2<u32>(clamp(lo, vec2(0), vec2(last))),
+        vec2<u32>(clamp(hi, vec2(0), vec2(last))),
+    );
+}
 
 @if(FRUSTUM_CULLING)
 /// Returns true if the view frustum intersects an oriented bounding box (OBB).
@@ -232,6 +304,20 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             return;
         }
     }
+}
+
+    // A clipmap level of a virtual shadow map draws only the instances over its pages to render.
+@if(VIRTUAL_SHADOW_MAP) {
+    atomicAdd(&vsm_stats[0], 1u);
+    if ((current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
+        if (!vsm_instance_needs_render(
+                world_from_local,
+                mesh_culling_data[input_index].aabb_center.xyz,
+                mesh_culling_data[input_index].aabb_half_extents.xyz)) {
+            return;
+        }
+    }
+    atomicAdd(&vsm_stats[1], 1u);
 }
 
     // See whether the `MeshInputUniform` was updated on this frame. If it

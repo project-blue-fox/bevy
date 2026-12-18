@@ -49,6 +49,14 @@ use bevy_utils::default;
 
 #[cfg(test)]
 mod model;
+mod standard;
+
+pub use standard::{
+    prepare_virtual_shadow_standard_resources, update_virtual_shadow_level_views,
+    virtual_shadow_cull_layout, virtual_shadow_level_layout, virtual_shadow_standard_raster,
+    VirtualShadowClipmaps, VirtualShadowLevelBindGroup, VirtualShadowLevelView,
+    VirtualShadowStandardResources,
+};
 
 /// Adds virtual shadow maps for directional lights with [`VirtualShadowMap`].
 pub struct VirtualShadowMapPlugin;
@@ -57,6 +65,7 @@ impl Plugin for VirtualShadowMapPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "types.wesl");
         load_shader_library!(app, "sample.wesl");
+        load_shader_library!(app, "raster.wesl");
         embedded_asset!(app, "management.wesl");
 
         let stats = VirtualShadowMapStats::default();
@@ -69,6 +78,7 @@ impl Plugin for VirtualShadowMapPlugin {
         render_app
             .insert_resource(stats)
             .init_resource::<VirtualShadowCasterBoxes>()
+            .init_resource::<VirtualShadowClipmaps>()
             .add_systems(RenderStartup, init_virtual_shadow_pipelines)
             .add_systems(ExtractSchedule, extract_virtual_shadow_views)
             .add_systems(
@@ -77,15 +87,26 @@ impl Plugin for VirtualShadowMapPlugin {
                     prepare_virtual_shadow_maps
                         .in_set(RenderSystems::PrepareResources)
                         .in_set(VirtualShadowSystems::Prepare),
+                    update_virtual_shadow_level_views
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(VirtualShadowSystems::Prepare)
+                        .before(bevy_render::view::prepare_view_uniforms),
                     prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    prepare_virtual_shadow_standard_resources
+                        .in_set(RenderSystems::PrepareBindGroups),
                 ),
             )
             .add_systems(
                 Core3d,
-                virtual_shadow_page_management
-                    .after(Core3dSystems::Prepass)
-                    .before(main_opaque_pass_3d)
-                    .in_set(VirtualShadowSystems::PageManagement),
+                (
+                    virtual_shadow_page_management
+                        .after(Core3dSystems::Prepass)
+                        .before(main_opaque_pass_3d)
+                        .in_set(VirtualShadowSystems::PageManagement),
+                    virtual_shadow_standard_raster
+                        .before(main_opaque_pass_3d)
+                        .in_set(VirtualShadowSystems::Raster),
+                ),
             )
             .configure_sets(
                 Core3d,
@@ -134,6 +155,11 @@ pub struct VirtualShadowMapFrameStats {
     pub allocated: u32,
     /// Physical pages in the pool.
     pub pool_pages: u32,
+    /// Standard-mesh instances the clipmap levels tested against their pages to render (an instance
+    /// counts once per level it is visible to on the CPU).
+    pub standard_instances_tested: u32,
+    /// Standard-mesh instances drawn into a level: over a page to render.
+    pub standard_instances_drawn: u32,
 }
 
 /// Page statistics of the camera's virtual shadow map, shared between the main and the render world.
@@ -143,11 +169,17 @@ pub struct VirtualShadowMapStats(Arc<Mutex<Option<VirtualShadowMapFrameStats>>>)
 impl VirtualShadowMapStats {
     /// The latest statistics read back, if any.
     pub fn get(&self) -> Option<VirtualShadowMapFrameStats> {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set(&self, stats: VirtualShadowMapFrameStats) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
     }
 }
 
@@ -229,6 +261,10 @@ const ALLOC_DISPATCH_OFFSET: u64 = 76;
 const CLEAR_DISPATCH_OFFSET: u64 = 88;
 /// Bytes of raster counters read back after the page statistics.
 const RASTER_STATS_SIZE: u64 = 96;
+/// Bytes of the standard-mesh counters (`vsm_stats` in `mesh_preprocess.wesl`), read back last.
+const STANDARD_STATS_SIZE: u64 = 16;
+/// The readback: page statistics, meshlet counters, standard-mesh counters.
+const READBACK_SIZE: u64 = ALLOC_STATE_SIZE + RASTER_STATS_SIZE + STANDARD_STATS_SIZE;
 
 /// Render world: this frame's changed casters as light-independent world boxes: those of
 /// [`ShadowCasterChanges`], plus what render-world code adds before [`VirtualShadowSystems::Prepare`]
@@ -478,6 +514,11 @@ struct VirtualShadowGpu {
     /// Indirect arguments copied out of `alloc`: a buffer bound for writing cannot be read as
     /// indirect arguments in the same dispatch.
     indirect: Buffer,
+    /// Counters of the standard-mesh preprocessing of the level views, cleared every frame.
+    standard_stats: Buffer,
+    /// The index of every level, [`standard::LEVEL_INDEX_STRIDE`] bytes apart: a level view binds its
+    /// own.
+    level_indices: Buffer,
     stats_state: Arc<AtomicU8>,
 }
 
@@ -578,9 +619,25 @@ impl VirtualShadowGpu {
             ),
             stats_readback: device.create_buffer(&BufferDescriptor {
                 label: Some("virtual_shadow_stats_readback"),
-                size: ALLOC_STATE_SIZE + RASTER_STATS_SIZE,
+                size: READBACK_SIZE,
                 usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
+            }),
+            standard_stats: storage(
+                "virtual_shadow_standard_stats",
+                STANDARD_STATS_SIZE,
+                BufferUsages::COPY_SRC,
+            ),
+            level_indices: device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("virtual_shadow_level_indices"),
+                contents: &(0..VSM_MAX_LEVELS)
+                    .flat_map(|level| {
+                        let mut bytes = [0u8; standard::LEVEL_INDEX_STRIDE as usize];
+                        bytes[..4].copy_from_slice(&level.to_le_bytes());
+                        bytes
+                    })
+                    .collect::<Vec<u8>>(),
+                usage: BufferUsages::UNIFORM,
             }),
             stats_state: Arc::new(AtomicU8::new(STATS_IDLE)),
         }
@@ -647,6 +704,7 @@ fn prepare_virtual_shadow_maps(
     queue: Res<RenderQueue>,
     boxes: Res<VirtualShadowCasterBoxes>,
     stats: Res<VirtualShadowMapStats>,
+    mut clipmaps: ResMut<VirtualShadowClipmaps>,
     mut views: Query<(
         Entity,
         &ViewVirtualShadowMap,
@@ -655,6 +713,7 @@ fn prepare_virtual_shadow_maps(
         Option<&mut VirtualShadowMapState>,
     )>,
 ) {
+    clipmaps.0.clear();
     for (entity, view, extracted_view, resolution_override, state) in &mut views {
         let settings = &view.settings;
         let is_fresh = !matches!(&state, Some(state) if state.settings == *settings);
@@ -679,26 +738,26 @@ fn prepare_virtual_shadow_maps(
 
         // Statistics of an earlier frame, once read back.
         if state.gpu.stats_state.load(Ordering::Acquire) == STATS_MAPPED {
-            let words: Option<[u32; 51]> = state
+            let words: Option<[u32; 55]> = state
                 .gpu
                 .stats_readback
                 .slice(..)
                 .get_mapped_range()
                 .ok()
-                .map(|view| {
-                    bytemuck::pod_read_unaligned(
-                        &view[..(ALLOC_STATE_SIZE + RASTER_STATS_SIZE) as usize],
-                    )
-                });
+                .map(|view| bytemuck::pod_read_unaligned(&view[..READBACK_SIZE as usize]));
             state.gpu.stats_readback.unmap();
             state.gpu.stats_state.store(STATS_IDLE, Ordering::Release);
             if let Some(w) = words {
-                // The meshlet chain's `CullState` follows the 27 words of `AllocState`.
+                // The meshlet chain's `CullState` follows the 27 words of `AllocState`, then the
+                // standard-mesh counters.
                 let r = &w[27..];
+                let standard = &w[51..];
                 bevy_log::debug!(
                     "virtual shadow pages: requested {} cached {} rendered {} allocated {} overflow {}; \
-                     meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {}) dropped {}",
-                    w[25], w[26], w[1], w[0], w[2], r[20], r[21], r[22], r[13], r[17], r[3]
+                     meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {}) dropped {}; \
+                     standard: instances tested {} drawn {}",
+                    w[25], w[26], w[1], w[0], w[2], r[20], r[21], r[22], r[13], r[17], r[3],
+                    standard[0], standard[1]
                 );
                 stats.set(VirtualShadowMapFrameStats {
                     allocated: w[0],
@@ -707,6 +766,8 @@ fn prepare_virtual_shadow_maps(
                     requested: w[25],
                     cached: w[26],
                     pool_pages: settings.pool_pages,
+                    standard_instances_tested: standard[0],
+                    standard_instances_drawn: standard[1],
                 });
             }
         }
@@ -814,6 +875,7 @@ fn prepare_virtual_shadow_maps(
         } else {
             rects.len() as u32
         };
+        clipmaps.0.insert(entity, clipmap.clone());
         state.clipmap = Some(clipmap);
         state.light_from_world = view.light_from_world;
         state.frame = state.frame.wrapping_add(1).max(1);
@@ -957,6 +1019,7 @@ pub fn virtual_shadow_page_management(
     let encoder = ctx.command_encoder();
     encoder.push_debug_group("virtual_shadow_page_management");
     encoder.clear_buffer(&gpu.alloc, 0, None);
+    encoder.clear_buffer(&gpu.standard_stats, 0, None);
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("virtual_shadow_page_management"),
@@ -1054,6 +1117,13 @@ fn copy_virtual_shadow_stats(
             &gpu.stats_readback,
             ALLOC_STATE_SIZE,
             RASTER_STATS_SIZE,
+        );
+        encoder.copy_buffer_to_buffer(
+            &gpu.standard_stats,
+            0,
+            &gpu.stats_readback,
+            ALLOC_STATE_SIZE + RASTER_STATS_SIZE,
+            STANDARD_STATS_SIZE,
         );
         pending.push_encoder(encoder, "virtual_shadow_stats_copy");
     }

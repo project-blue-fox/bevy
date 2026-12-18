@@ -3142,7 +3142,8 @@ bitflags::bitflags! {
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
         const VIRTUAL_SHADOW_MAP                = 1 << 25; // The view samples a directional light's virtual shadow map
-        const LAST_FLAG                         = Self::VIRTUAL_SHADOW_MAP.bits();
+        const VIRTUAL_SHADOW_MAP_PASS           = 1 << 26; // The view renders a clipmap level of a virtual shadow map
+        const LAST_FLAG                         = Self::VIRTUAL_SHADOW_MAP_PASS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()

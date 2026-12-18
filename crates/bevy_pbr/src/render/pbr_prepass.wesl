@@ -20,6 +20,21 @@ import package::meshlet::visibility_buffer_resolve::resolve_vertex_output;
 @if(BINDLESS)
 import package::render::pbr_bindings::material_indices;
 
+@if(VIRTUAL_SHADOW_MAP_PASS)
+import package::virtual_shadows::raster;
+
+/// A clipmap level of a virtual shadow map (alpha-masked and blended materials): the alpha discard,
+/// then the fragment's depth into the level's page. Materials with their own prepass fragment shader
+/// provide such an entry point under `VIRTUAL_SHADOW_MAP_PASS`.
+@if(VIRTUAL_SHADOW_MAP_PASS)
+@fragment
+fn fragment_virtual_shadow(in: prepass_io::VertexOutput) {
+@if(VISIBILITY_RANGE_DITHER)
+    pbr_functions::visibility_range_dither(in.position, in.visibility_range_dither);
+    pbr_prepass_functions::prepass_sample_color_and_alpha_discard(in);
+    raster::write_depth(in.position, in.world_position.xyz);
+}
+
 @if(PREPASS_FRAGMENT)
 @fragment
 fn fragment(
@@ -157,7 +172,7 @@ fn fragment(
 
     return out;
 }
-@else
+@elif(!VIRTUAL_SHADOW_MAP_PASS)
 @fragment
 fn fragment(in: prepass_io::VertexOutput) {
     pbr_prepass_functions::prepass_sample_color_and_alpha_discard(in);

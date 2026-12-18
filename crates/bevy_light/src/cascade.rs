@@ -6,7 +6,10 @@ use bevy_math::{ops, Mat4, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
-use crate::{DirectionalLight, DirectionalLightShadowMap, ShadowCasterChanges};
+use crate::{
+    virtual_shadow::level_culling_cascades, DirectionalLight, DirectionalLightShadowMap,
+    ShadowCasterChanges, VirtualShadowMap,
+};
 
 /// Controls how cascaded shadow mapping works.
 /// Prefer using [`CascadeShadowConfigBuilder`] to construct an instance.
@@ -169,6 +172,10 @@ impl From<CascadeShadowConfigBuilder> for CascadeShadowConfig {
 #[reflect(Component, Debug, Default, Clone)]
 pub struct Cascades {
     /// Map from a view to the configuration of each of its [`Cascade`]s.
+    ///
+    /// For a light with a [`VirtualShadowMap`], the cascades of
+    /// [`CascadeShadowConfig::bounds`] are followed by one culling volume per clipmap level (see
+    /// [`level_culling_cascades`]).
     pub cascades: EntityHashMap<Vec<Cascade>>,
 }
 
@@ -283,6 +290,7 @@ pub fn build_directional_light_cascades(
         &CascadeShadowConfig,
         &mut Cascades,
         Option<&StaggeredCascades>,
+        Option<&VirtualShadowMap>,
     )>,
     caster_changes: Option<Res<ShadowCasterChanges>>,
     mut frame: Local<u64>,
@@ -301,7 +309,9 @@ pub fn build_directional_light_cascades(
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades, staggered) in &mut lights {
+    for (transform, directional_light, cascades_config, mut cascades, staggered, virtual_shadow) in
+        &mut lights
+    {
         if !directional_light.shadow_maps_enabled {
             if staggered.is_some() {
                 // Turning shadows back on must draw every cascade.
@@ -335,9 +345,12 @@ pub fn build_directional_light_cascades(
                 .into_iter()
                 .chain(far_bounds.clone().map(|bound| overlap_factor * bound));
             let num_cascades = cascades_config.bounds.len();
+            // A light with a virtual shadow map appends one culling volume per clipmap level after
+            // its cascades (which cameras without the virtual shadow map still draw).
+            let num_levels = virtual_shadow.map_or(0, |vsm| vsm.sanitized().level_count as usize);
             let previous_cascades = previous
                 .get(&view_entity)
-                .filter(|previous| previous.len() == num_cascades);
+                .filter(|previous| previous.len() == num_cascades + num_levels);
             let view_cascades = near_bounds
                 .zip(far_bounds)
                 .enumerate()
@@ -391,7 +404,16 @@ pub fn build_directional_light_cascades(
                         fresh
                     }
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            let mut view_cascades = view_cascades;
+            if let Some(virtual_shadow) = virtual_shadow {
+                view_cascades.extend(level_culling_cascades(
+                    virtual_shadow,
+                    light_from_world,
+                    world_from_view,
+                    &**projection,
+                ));
+            }
             cascades.cascades.insert(view_entity, view_cascades);
         }
     }

@@ -31,7 +31,7 @@ use bevy_ecs::prelude::*;
 use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 
-use crate::WorldBox;
+use crate::{cascade::Cascade, WorldBox};
 
 /// Texels per side of a virtual shadow map page (Unreal's page size).
 pub const VSM_PAGE_SIZE: u32 = 128;
@@ -468,6 +468,115 @@ impl VirtualShadowClipmap {
     pub fn clip_from_world(&self, index: usize) -> Mat4 {
         self.levels[index].clip_from_light(self.virtual_size) * self.light_from_world
     }
+
+    /// The light-space x and y bounds of every page level `index` may render this frame, for the
+    /// camera frustum `frustum_corners` (8 world-space corners, near plane first): the frustum's
+    /// [receiver rectangle](Self::receiver_rect) widened by a page (pages requested over a page edge),
+    /// and, for the `coarse_levels` coarsest levels, the square of pages kept around the camera
+    /// ([`VSM_COARSE_RADIUS_PAGES`]). Clamped to the region; `None` when the level renders nothing.
+    ///
+    /// Shadow casters of the level lie over this rectangle: culling them to it is exact for every page
+    /// that can be rendered, so the pages stay valid when they are cached.
+    pub fn culling_rect(
+        &self,
+        index: usize,
+        coarse_levels: u32,
+        frustum_corners: &[Vec3A; 8],
+    ) -> Option<(Vec2, Vec2)> {
+        let level = self.levels.get(index)?;
+        let page = Vec2::splat(level.page_size);
+        let mut rect = self
+            .receiver_rect(index, frustum_corners)
+            .map(|(min, max)| (min - page, max + page));
+        if index as u32 + coarse_levels >= self.levels.len() as u32 {
+            let center = level.origin_page + IVec2::splat(self.pages_per_side as i32 / 2);
+            let radius = VSM_COARSE_RADIUS_PAGES as i32;
+            let min = (center - IVec2::splat(radius - 1)).as_vec2() * page;
+            let max = (center + IVec2::splat(radius)).as_vec2() * page;
+            rect = Some(match rect {
+                Some((a, b)) => (a.min(min), b.max(max)),
+                None => (min, max),
+            });
+        }
+        let region_min = level.origin();
+        let region_max = region_min + Vec2::splat(self.virtual_size as f32 * level.texel_size);
+        let (min, max) = rect?;
+        let (min, max) = (min.max(region_min), max.min(region_max));
+        (min.x < max.x && min.y < max.y).then_some((min, max))
+    }
+}
+
+/// Half-size, in pages, of the square around the camera whose pages the coarse levels keep (see
+/// [`VirtualShadowMap::coarse_levels`]); the same as `COARSE_RADIUS_PAGES` in `bevy_pbr`'s page
+/// management.
+pub const VSM_COARSE_RADIUS_PAGES: u32 = 8;
+
+/// The CPU culling volumes of a virtual shadow map's levels around one camera, as [`Cascade`]s (one per
+/// level, finest first) whose `clip_from_world` bounds the casters a level can need: its
+/// [culling rectangle](VirtualShadowClipmap::culling_rect) across, and along the light everything
+/// from the bottom of the level's depth range up (the near side is not culled, as for cascades).
+///
+/// `world_from_view` and `projection` describe the camera. A level that renders nothing gets a volume
+/// of one texel at its region's corner.
+pub fn level_culling_cascades(
+    settings: &VirtualShadowMap,
+    light_from_world: Mat4,
+    world_from_view: Mat4,
+    projection: &dyn bevy_camera::CameraProjection,
+) -> Vec<Cascade> {
+    let settings = settings.sanitized();
+    let camera = world_from_view.w_axis.truncate();
+    let clipmap = VirtualShadowClipmap::new(&settings, light_from_world, camera, None);
+    let reach = clipmap
+        .levels
+        .last()
+        .map_or(1.0, |level| exp2i(level.level));
+    // From the eye (a conservative near plane) to the camera's far plane, within the last level's
+    // reach.
+    let far = projection.far().min(reach).max(1e-3);
+    let corners = projection
+        .get_frustum_corners(0.0, -far)
+        .map(|corner| world_from_view.transform_point3a(corner));
+    let world_from_light = light_from_world.transpose();
+    clipmap
+        .levels
+        .iter()
+        .enumerate()
+        .map(|(index, level)| {
+            let (min, max) = clipmap
+                .culling_rect(index, settings.coarse_levels, &corners)
+                .unwrap_or_else(|| {
+                    let corner = level.origin();
+                    (corner, corner + Vec2::splat(level.texel_size))
+                });
+            // The level's depth anchor stays within `step` of the camera; its range reaches
+            // `depth_half_range` below the anchor.
+            let step = exp2i(level.level).max(settings.caster_depth_margin * 0.25);
+            let bottom = clipmap.camera_light.z - step - level.depth_half_range;
+            let top = clipmap.camera_light.z + step + level.depth_half_range;
+            let size = max - min;
+            let r = (top - bottom).recip();
+            // x and y to -1..1 over the rectangle, z to 0..1 from the bottom to the top (reverse z).
+            let clip_from_light = Mat4::from_cols(
+                Vec4::new(2.0 / size.x, 0.0, 0.0, 0.0),
+                Vec4::new(0.0, 2.0 / size.y, 0.0, 0.0),
+                Vec4::new(0.0, 0.0, r, 0.0),
+                Vec4::new(
+                    -(min.x + max.x) / size.x,
+                    -(min.y + max.y) / size.y,
+                    -bottom * r,
+                    1.0,
+                ),
+            );
+            Cascade {
+                world_from_cascade: world_from_light,
+                clip_from_cascade: clip_from_light,
+                clip_from_world: clip_from_light * light_from_world,
+                texel_size: level.texel_size,
+                refresh: true,
+            }
+        })
+        .collect()
 }
 
 /// The rule of [`VirtualShadowClipmap::level_for_distance`], as the shaders run it
@@ -737,6 +846,101 @@ mod tests {
         assert_eq!(map.caster_pages(0, &far), None);
         let (lo, hi) = map.caster_pages(8, &far).unwrap();
         assert_eq!(lo, hi);
+    }
+
+    /// A frustum looking along +x, 1 to 1000 units, 90 degrees wide.
+    fn frustum_along_x() -> [Vec3A; 8] {
+        [
+            Vec3A::new(1.0, -0.5, -0.5),
+            Vec3A::new(1.0, 0.5, -0.5),
+            Vec3A::new(1.0, 0.5, 0.5),
+            Vec3A::new(1.0, -0.5, 0.5),
+            Vec3A::new(1000.0, -500.0, -500.0),
+            Vec3A::new(1000.0, 500.0, -500.0),
+            Vec3A::new(1000.0, 500.0, 500.0),
+            Vec3A::new(1000.0, -500.0, 500.0),
+        ]
+    }
+
+    #[test]
+    fn the_culling_rect_is_the_receiver_rect_and_a_page_around_it() {
+        let map = VirtualShadowClipmap::new(&settings(), Mat4::IDENTITY, Vec3::ZERO, None);
+        let corners = frustum_along_x();
+        let (min, max) = map.receiver_rect(4, &corners).unwrap();
+        let page = Vec2::splat(map.levels[4].page_size);
+        // Clamped to the region, which ends 16 units from the camera.
+        let region_max = Vec2::splat(16.0);
+        assert_eq!(
+            map.culling_rect(4, 0, &corners),
+            Some((min - page, (max + page).min(region_max)))
+        );
+    }
+
+    #[test]
+    fn coarse_levels_cull_to_the_square_of_pages_kept_around_the_camera() {
+        let map = VirtualShadowClipmap::new(&settings(), Mat4::IDENTITY, Vec3::ZERO, None);
+        let last = map.levels.len() - 1;
+        let level = &map.levels[last];
+        // A frustum that sees nothing of the level still keeps the coarse square.
+        let far_away = frustum_along_x().map(|c| c + Vec3A::new(1e7, 0.0, 0.0));
+        let (min, max) = map.culling_rect(last, 1, &far_away).unwrap();
+        let center = (level.origin_page + IVec2::splat(map.pages_per_side as i32 / 2)).as_vec2();
+        let radius = VSM_COARSE_RADIUS_PAGES as f32;
+        assert_eq!(min, (center - (radius - 1.0)) * level.page_size);
+        assert_eq!(max, (center + radius) * level.page_size);
+        // Without coarse levels it renders nothing.
+        assert_eq!(map.culling_rect(last, 0, &far_away), None);
+    }
+
+    #[test]
+    fn level_culling_volumes_hold_the_casters_over_the_rect_above_the_range() {
+        use bevy_camera::CameraProjection as _;
+        let settings = settings();
+        let light_from_world = sun();
+        let world_from_view = Mat4::from_translation(Vec3::new(3.0, 2.0, 1.0));
+        let projection = bevy_camera::PerspectiveProjection::default();
+        let volumes =
+            level_culling_cascades(&settings, light_from_world, world_from_view, &projection);
+        assert_eq!(volumes.len(), settings.level_count as usize);
+        let map = VirtualShadowClipmap::new(
+            &settings,
+            light_from_world,
+            world_from_view.w_axis.truncate(),
+            None,
+        );
+        let world_from_light = light_from_world.transpose();
+        let corners = projection
+            .get_frustum_corners(0.0, -projection.far)
+            .map(|c| world_from_view.transform_point3a(c));
+        for (index, volume) in volumes.iter().enumerate() {
+            let level = &map.levels[index];
+            let Some((min, max)) = map.culling_rect(index, settings.coarse_levels, &corners) else {
+                continue;
+            };
+            let center = (min + max) * 0.5;
+            // The lowest depth anchor is a step below the camera, its range reaches
+            // `depth_half_range` lower.
+            let step = exp2i(level.level).max(settings.caster_depth_margin * 0.25);
+            let lowest = map.camera_light.z - step - level.depth_half_range;
+            // Inside: over the rectangle, from the bottom of the depth range up to far above.
+            for z in [lowest + 0.5, map.camera_light.z, map.camera_light.z + 1e4] {
+                for xy in [min + 1e-3, center, max - 1e-3] {
+                    let world = world_from_light.transform_point3(xy.extend(z));
+                    let clip = volume.clip_from_world.project_point3(world);
+                    assert!(
+                        clip.x.abs() <= 1.0 && clip.y.abs() <= 1.0,
+                        "{index}: {clip}"
+                    );
+                    assert!(clip.z >= 0.0, "{index}: {clip}");
+                }
+            }
+            // Outside: beside the rectangle.
+            let beside = world_from_light
+                .transform_point3((max + Vec2::splat(level.page_size)).extend(map.camera_light.z));
+            let clip = volume.clip_from_world.project_point3(beside);
+            assert!(clip.x > 1.0 && clip.y > 1.0, "{index}: {clip}");
+            assert_eq!(volume.texel_size, level.texel_size);
+        }
     }
 
     #[test]
