@@ -388,6 +388,7 @@ pub fn check_views_need_specialization(
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
             Has<virtual_shadows::ViewVirtualShadowMap>,
+            Has<virtual_shadows::ViewVirtualShadowMask>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -407,7 +408,14 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_virtual_shadow_map),
+        (
+            has_oit,
+            has_atmosphere,
+            has_ssr,
+            has_contact_shadows,
+            has_virtual_shadow_map,
+            has_virtual_shadow_mask,
+        ),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -461,6 +469,9 @@ pub fn check_views_need_specialization(
 
         if has_virtual_shadow_map {
             view_key |= MeshPipelineKey::VIRTUAL_SHADOW_MAP;
+        }
+        if has_virtual_shadow_mask {
+            view_key |= MeshPipelineKey::VIRTUAL_SHADOW_MASK;
         }
 
         if view.invert_culling {
@@ -3169,7 +3180,8 @@ bitflags::bitflags! {
         const CONTACT_SHADOWS                   = 1 << 24;
         const VIRTUAL_SHADOW_MAP                = 1 << 25; // The view samples a directional light's virtual shadow map
         const VIRTUAL_SHADOW_MAP_PASS           = 1 << 26; // The view renders a clipmap level of a virtual shadow map
-        const LAST_FLAG                         = Self::VIRTUAL_SHADOW_MAP_PASS.bits();
+        const VIRTUAL_SHADOW_MASK               = 1 << 27; // The view's virtual shadow map is projected into a screen-space mask
+        const LAST_FLAG                         = Self::VIRTUAL_SHADOW_MASK.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3560,6 +3572,13 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::VIRTUAL_SHADOW_MAP) {
             shader_defs.push("VIRTUAL_SHADOW_MAP".into());
+        }
+        // Opaque and alpha-masked surfaces read the projected mask (they are in the depth prepass);
+        // blended ones sample the map themselves.
+        if key.contains(MeshPipelineKey::VIRTUAL_SHADOW_MASK)
+            && key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS) == MeshPipelineKey::BLEND_OPAQUE
+        {
+            shader_defs.push("VIRTUAL_SHADOW_MASK".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {

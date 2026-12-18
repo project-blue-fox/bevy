@@ -1,5 +1,12 @@
-//! Sampling a directional light's virtual shadow map in the lighting passes.
+//! Sampling a directional light's virtual shadow map: in the lighting passes (the mesh view bindings),
+//! and in the screen-space projection (`projection.wesl`, `VIRTUAL_SHADOW_PROJECTION`, the same names
+//! from `projection_bindings.wesl`). With `VIRTUAL_SHADOW_MASK`, opaque lighting reads the projected
+//! mask (`virtual_shadow_mask`) and its other lookups (fog, diffuse transmission) use the hard filter:
+//! the trace stays out of the lighting shader.
 
+@if(VIRTUAL_SHADOW_PROJECTION)
+import package::virtual_shadows::projection_bindings as view_bindings;
+@else
 import package::render::mesh_view_bindings as view_bindings;
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_RENDER, ENTRY_DYNAMIC, VirtualShadowLevel, level_for_distance,
@@ -151,6 +158,7 @@ fn fetch_virtual_shadow(
             + shadow_depth_bias * direction_to_light;
         let p = ((*vsm).light_from_world * vec4(frag_position.xyz + offset, 1.0)).xyz;
         let position = (p.xy - level.origin) / level.texel_size;
+        @if(!VIRTUAL_SHADOW_MASK)
         if (*vsm).filter_rays > 0u {
             // The receiver's own page decides the level; the rays fall back per probe.
             if (texel_entry(i, level, vec2<i32>(floor(position))) & ENTRY_MAPPED) == 0u { continue; }
@@ -164,6 +172,28 @@ fn fetch_virtual_shadow(
         }
     }
     return 1.0;
+}
+
+/// The visibility of the light at the fragment `frag_coord_xy` (`@builtin(position).xy`) of an opaque
+/// surface, from the screen-space mask the projection traced (`projection.wesl`).
+@if(VIRTUAL_SHADOW_MASK)
+fn virtual_shadow_mask(frag_coord_xy: vec2<f32>) -> f32 {
+    return textureLoad(view_bindings::virtual_shadow_mask, vec2<i32>(frag_coord_xy), 0).r;
+}
+
+/// Whether the fragment `frag_coord` (`@builtin(position)`) is the surface the projection traced, the
+/// one in the depth prepass. The meshlet material and deferred lighting passes shade exactly those; a
+/// forward fragment is when its depth is the prepass depth (a transmissive surface is not).
+@if(VIRTUAL_SHADOW_MASK)
+fn virtual_shadow_mask_covers(frag_coord: vec4<f32>) -> bool {
+@if(MESHLET_MESH_MATERIAL_PASS || DEFERRED_LIGHTING_PIPELINE) {
+    return true;
+} @elif(DEPTH_PREPASS && !MULTISAMPLED) {
+    let prepass = textureLoad(view_bindings::depth_prepass_texture, vec2<i32>(frag_coord.xy), 0);
+    return abs(prepass - frag_coord.z) <= 1e-5 * max(prepass, frag_coord.z);
+} @else {
+    return false;
+}
 }
 
 /// Debug colouring (`VirtualShadowMap` debug view): 1 clipmap level, 2 physical page, 3 cached (green)

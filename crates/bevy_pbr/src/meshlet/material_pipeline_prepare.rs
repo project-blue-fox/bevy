@@ -60,6 +60,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 Has<ScreenSpaceAmbientOcclusion>,
                 Has<DistanceFog>,
                 Has<virtual_shadows::ViewVirtualShadowMap>,
+                Has<virtual_shadows::ViewVirtualShadowMask>,
             ),
             (
                 Has<NormalPrepass>,
@@ -84,7 +85,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         tonemapping,
         dither,
         shadow_filter_method,
-        (ssao, distance_fog, virtual_shadow_map),
+        (ssao, distance_fog, virtual_shadow_map, virtual_shadow_mask),
         (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
         temporal_jitter,
         projection,
@@ -159,6 +160,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         }
         if virtual_shadow_map {
             view_key |= MeshPipelineKey::VIRTUAL_SHADOW_MAP;
+        }
+        if virtual_shadow_mask {
+            view_key |= MeshPipelineKey::VIRTUAL_SHADOW_MASK;
         }
 
         view_key |= MeshPipelineKey::from_primitive_topology_and_strip_index(

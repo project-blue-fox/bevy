@@ -286,6 +286,9 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
         if key.contains(MeshPipelineKey::VIRTUAL_SHADOW_MAP) {
             shader_defs.push("VIRTUAL_SHADOW_MAP".into());
         }
+        if key.contains(MeshPipelineKey::VIRTUAL_SHADOW_MASK) {
+            shader_defs.push("VIRTUAL_SHADOW_MASK".into());
+        }
 
         if key.contains(MeshPipelineKey::HAS_PREVIOUS_SKIN) {
             shader_defs.push("HAS_PREVIOUS_SKIN".into());

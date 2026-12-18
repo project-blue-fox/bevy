@@ -27,7 +27,9 @@
 //! caster draws into every page rendered.
 //!
 //! The camera needs a [`DepthPrepass`]; [`VirtualShadowMapPlugin`] adds one to 3D cameras while a light
-//! has a virtual shadow map. Devices without 32-bit texture atomics keep cascades.
+//! has a virtual shadow map, and a [`NormalPrepass`] while it traces (the ray-traced filter): the
+//! screen-space projection (`projection`) then traces once per pixel into a mask that the lighting
+//! reads. Devices without 32-bit texture atomics keep cascades.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -38,7 +40,7 @@ use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
 use bevy_camera::{visibility::RenderLayers, Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
-    prepass::{DepthPrepass, ViewPrepassTextures},
+    prepass::{DepthPrepass, NormalPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::prelude::*;
@@ -65,7 +67,13 @@ use bevy_utils::default;
 
 #[cfg(test)]
 mod model;
+mod projection;
 mod standard;
+
+pub use projection::{
+    virtual_shadow_projection, ViewVirtualShadowMask, ViewVirtualShadowMaskTexture,
+    VirtualShadowProjectionBindGroup, VirtualShadowProjectionPipeline,
+};
 
 pub(crate) use standard::VIRTUAL_SHADOW_TARGET_FORMAT;
 pub use standard::{
@@ -82,7 +90,9 @@ impl Plugin for VirtualShadowMapPlugin {
         load_shader_library!(app, "types.wesl");
         load_shader_library!(app, "sample.wesl");
         load_shader_library!(app, "raster.wesl");
+        load_shader_library!(app, "projection_bindings.wesl");
         embedded_asset!(app, "management.wesl");
+        embedded_asset!(app, "projection.wesl");
 
         let stats = VirtualShadowMapStats::default();
         app.insert_resource(stats.clone())
@@ -95,7 +105,13 @@ impl Plugin for VirtualShadowMapPlugin {
             .insert_resource(stats)
             .init_resource::<VirtualShadowCasterBoxes>()
             .init_resource::<VirtualShadowInstanceLevels>()
-            .add_systems(RenderStartup, init_virtual_shadow_pipelines)
+            .add_systems(
+                RenderStartup,
+                (
+                    init_virtual_shadow_pipelines,
+                    projection::init_virtual_shadow_projection_pipeline,
+                ),
+            )
             .add_systems(ExtractSchedule, extract_virtual_shadow_views)
             .add_systems(
                 Render,
@@ -104,6 +120,10 @@ impl Plugin for VirtualShadowMapPlugin {
                         .in_set(RenderSystems::PrepareResources)
                         .in_set(VirtualShadowSystems::Prepare),
                     prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    projection::prepare_virtual_shadow_masks
+                        .in_set(RenderSystems::PrepareResources),
+                    projection::prepare_virtual_shadow_projection_bind_groups
+                        .in_set(RenderSystems::PrepareBindGroups),
                     prepare_virtual_shadow_standard_resources
                         .in_set(RenderSystems::PrepareBindGroups),
                 ),
@@ -118,6 +138,9 @@ impl Plugin for VirtualShadowMapPlugin {
                     virtual_shadow_standard_raster
                         .before(main_opaque_pass_3d)
                         .in_set(VirtualShadowSystems::Raster),
+                    virtual_shadow_projection
+                        .before(main_opaque_pass_3d)
+                        .in_set(VirtualShadowSystems::Projection),
                 ),
             )
             .configure_sets(
@@ -125,6 +148,7 @@ impl Plugin for VirtualShadowMapPlugin {
                 (
                     VirtualShadowSystems::PageManagement,
                     VirtualShadowSystems::Raster.after(VirtualShadowSystems::PageManagement),
+                    VirtualShadowSystems::Projection.after(VirtualShadowSystems::Raster),
                 )
                     .after(Core3dSystems::Prepass)
                     .before(Core3dSystems::MainPass),
@@ -150,6 +174,8 @@ pub enum VirtualShadowSystems {
     PageManagement,
     /// Rasterizes shadow casters into the pages to render.
     Raster,
+    /// Projects the map into the screen-space mask the lighting reads (ray-traced filter).
+    Projection,
 }
 
 /// What the last frame's page management did, read back from the GPU (a few frames late).
@@ -219,6 +245,11 @@ pub struct ViewVirtualShadowMap {
     pub light_from_world: Mat4,
     /// The camera's world position.
     pub camera_position: Vec3,
+    /// The light's direction towards it, and its biases as its cascades get them
+    /// (`DirectionalLight::shadow_normal_bias` scaled by √2).
+    pub direction_to_light: Vec3,
+    pub shadow_normal_bias: f32,
+    pub shadow_depth_bias: f32,
 }
 
 /// Render world: the buffers the mesh view bind group needs to sample a view's virtual shadow map.
@@ -265,6 +296,9 @@ pub struct VirtualShadowUniform {
     tan_source_radius: f32,
     ray_length: f32,
     static_row_offset: u32,
+    direction_to_light: Vec3,
+    shadow_normal_bias: f32,
+    shadow_depth_bias: f32,
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
@@ -309,15 +343,27 @@ impl VirtualShadowCasterBoxes {
 /// Main world: virtual shadow maps mark their pages from the depth prepass.
 fn add_depth_prepass_for_virtual_shadows(
     mut commands: Commands,
-    lights: Query<(), (With<DirectionalLight>, With<VirtualShadowMap>)>,
-    cameras: Query<Entity, (With<Camera3d>, Without<DepthPrepass>)>,
+    lights: Query<&VirtualShadowMap, With<DirectionalLight>>,
+    cameras: Query<(Entity, Has<DepthPrepass>, Has<NormalPrepass>), With<Camera3d>>,
 ) {
     if lights.is_empty() {
         return;
     }
-    for camera in &cameras {
-        info_once!("A directional light has a VirtualShadowMap: adding DepthPrepass to 3D cameras");
-        commands.entity(camera).insert(DepthPrepass);
+    // A tracing map is projected into a screen-space mask from the prepass depth and normals.
+    let traces = lights
+        .iter()
+        .any(|map| matches!(map.filter, VirtualShadowFilter::RayTraced { .. }));
+    for (camera, depth, normal) in &cameras {
+        if !depth {
+            info_once!("A directional light has a VirtualShadowMap: adding DepthPrepass to 3D cameras");
+            commands.entity(camera).insert(DepthPrepass);
+        }
+        if traces && !normal {
+            info_once!(
+                "A directional light's VirtualShadowMap traces: adding NormalPrepass to 3D cameras"
+            );
+            commands.entity(camera).insert(NormalPrepass);
+        }
     }
 }
 
@@ -332,6 +378,8 @@ fn extract_virtual_shadow_views(
                 &GlobalTransform,
                 Option<&RenderLayers>,
                 Has<DepthPrepass>,
+                Has<NormalPrepass>,
+                Option<&Msaa>,
             ),
             With<Camera3d>,
         >,
@@ -351,7 +399,9 @@ fn extract_virtual_shadow_views(
     boxes.0.clear();
     boxes.0.extend(changes.boxes.iter().copied());
     let supported = pipelines.is_some();
-    for (camera_entity, camera, camera_transform, camera_layers, depth_prepass) in &cameras {
+    for (camera_entity, camera, camera_transform, camera_layers, depth_prepass, normal_prepass, msaa) in
+        &cameras
+    {
         let camera_layers = camera_layers.cloned().unwrap_or_default();
         let light = (supported && camera.is_active && depth_prepass)
             .then(|| {
@@ -366,13 +416,31 @@ fn extract_virtual_shadow_views(
             .flatten();
         let mut entity = commands.entity(camera_entity);
         match light {
-            Some((light_entity, _, settings, light_transform, _)) => {
+            Some((light_entity, light, settings, light_transform, _)) => {
+                let settings = settings.sanitized();
+                // The lighting reads a projected mask when the map traces and the camera has the
+                // prepass normals, without multisampling.
+                let traces = matches!(settings.filter, VirtualShadowFilter::RayTraced { .. });
+                let single_sample = msaa.is_none_or(|msaa| msaa.samples() == 1);
+                let projected = traces && normal_prepass && single_sample;
                 entity.insert(ViewVirtualShadowMap {
                     light: light_entity,
-                    settings: settings.sanitized(),
+                    settings,
                     light_from_world: Mat4::from_quat(light_transform.rotation()).transpose(),
                     camera_position: camera_transform.translation(),
+                    direction_to_light: light_transform.back().into(),
+                    shadow_normal_bias: light.shadow_normal_bias * core::f32::consts::SQRT_2,
+                    shadow_depth_bias: light.shadow_depth_bias,
                 });
+                if projected {
+                    entity.insert(ViewVirtualShadowMask);
+                } else {
+                    entity.remove::<(
+                        ViewVirtualShadowMask,
+                        ViewVirtualShadowMaskTexture,
+                        VirtualShadowProjectionBindGroup,
+                    )>();
+                }
             }
             None => {
                 entity.remove::<(
@@ -380,6 +448,9 @@ fn extract_virtual_shadow_views(
                     ViewVirtualShadowMapBindings,
                     VirtualShadowMapState,
                     VirtualShadowBindGroups,
+                    ViewVirtualShadowMask,
+                    ViewVirtualShadowMaskTexture,
+                    VirtualShadowProjectionBindGroup,
                 )>();
             }
         }
@@ -911,6 +982,9 @@ fn prepare_virtual_shadow_maps(
             tan_source_radius: ops::tan(settings.source_angle * 0.5),
             ray_length: settings.ray_length,
             static_row_offset: static_row_offset(settings),
+            direction_to_light: view.direction_to_light,
+            shadow_normal_bias: view.shadow_normal_bias,
+            shadow_depth_bias: view.shadow_depth_bias,
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);

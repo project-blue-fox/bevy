@@ -27,6 +27,7 @@ import bevy_render::maths::{E, powsafe};
 
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume;
 @if(VIRTUAL_SHADOW_MAP) import package::virtual_shadows::sample::virtual_shadow_debug;
+@if(VIRTUAL_SHADOW_MASK) import package::virtual_shadows::sample::{virtual_shadow_mask, virtual_shadow_mask_covers};
 
 @if(MESHLET_MESH_MATERIAL_PASS) import package::meshlet::visibility_buffer_resolve::VertexOutput;
 @elif(PREPASS_PIPELINE) import package::prepass::io::VertexOutput;
@@ -604,7 +605,17 @@ fn apply_pbr_lighting(
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+            var masked = false;
+            // A virtual shadow map's projection traced this surface already (`virtual_shadows`).
+            @if(VIRTUAL_SHADOW_MASK)
+            if ((view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_VIRTUAL_SHADOW_MAP_BIT) != 0u
+                    && virtual_shadow_mask_covers(in.frag_coord)) {
+                shadow = virtual_shadow_mask(in.frag_coord.xy);
+                masked = true;
+            }
+            if !masked {
+                shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+            }
             shadow *= in.directional_shadow_factor;
         }
 

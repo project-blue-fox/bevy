@@ -101,6 +101,7 @@ bitflags::bitflags! {
         const AREA_LIGHT_LUTS                  = 1 << 15;
         const VIEW_TRANSMISSION_TEXTURE        = 1 << 16;
         const VIRTUAL_SHADOW_MAP               = 1 << 17;
+        const VIRTUAL_SHADOW_MASK              = 1 << 18;
     }
 }
 
@@ -180,6 +181,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::VIRTUAL_SHADOW_MAP) {
             result |= MeshPipelineViewLayoutKey::VIRTUAL_SHADOW_MAP;
+        }
+        if value.contains(MeshPipelineKey::VIRTUAL_SHADOW_MASK) {
+            result |= MeshPipelineViewLayoutKey::VIRTUAL_SHADOW_MASK;
         }
         if value.contains(MeshPipelineKey::DISTANCE_FOG) {
             result |= MeshPipelineViewLayoutKey::DISTANCE_FOG;
@@ -388,6 +392,12 @@ fn layout_entries(
             ),
             (40, storage_buffer_read_only::<u32>(false)),
             (41, texture_2d(TextureSampleType::Uint)),
+        ));
+    }
+    if layout_key.contains(MeshPipelineViewLayoutKey::VIRTUAL_SHADOW_MASK) {
+        entries = entries.extend_with_indices((
+            // The virtual shadow map's screen-space mask (`virtual_shadows::projection`)
+            (42, texture_2d(TextureSampleType::Float { filterable: false })),
         ));
     }
     if layout_key.contains(MeshPipelineViewLayoutKey::SCREEN_SPACE_AMBIENT_OCCLUSION) {
@@ -686,7 +696,10 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&OrderIndependentTransparencySettingsOffset>,
             Has<ScreenSpaceTransmission>,
         ),
-        Option<&crate::virtual_shadows::ViewVirtualShadowMapBindings>,
+        (
+            Option<&crate::virtual_shadows::ViewVirtualShadowMapBindings>,
+            Option<&crate::virtual_shadows::ViewVirtualShadowMaskTexture>,
+        ),
     )>,
     (images, fallback_image, fallback_image_zero): (
         Res<RenderAssets<GpuImage>>,
@@ -757,7 +770,7 @@ pub fn prepare_mesh_view_bind_groups(
                 view_oit_settings_offset,
                 has_transmission,
             ),
-            virtual_shadow_map,
+            (virtual_shadow_map, virtual_shadow_mask),
         ) in &views
         {
             let mut entries = DynamicBindGroupEntries::new();
@@ -837,6 +850,10 @@ pub fn prepare_mesh_view_bind_groups(
                     (40, vsm.page_table.as_entire_binding()),
                     (41, &vsm.pool_view),
                 ));
+                if let Some(mask) = virtual_shadow_mask {
+                    layout_key |= MeshPipelineViewLayoutKey::VIRTUAL_SHADOW_MASK;
+                    entries = entries.extend_with_indices(((42, &mask.0.default_view),));
+                }
             }
 
             if let Some(view_oit_settings_offset) = view_oit_settings_offset {
