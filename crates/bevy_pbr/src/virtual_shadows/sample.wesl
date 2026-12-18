@@ -113,6 +113,12 @@ fn ray_traced_visibility(
             below = height;
         }
         lit += select(1u, 0u, hit);
+        // Adaptive ray count (Unreal's): when the first two rays agree, the pixel is taken to be
+        // fully lit or fully shadowed; only penumbra pixels trace every ray. The temporal
+        // anti-aliasing hides the rare penumbra pixel this misses.
+        if r == 1u && rays > 2u && (lit == 0u || lit == 2u) {
+            return f32(lit) * 0.5;
+        }
     }
     return f32(lit) / f32(max(rays, 1u));
 }
