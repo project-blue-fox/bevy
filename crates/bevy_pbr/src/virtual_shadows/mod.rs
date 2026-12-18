@@ -15,7 +15,9 @@
 //! With [`VirtualShadowMap::static_separation`] (Unreal's), the pool holds a static layer below the
 //! combined one that samplers read. A page renders its static casters (meshlets, standard meshes
 //! without `MESH_FLAGS_VSM_DYNAMIC_BIT`) only when it is new or a static caster changed
-//! (`ENTRY_STATIC_RENDER`, both layers cleared, static casters write both). Dynamic casters (skinned,
+//! (`ENTRY_STATIC_RENDER`); pages under dynamic casters also keep them in their static layer
+//! (`ENTRY_STATIC_VALID`; other pages skip those writes, and render their static casters again when
+//! a dynamic caster first comes over them). Dynamic casters (skinned,
 //! morphed, or with [`DynamicShadowCaster`](bevy_light::DynamicShadowCaster)) mark the requested pages
 //! under them each frame from the standard-mesh preprocessing; next frame such a page, when requested,
 //! copies its static layer into the combined one and only the dynamic casters draw over it. So wind
@@ -1214,6 +1216,102 @@ mod tests {
         assert_eq!(ALLOC_STATE_SIZE, 29 * 4);
         assert_eq!(ALLOC_DISPATCH_OFFSET, 19 * 4);
         assert_eq!(CLEAR_DISPATCH_OFFSET, 22 * 4);
+    }
+
+    // `types.wesl`'s page-table flags.
+    const MAPPED: u32 = 0x8000_0000;
+    const DIRTY: u32 = 0x4000_0000;
+    const RENDER: u32 = 0x2000_0000;
+    const REQUESTED: u32 = 0x1000_0000;
+    const STATIC_RENDER: u32 = 0x0800_0000;
+    const DYNAMIC: u32 = 0x0400_0000;
+    const DYNAMIC_NEXT: u32 = 0x0200_0000;
+    const STATIC_VALID: u32 = 0x0100_0000;
+
+    /// `types.wesl`'s `roll_entry_flags`.
+    fn roll(entry: u32) -> u32 {
+        let cleared = entry & !(RENDER | REQUESTED | STATIC_RENDER | DYNAMIC | DYNAMIC_NEXT);
+        cleared
+            | if entry & DYNAMIC_NEXT != 0 {
+                DYNAMIC
+            } else {
+                0
+            }
+    }
+
+    /// `management.wesl`'s `collect_requests` for a mapped page.
+    fn collect(mut entry: u32, separation: bool) -> u32 {
+        if entry & REQUESTED == 0 {
+            if entry & DYNAMIC != 0 {
+                entry |= DIRTY;
+            }
+            return entry;
+        }
+        let dynamic = entry & DYNAMIC != 0 && separation;
+        if entry & DIRTY != 0 || (dynamic && entry & STATIC_VALID == 0) {
+            (entry & !(DIRTY | STATIC_VALID))
+                | RENDER
+                | STATIC_RENDER
+                | if dynamic { STATIC_VALID } else { 0 }
+        } else if dynamic {
+            entry | RENDER
+        } else {
+            entry
+        }
+    }
+
+    #[test]
+    fn dynamic_marks_take_effect_the_next_frame_and_then_fade() {
+        // Marked this frame (after the page management), dynamic next frame.
+        let entry = roll(MAPPED | RENDER | REQUESTED | DYNAMIC_NEXT | 7);
+        assert_eq!(entry, MAPPED | DYNAMIC | 7);
+        // Not marked again: static the frame after.
+        assert_eq!(roll(entry), MAPPED | 7);
+        // The static layer and dirtiness outlive the frame.
+        assert_eq!(
+            roll(MAPPED | DIRTY | STATIC_VALID),
+            MAPPED | DIRTY | STATIC_VALID
+        );
+    }
+
+    #[test]
+    fn a_dynamic_page_renders_its_dynamic_casters_over_its_static_layer() {
+        let requested = MAPPED | REQUESTED;
+        // First time under a dynamic caster: the static casters render too, into the static layer.
+        let first = collect(requested | DYNAMIC, true);
+        assert_eq!(
+            first & (RENDER | STATIC_RENDER | STATIC_VALID),
+            RENDER | STATIC_RENDER | STATIC_VALID
+        );
+        // Then only the dynamic casters, every frame.
+        let next = collect(roll(first | DYNAMIC_NEXT) | REQUESTED, true);
+        assert_eq!(
+            next & (RENDER | STATIC_RENDER | STATIC_VALID),
+            RENDER | STATIC_VALID
+        );
+        // A static caster changed: everything renders, the static layer stays.
+        let dirty = collect(next | DIRTY, true);
+        assert_eq!(
+            dirty & (RENDER | STATIC_RENDER | STATIC_VALID | DIRTY),
+            RENDER | STATIC_RENDER | STATIC_VALID
+        );
+        // A page without dynamic casters keeps no static layer, and is cached.
+        assert_eq!(
+            collect(requested | STATIC_VALID | DIRTY, true) & STATIC_VALID,
+            0
+        );
+        assert_eq!(collect(requested, true) & RENDER, 0);
+        // Without static separation, dynamic marks change nothing.
+        assert_eq!(collect(requested | DYNAMIC, false) & RENDER, 0);
+    }
+
+    #[test]
+    fn a_dynamic_page_left_alone_renders_in_full_when_needed_again() {
+        // Not requested while a dynamic caster may move on.
+        let entry = collect(MAPPED | DYNAMIC | STATIC_VALID, true);
+        assert_ne!(entry & DIRTY, 0);
+        let later = collect(roll(entry) | REQUESTED, true);
+        assert_ne!(later & STATIC_RENDER, 0);
     }
 
     #[test]

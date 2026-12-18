@@ -9,20 +9,22 @@
 //!    page edge, for filtering).
 //! 3. `collect_requests`: requested mapped pages are kept, and queued for rendering when dirty (their
 //!    static casters too: `ENTRY_STATIC_RENDER`) or, with static separation, when a dynamic caster
-//!    overlapped them last frame (only the dynamic casters); requested pages without memory are queued
+//!    overlapped them last frame (only the dynamic casters, over the static layer such a page keeps:
+//!    `ENTRY_STATIC_VALID`; a page without one renders its static casters into it first); requested pages without memory are queued
 //!    for allocation. The coarsest levels are requested in full. A dynamic page that is not requested
 //!    turns dirty: its combined layer keeps a dynamic caster that may move on.
 //! 4. `classify_pool`, `prefix`, `scatter_pool`: list the physical pages that can be handed out, free
 //!    ones first, then cached pages not requested for the longest (age buckets: an approximate LRU).
 //! 5. `allocate`: queued requests take pages from that list; an evicted page's old entry is cleared.
 //! 6. `prepare_clear`, `clear_pages`: pages whose static casters render are cleared to the farthest
-//!    depth (both layers); pages that render only their dynamic casters copy the static layer into the
+//!    depth (and their static layer, if they keep one); pages that render only their dynamic casters copy the static layer into the
 //!    combined one.
 //! 7. `build_mask_base`, `build_mask_mip`: the render mask (`MASK_RENDER`, `MASK_STATIC_RENDER`).
 
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED,
-    ENTRY_STATIC_RENDER, ENTRY_DYNAMIC, NO_ENTRY, FLAG_INVALIDATE_ALL, FLAG_STATIC_SEPARATION,
+    ENTRY_STATIC_RENDER, ENTRY_DYNAMIC, ENTRY_STATIC_VALID, NO_ENTRY, FLAG_INVALIDATE_ALL,
+    FLAG_STATIC_SEPARATION,
     LEVEL_FLAG_RESET, MASK_RENDER, MASK_STATIC_RENDER, MASK_REQUESTED, VirtualShadowUniform,
     level_for_distance,
     world_page, page_slot, region_page_in_slot, entry_index, pool_page_origin, mask_level_size,
@@ -240,11 +242,16 @@ fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicAdd(&alloc.requested_count, 1u);
     if (entry & ENTRY_MAPPED) != 0u {
         physical_pages[entry & ENTRY_PHYS_MASK].last_requested = vsm.frame;
-        if (entry & ENTRY_DIRTY) != 0u {
-            entry = (entry & ~ENTRY_DIRTY) | ENTRY_RENDER | ENTRY_STATIC_RENDER;
+        let separation = (vsm.flags & FLAG_STATIC_SEPARATION) != 0u;
+        let dynamic = (entry & ENTRY_DYNAMIC) != 0u && separation;
+        if (entry & ENTRY_DIRTY) != 0u || (dynamic && (entry & ENTRY_STATIC_VALID) == 0u) {
+            // The static casters render; a page under dynamic casters keeps them in its static
+            // layer too.
+            entry = (entry & ~(ENTRY_DIRTY | ENTRY_STATIC_VALID)) | ENTRY_RENDER | ENTRY_STATIC_RENDER
+                | select(0u, ENTRY_STATIC_VALID, dynamic);
             render_list[atomicAdd(&alloc.render_count, 1u)] = e;
             atomicAdd(&alloc.static_render_count, 1u);
-        } else if (entry & ENTRY_DYNAMIC) != 0u && (vsm.flags & FLAG_STATIC_SEPARATION) != 0u {
+        } else if dynamic {
             entry |= ENTRY_RENDER;
             render_list[atomicAdd(&alloc.render_count, 1u)] = e;
             atomicAdd(&alloc.dynamic_render_count, 1u);
@@ -351,11 +358,10 @@ fn clear_pages(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = render_list[id.z];
     let entry = atomicLoad(&page_table[e]);
     let combined = pool_page_origin(entry & ENTRY_PHYS_MASK, vsm.pool_columns) + id.xy;
-    let separation = (vsm.flags & FLAG_STATIC_SEPARATION) != 0u;
     let static_texel = combined + vec2(0u, vsm.static_row_offset);
     if (entry & ENTRY_STATIC_RENDER) != 0u {
         textureStore(pool, combined, vec4(0u));
-        if separation {
+        if (entry & ENTRY_STATIC_VALID) != 0u {
             textureStore(pool, static_texel, vec4(0u));
         }
     } else {

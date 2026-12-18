@@ -27,6 +27,10 @@ const ENTRY_DYNAMIC: u32 = 0x04000000u;
 /// A dynamic caster overlaps the page this frame (set by the standard-mesh preprocessing, after the
 /// page management); `update_entries` turns it into `ENTRY_DYNAMIC` next frame.
 const ENTRY_DYNAMIC_NEXT: u32 = 0x02000000u;
+/// The page's static layer holds its static casters. Only pages under dynamic casters keep one: the
+/// static casters of other pages write only the combined layer, and such a page renders its static
+/// casters again (`ENTRY_STATIC_RENDER`) when a dynamic caster first comes over it.
+const ENTRY_STATIC_VALID: u32 = 0x01000000u;
 
 /// A physical page that no entry owns.
 const NO_ENTRY: u32 = 0xFFFFFFFFu;

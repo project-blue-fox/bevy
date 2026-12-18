@@ -27,8 +27,9 @@
 //! [`DynamicShadowCaster`](bevy_light::DynamicShadowCaster)) are dynamic: the preprocessing marks the
 //! requested pages under them each frame (`ENTRY_DYNAMIC_NEXT`, so they render again next frame) and
 //! draws them into every page rendered. Static instances draw only into pages whose static casters
-//! render (`MASK_STATIC_RENDER` of the render mask), into both pool layers. Each draw's class is in
-//! its slot (`raster.wesl`'s `selected_is_dynamic`).
+//! render (`MASK_STATIC_RENDER` of the render mask), and also into the static layer of pages under
+//! dynamic casters (`ENTRY_STATIC_VALID`). Each draw's class is in its slot (`raster.wesl`'s
+//! `selected_is_dynamic`).
 //!
 //! # Materials with their own shaders
 //!

@@ -19,7 +19,8 @@
 //!
 //! Each draw is static or dynamic (`selected_is_dynamic`, a bit of the slot; z carries it to the
 //! fragment shader with the level). Static draws (instances without `MESH_FLAGS_VSM_DYNAMIC_BIT`) write
-//! only pages whose static casters render this frame (`ENTRY_STATIC_RENDER`), into both pool layers;
+//! only pages whose static casters render this frame (`ENTRY_STATIC_RENDER`), into the combined layer
+//! and, on pages under dynamic casters (`ENTRY_STATIC_VALID`), the static layer;
 //! dynamic draws write every page rendered this frame, into the combined layer only. Pages that render
 //! only their dynamic casters got their static depth copied into the combined layer by the page
 //! management, so the order of the atomic writes does not matter. Without static separation every
@@ -32,8 +33,8 @@
 //! keep the winding of Bevy's cascades: framebuffer row 0 is the level's last texel row.
 
 import package::virtual_shadows::types::{
-    PAGE_SIZE, MAX_LEVELS, ENTRY_PHYS_MASK, ENTRY_RENDER, ENTRY_STATIC_RENDER,
-    FLAG_STATIC_SEPARATION, VirtualShadowUniform, page_slot, entry_index, pool_page_origin,
+    PAGE_SIZE, MAX_LEVELS, ENTRY_PHYS_MASK, ENTRY_RENDER, ENTRY_STATIC_RENDER, ENTRY_STATIC_VALID,
+    VirtualShadowUniform, page_slot, entry_index, pool_page_origin,
 };
 
 @group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
@@ -106,8 +107,8 @@ fn draw_from_depth(depth: f32) -> vec2<u32> {
 
 /// Writes the depth of `world_position` at the fragment `frag_coord` (`@builtin(position)`) into the
 /// page of the fragment's level, where the page is rendered this frame (a static draw: where its static
-/// casters are, into both layers); the nearest caster wins (`textureAtomicMax` of the depth's bits,
-/// larger nearer the light).
+/// casters are, and into the static layer too where the page keeps one); the nearest caster wins
+/// (`textureAtomicMax` of the depth's bits, larger nearer the light).
 fn write_depth(frag_coord: vec4<f32>, world_position: vec3<f32>) {
     let draw = draw_from_depth(frag_coord.z);
     let level = draw.x;
@@ -124,7 +125,7 @@ fn write_depth(frag_coord: vec4<f32>, world_position: vec3<f32>) {
     let depth = (vsm.levels[level].clip_from_world * vec4(world_position, 1.0)).z;
     let bits = bitcast<u32>(clamp(depth, 0.0, 1.0));
     textureAtomicMax(pool, physical, bits);
-    if !dynamic && (vsm.flags & FLAG_STATIC_SEPARATION) != 0u {
+    if !dynamic && (entry & ENTRY_STATIC_VALID) != 0u {
         // A named coordinate: naga's MSL output of an atomic's coordinate expression lost its
         // parentheses.
         let static_texel = physical + vec2(0u, vsm.static_row_offset);
