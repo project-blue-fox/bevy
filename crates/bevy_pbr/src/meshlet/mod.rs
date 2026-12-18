@@ -13,6 +13,7 @@ mod persistent_buffer_impls;
 mod pipelines;
 mod resource_manager;
 mod shadow_changes;
+mod virtual_shadow;
 mod visibility_buffer_raster_node;
 
 pub(crate) use self::{
@@ -153,6 +154,8 @@ impl Plugin for MeshletPlugin {
         load_shader_library!(app, "visibility_buffer_resolve.wesl");
         load_shader_library!(app, "cull_shared.wesl");
         embedded_asset!(app, "clear_visibility_buffer.wesl");
+        embedded_asset!(app, "virtual_shadow_cull.wesl");
+        embedded_asset!(app, "virtual_shadow_raster.wesl");
         embedded_asset!(app, "cull_instances.wesl");
         embedded_asset!(app, "cull_bvh.wesl");
         embedded_asset!(app, "cull_clusters.wesl");
@@ -212,7 +215,12 @@ impl Plugin for MeshletPlugin {
                 (
                     check_meshlet_features,
                     (
-                        (init_resource_manager_system, init_meshlet_pipelines).chain(),
+                        (
+                            init_resource_manager_system,
+                            init_meshlet_pipelines,
+                            virtual_shadow::init_meshlet_virtual_shadow_pipelines,
+                        )
+                            .chain(),
                         init_meshlet_mesh_manager,
                     ),
                 )
@@ -231,6 +239,8 @@ impl Plugin for MeshletPlugin {
                         .in_set(RenderSystems::PrepareResources)
                         .run_if(resource_exists::<ResourceManager>),
                     prepare_meshlet_view_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    virtual_shadow::prepare_meshlet_virtual_shadow_resources
+                        .in_set(RenderSystems::PrepareBindGroups),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
                     prepare_material_meshlet_meshes_main_opaque_pass
                         .in_set(RenderSystems::QueueMeshes)
@@ -269,6 +279,8 @@ impl Plugin for MeshletPlugin {
                     meshlet_main_opaque_pass
                         .before(main_opaque_pass_3d)
                         .in_set(Core3dSystems::MainPass),
+                    virtual_shadow::meshlet_virtual_shadow_raster
+                        .in_set(crate::virtual_shadows::VirtualShadowSystems::Raster),
                 ),
             );
     }

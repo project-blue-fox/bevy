@@ -32,15 +32,15 @@ use binding_types::*;
 #[derive(Resource)]
 pub struct ResourceManager {
     /// Intermediate buffer of cluster IDs for use with rasterizing the visibility buffer
-    visibility_buffer_raster_clusters: Buffer,
+    pub(super) visibility_buffer_raster_clusters: Buffer,
     /// Intermediate buffer of previous counts of clusters in rasterizer buckets
     pub visibility_buffer_raster_cluster_prev_counts: Buffer,
     /// Intermediate buffer of count of clusters to software rasterize
     software_raster_cluster_count: Buffer,
     /// BVH traversal queues
-    bvh_traversal_queues: [Buffer; 2],
+    pub(super) bvh_traversal_queues: [Buffer; 2],
     /// Cluster cull candidate queue
-    cluster_cull_candidate_queue: Buffer,
+    pub(super) cluster_cull_candidate_queue: Buffer,
     /// Rightmost slot index of [`Self::visibility_buffer_raster_clusters`], [`Self::bvh_traversal_queues`], and [`Self::cluster_cull_candidate_queue`]
     cull_queue_rightmost_slot: u32,
 
@@ -626,7 +626,7 @@ pub struct MeshletViewBindGroups {
 /// meshlet shaders run without bounds checks: when the words stopped at the last hidden instance
 /// (an empty vector for a camera that hides nothing), instance culling read past the end of the
 /// buffer, and the bits it found there hid random instances, the same ones frame after frame.
-fn instance_visibility_words(
+pub(super) fn instance_visibility_words(
     instances: &[(MainEntity, RenderLayers, bool)],
     view_layers: &RenderLayers,
     shadow_view: bool,

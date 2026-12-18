@@ -559,6 +559,33 @@ pub struct VirtualShadowMapState {
     entry_count: u32,
 }
 
+impl VirtualShadowMapState {
+    /// The sanitized settings.
+    pub fn settings(&self) -> &VirtualShadowMap {
+        &self.settings
+    }
+
+    /// The per-frame uniform (`VirtualShadowUniform`).
+    pub fn uniform_binding(&self) -> Option<BindingResource<'_>> {
+        self.gpu.uniform.binding()
+    }
+
+    /// The page table: one `u32` entry per page of every level.
+    pub fn page_table(&self) -> &Buffer {
+        &self.gpu.page_table
+    }
+
+    /// The render mask: per level, every mip of the pages rendered this frame.
+    pub fn render_mask(&self) -> &Buffer {
+        &self.gpu.render_mask
+    }
+
+    /// The physical page pool (`R32Uint`, storage and atomics).
+    pub fn pool_view(&self) -> &TextureView {
+        &self.gpu.pool_view
+    }
+}
+
 fn prepare_virtual_shadow_maps(
     mut commands: Commands,
     device: Res<RenderDevice>,
