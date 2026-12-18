@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
-use bevy_camera::{visibility::RenderLayers, Camera, Camera3d};
+use bevy_camera::{visibility::RenderLayers, Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
     prepass::{DepthPrepass, ViewPrepassTextures},
@@ -40,7 +40,7 @@ use bevy_render::{
     },
     settings::WgpuFeatures,
     sync_world::RenderEntity,
-    view::{Msaa, ViewUniformOffset, ViewUniforms},
+    view::{ExtractedView, Msaa, ViewUniformOffset, ViewUniforms},
     Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_shader::{load_shader_library, ShaderDefVal};
@@ -200,6 +200,7 @@ pub struct VirtualShadowUniform {
     filter_rays: u32,
     filter_samples: u32,
     mark_margin_texels: f32,
+    pixel_footprint: f32,
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
@@ -607,10 +608,12 @@ fn prepare_virtual_shadow_maps(
     mut views: Query<(
         Entity,
         &ViewVirtualShadowMap,
+        &ExtractedView,
+        Option<&MainPassResolutionOverride>,
         Option<&mut VirtualShadowMapState>,
     )>,
 ) {
-    for (entity, view, state) in &mut views {
+    for (entity, view, extracted_view, resolution_override, state) in &mut views {
         let settings = &view.settings;
         let is_fresh = !matches!(&state, Some(state) if state.settings == *settings);
         let mut fresh = None;
@@ -642,6 +645,10 @@ fn prepare_virtual_shadow_maps(
             state.gpu.stats_readback.unmap();
             state.gpu.stats_state.store(STATS_IDLE, Ordering::Release);
             if let Some(w) = words {
+                bevy_log::debug!(
+                    "virtual shadow pages: requested {} cached {} rendered {} allocated {} overflow {}",
+                    w[25], w[26], w[1], w[0], w[2]
+                );
                 stats.set(VirtualShadowMapFrameStats {
                     allocated: w[0],
                     rendered: w[1],
@@ -654,12 +661,21 @@ fn prepare_virtual_shadow_maps(
         }
 
         let previous = state.clipmap.as_ref();
+        // A pixel's world size at unit distance (perspective; 0 otherwise: levels follow coverage).
+        let projection = extracted_view.clip_from_view;
+        let rows = resolution_override.map_or(extracted_view.viewport.w, |o| o.0.y) as f32;
+        let pixel_footprint = if projection.w_axis.w == 0.0 && rows > 0.0 {
+            2.0 / (projection.y_axis.y * rows)
+        } else {
+            0.0
+        };
         let clipmap = VirtualShadowClipmap::new(
             settings,
             view.light_from_world,
             view.camera_position,
             previous.filter(|_| state.light_from_world == view.light_from_world),
-        );
+        )
+        .with_pixel_footprint(pixel_footprint);
         let mut flags = 0;
         if is_fresh || state.light_from_world != view.light_from_world {
             flags |= FLAG_INVALIDATE_ALL;
@@ -732,6 +748,7 @@ fn prepare_virtual_shadow_maps(
             filter_rays: rays,
             filter_samples: samples,
             mark_margin_texels: 2.0,
+            pixel_footprint: clipmap.pixel_footprint,
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);

@@ -56,22 +56,34 @@ struct VirtualShadowUniform {
     filter_rays: u32,
     filter_samples: u32,
     mark_margin_texels: f32,
+    pixel_footprint: f32,
     levels: array<VirtualShadowLevel, MAX_LEVELS>,
 }
 
 /// The level index a receiver at `distance` from the camera reads first (before checking it lies in
-/// the region), or -1 beyond the last level. Matches `VirtualShadowClipmap::level_for_distance`.
+/// the region), or -1 beyond the last level. Matches `bevy_light::virtual_shadow::level_index`: the
+/// coarser of the level whose texel matches the pixel footprint and the finest level that reaches.
 fn level_for_distance(
     distance: f32,
     first_level: i32,
     lod_bias: f32,
     pages_per_side: u32,
     level_count: u32,
+    pixel_footprint: f32,
+    virtual_size: u32,
 ) -> i32 {
+    let d = max(distance, 1e-30);
     let reach = 1.0 - 1.0 / (f32(pages_per_side) * 0.5);
-    let level = i32(ceil(log2(max(distance, 1e-30) / reach)) + round(lod_bias));
-    let index = max(level - first_level, 0);
-    return select(-1, index, index < i32(level_count));
+    let coverage = ceil(log2(d / reach));
+    var resolution = coverage + round(lod_bias);
+    if pixel_footprint > 0.0 {
+        resolution = round(log2(d * pixel_footprint * f32(virtual_size) * 0.5) + lod_bias);
+    }
+    // Coverage decides whether a level reaches at all; resolution may ask for a coarser level than
+    // the last, which then serves with finer texels than needed.
+    let coverage_index = max(i32(coverage) - first_level, 0);
+    let resolution_index = clamp(i32(resolution) - first_level, 0, i32(level_count) - 1);
+    return select(-1, max(coverage_index, resolution_index), coverage_index < i32(level_count));
 }
 
 /// The world page of a light-space position at a level with pages `page_size` wide.

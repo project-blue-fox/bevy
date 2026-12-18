@@ -359,9 +359,9 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_cull_instances"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(cull_begin);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(true));
-        pass.set_pipeline(cull_begin);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(cull_instances);
         pass.dispatch_workgroups(instance_manager.scene_instance_count.div_ceil(128), 1, 1);
@@ -379,9 +379,9 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_cull_bvh"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(cull_bvh);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(read == 0));
-        pass.set_pipeline(cull_bvh);
         pass.dispatch_workgroups_indirect(&resources.indirect, BVH_DISPATCH[read]);
     }
     {
@@ -390,9 +390,9 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_cull_clusters"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(cull_clusters);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(true));
-        pass.set_pipeline(cull_clusters);
         pass.dispatch_workgroups_indirect(&resources.indirect, CLUSTER_DISPATCH);
         pass.set_pipeline(prepare_raster);
         pass.dispatch_workgroups(1, 1, 1);
@@ -403,10 +403,10 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_software_raster"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(software_raster);
         pass.set_bind_group(0, &resources.raster_bind_group, &[view_offset.offset]);
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
-        pass.set_pipeline(software_raster);
         pass.dispatch_workgroups_indirect(&resources.indirect, SW_DISPATCH);
     }
     {
@@ -427,12 +427,12 @@ pub fn meshlet_virtual_shadow_raster(
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_pipeline(hardware_raster);
         let size = resources.virtual_size as f32;
         pass.set_viewport(0.0, 0.0, size, size, 0.0, 1.0);
         pass.set_bind_group(0, &resources.raster_bind_group, &[view_offset.offset]);
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
-        pass.set_pipeline(hardware_raster);
         pass.draw_indirect(&resources.indirect, HW_DRAW);
     }
     encoder.pop_debug_group();

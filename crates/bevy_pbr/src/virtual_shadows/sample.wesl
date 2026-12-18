@@ -64,6 +64,8 @@ fn fetch_virtual_shadow(
         (*vsm).lod_bias,
         (*vsm).pages_per_side,
         (*vsm).level_count,
+        (*vsm).pixel_footprint,
+        (*vsm).virtual_size,
     );
     if first < 0 { return 1.0; }
     for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
@@ -94,16 +96,24 @@ fn virtual_shadow_debug(output_color: vec3<f32>, frag_position: vec4<f32>) -> ve
         (*vsm).lod_bias,
         (*vsm).pages_per_side,
         (*vsm).level_count,
+        (*vsm).pixel_footprint,
+        (*vsm).virtual_size,
     );
-    if first < 0 { return output_color; }
-    var color = vec3(0.0);
+    if mode == 4u {
+        return vec3(f32((*vsm).level_count) / 16.0, f32(first + 1) / 16.0, f32((*vsm).frame % 64u) / 64.0) * 8000.0;
+    }
+    if first < 0 { return vec3(8000.0, 8000.0, 0.0); }
+    // Magenta: no level holds a mapped page for this receiver.
+    var color = vec3(1.0, 0.0, 1.0);
     for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
         let level = (*vsm).levels[i];
         let texel = vec2<i32>(floor((light.xy - level.origin) / level.texel_size));
         let entry = texel_entry(i, level, texel);
         if (entry & ENTRY_MAPPED) == 0u { continue; }
         if mode == 1u {
-            color = hsv_to_rgb(vec3(f32(i) / 8.0 * PI_2, 1.0, 1.0));
+            // The level read; darker when a coarser level than the first stands in.
+            let value = select(0.5, 1.0, i == u32(first));
+            color = hsv_to_rgb(vec3(f32(i) / 8.0 * PI_2, 1.0, value));
         } else if mode == 2u {
             let p = entry & ENTRY_PHYS_MASK;
             color = hsv_to_rgb(vec3(f32((p * 2654435761u) >> 8u) / 16777216.0 * PI_2, 0.8, 1.0));
