@@ -49,6 +49,7 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
     resource_manager: Res<ResourceManager>,
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
+    render_device: Res<RenderDevice>,
 ) {
     let cull = load_embedded_asset!(asset_server.as_ref(), "virtual_shadow_cull.wesl");
     let raster = load_embedded_asset!(asset_server.as_ref(), "virtual_shadow_raster.wesl");
@@ -74,6 +75,7 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
                 write(),
                 write(),
                 write(),
+                write(),
             ),
         ),
     );
@@ -83,6 +85,7 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
             ShaderStages::COMPUTE | ShaderStages::VERTEX | ShaderStages::FRAGMENT,
             (
                 uniform_buffer::<crate::virtual_shadows::VirtualShadowUniform>(false),
+                read(),
                 read(),
             ),
         ),
@@ -101,6 +104,14 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
         })
     };
     let raster_defs = || vec!["MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into()];
+    // The hardware raster clips each cluster to the pages it covers (vertex stage only).
+    let mut vertex_defs = raster_defs();
+    if render_device
+        .features()
+        .contains(WgpuFeatures::CLIP_DISTANCES)
+    {
+        vertex_defs.push("VSM_CLIP_DISTANCES".into());
+    }
     commands.insert_resource(MeshletVirtualShadowPipelines {
         cull_begin: compute("cull_begin"),
         cull_instances: compute("cull_instances"),
@@ -122,7 +133,7 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
             immediate_size: 4,
             vertex: VertexState {
                 shader: raster.clone(),
-                shader_defs: raster_defs(),
+                shader_defs: vertex_defs,
                 entry_point: Some("vertex".into()),
                 ..default()
             },
@@ -217,7 +228,24 @@ pub(crate) struct MeshletVirtualShadowResources {
 pub(crate) struct MeshletVirtualShadowBuffers {
     state: Buffer,
     raster_clusters: Buffer,
+    /// The pages each hardware-rasterized cluster covers (`virtual_shadow_cull.wesl`'s
+    /// `raster_rects`), for [`RASTER_RECT_SHARE`] of the slots.
+    raster_rects: Buffer,
     slots: u32,
+}
+
+/// Hardware-rasterized clusters (large ones) with a page rectangle to clip to, as a share of the
+/// cluster slots: 1 in 8 (32 MB at the default 2^25 slots). Clusters beyond it are drawn unclipped,
+/// correct but over their whole footprint.
+const RASTER_RECT_SHARE: u32 = 8;
+
+fn raster_rects_buffer(device: &RenderDevice, slots: u32) -> Buffer {
+    device.create_buffer(&BufferDescriptor {
+        label: Some("meshlet_virtual_shadow_raster_rects"),
+        size: u64::from((slots / RASTER_RECT_SHARE).max(1)) * 8,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
 }
 
 pub(crate) fn prepare_meshlet_virtual_shadow_resources(
@@ -284,6 +312,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                     usage: BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 }),
+                raster_rects: raster_rects_buffer(&device, slots),
                 slots,
             });
         if own.slots != slots {
@@ -293,10 +322,12 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 usage: BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
+            own.raster_rects = raster_rects_buffer(&device, slots);
             own.slots = slots;
         }
         let state_buffer = own.state.clone();
         let raster_clusters = own.raster_clusters.clone();
+        let raster_rects = own.raster_rects.clone();
         let indirect_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("meshlet_virtual_shadow_indirect"),
             size: STATE_SIZE,
@@ -331,6 +362,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 raster_clusters.as_entire_binding(),
                 state_buffer.as_entire_binding(),
                 sw_count.as_entire_binding(),
+                raster_rects.as_entire_binding(),
             )),
         );
         let raster_bind_group = device.create_bind_group(
@@ -351,7 +383,11 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
         let raster_vsm_bind_group = device.create_bind_group(
             "meshlet_virtual_shadow_raster_vsm",
             &pipeline_cache.get_bind_group_layout(&pipelines.raster_vsm_layout),
-            &BindGroupEntries::sequential((uniform, state.page_table().as_entire_binding())),
+            &BindGroupEntries::sequential((
+                uniform,
+                state.page_table().as_entire_binding(),
+                raster_rects.as_entire_binding(),
+            )),
         );
         let virtual_size = state.settings().virtual_size;
         // The hardware raster needs a target as large as its viewport (a level's virtual size). It is

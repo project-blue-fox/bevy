@@ -72,6 +72,10 @@ var<immediate> constants: Constants;
 @group(0) @binding(12) var<storage, read_write> raster_clusters: array<InstancedOffset>;
 @group(0) @binding(13) var<storage, read_write> state: CullState;
 @group(0) @binding(14) var<storage, read_write> sw_count: atomic<u32>;
+/// Per hardware-rasterized cluster (its index from the right end of `raster_clusters`): the pages its
+/// draw has to cover (`pack_rect`), for the raster's clip distances. Clusters past its length are drawn
+/// unclipped.
+@group(0) @binding(15) var<storage, read_write> raster_rects: array<vec2<u32>>;
 
 /// Resets the counters and the indirect arguments.
 @compute
@@ -123,6 +127,54 @@ fn rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
         }
     }
     return false;
+}
+
+/// The pages of `level_index` whose static casters render this frame under the light-space bounds
+/// `bounds` (`light_bounds`): their bounding rectangle (region-relative pages, `min.xy`, `max.xy`
+/// inclusive), found on the coarsest render mask mip where the bounds span at most 8 cells. A large
+/// cluster's draw is clipped to it: without, its triangles rasterize over the level wherever they reach
+/// (a floor of Sponza or a street of the Bistro over millions of texels), although only a few pages
+/// under it render. `max < min` when no page renders.
+fn render_rect(level_index: u32, bounds: vec4<f32>) -> vec4<u32> {
+    let none = vec4(1u, 1u, 0u, 0u);
+    let level = vsm.levels[level_index];
+    let page_size = level.texel_size * f32(PAGE_SIZE);
+    let first = vec2<i32>(floor(bounds.xy / page_size)) - level.origin_page;
+    let last_page = vec2<i32>(floor(bounds.zw / page_size)) - level.origin_page;
+    let last = i32(vsm.pages_per_side) - 1;
+    if any(last_page < vec2(0)) || any(first > vec2(last)) {
+        return none;
+    }
+    let lo = vec2<u32>(clamp(first, vec2(0), vec2(last)));
+    let hi = vec2<u32>(clamp(last_page, vec2(0), vec2(last)));
+    let n = vsm.pages_per_side;
+    var mip = 0u;
+    while any(((hi - lo) >> vec2(mip)) > vec2(7u)) {
+        mip += 1u;
+    }
+    let a = lo >> vec2(mip);
+    let b = hi >> vec2(mip);
+    let size = n >> mip;
+    let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
+    var cells_min = vec2(0xffffffffu);
+    var cells_max = vec2(0u);
+    for (var y = a.y; y <= b.y; y += 1u) {
+        for (var x = a.x; x <= b.x; x += 1u) {
+            if (render_mask[base + y * size + x] & MASK_STATIC_RENDER) != 0u {
+                cells_min = min(cells_min, vec2(x, y));
+                cells_max = max(cells_max, vec2(x, y));
+            }
+        }
+    }
+    if any(cells_min > cells_max) {
+        return none;
+    }
+    return vec4(max(cells_min << vec2(mip), lo), min(((cells_max + 1u) << vec2(mip)) - 1u, hi));
+}
+
+/// A rectangle of `render_rect` in a slot of `raster_rects` (`virtual_shadow_raster.wesl` unpacks it).
+fn pack_rect(rect: vec4<u32>) -> vec2<u32> {
+    return vec2(rect.x | (rect.y << 16u), rect.z | (rect.w << 16u));
 }
 
 /// The light-space x and y bounds of a local-space box placed by `world_from_local`.
@@ -281,6 +333,9 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
             return;
         }
         slot = constants.rightmost_slot - hw;
+        if hw < arrayLength(&raster_rects) {
+            raster_rects[hw] = pack_rect(render_rect(level, bounds));
+        }
     }
     raster_clusters[slot] = entry;
     atomicAdd(&state.clusters, 1u);

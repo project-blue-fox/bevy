@@ -4,6 +4,10 @@
 //! static: with static separation they also write the static layer of pages under dynamic casters
 //! (`ENTRY_STATIC_VALID`), which then render only their dynamic casters over that depth.
 //!
+//! A hardware-rasterized cluster is clipped to the pages it has to cover (`raster_rects`, from the cull)
+//! with clip distances where the device has them (`VSM_CLIP_DISTANCES`, vertex stage only: a fragment
+//! input cannot carry them, hence `FragmentInput`).
+//!
 //! The level's clip space is mirrored against Bevy's cascades (texel rows grow with light-space y), so
 //! the software rasterizer swaps the winding to keep culling the faces Bevy's shadow passes cull.
 
@@ -25,11 +29,17 @@ import package::virtual_shadows::types::{
 };
 import bevy_render::maths::affine3_to_square;
 
+@if(VSM_CLIP_DISTANCES)
+enable clip_distances;
+
 const LEVEL_SHIFT: u32 = 28u;
 const INSTANCE_MASK: u32 = 0x0FFFFFFFu;
 
 @group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
 @group(1) @binding(1) var<storage, read> page_table: array<u32>;
+/// The pages each hardware-rasterized cluster covers (`pack_rect` in `virtual_shadow_cull.wesl`), by
+/// its draw instance.
+@group(1) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
 
 var<immediate> rightmost_slot: u32;
 
@@ -145,6 +155,29 @@ struct VertexOutput {
     @location(0) @interpolate(flat) level: u32,
     /// The depth, outside the clip volume's z so that no caster is clipped towards the light.
     @location(1) depth: f32,
+    @if(VSM_CLIP_DISTANCES)
+    @builtin(clip_distances) clip_distances: array<f32, 4>,
+}
+
+/// `VertexOutput` without the clip distances.
+struct FragmentInput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) level: u32,
+    @location(1) depth: f32,
+}
+
+/// Distances of the level's clip position `clip` inside the pages the hardware-rasterized cluster
+/// `hw_index` has to cover, in texels (negative outside); unclipped past `raster_rects`.
+fn page_clip_distances(hw_index: u32, clip: vec2<f32>) -> array<f32, 4> {
+    if hw_index >= arrayLength(&raster_rects) {
+        return array(1.0, 1.0, 1.0, 1.0);
+    }
+    let packed = raster_rects[hw_index];
+    let lo = vec2<f32>(vec2(packed.x & 0xffffu, packed.x >> 16u) * PAGE_SIZE);
+    let hi = vec2<f32>((vec2(packed.y & 0xffffu, packed.y >> 16u) + 1u) * PAGE_SIZE);
+    // The level's texel, row 0 at the top, as the fragment addresses it.
+    let texel = vec2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5) * f32(vsm.virtual_size);
+    return array(texel.x - lo.x, hi.x - texel.x, texel.y - lo.y, hi.y - texel.y);
 }
 
 @vertex
@@ -155,19 +188,26 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     let instance_id = instanced_offset.instance_id & INSTANCE_MASK;
     var meshlet = meshlets[instanced_offset.offset];
     let triangle_id = vertex_index / 3u;
+    var out: VertexOutput;
     if triangle_id >= get_meshlet_triangle_count(&meshlet) {
-        return VertexOutput(vec4(divide(0.0, 0.0)), 0u, 0.0);
+        out.position = vec4(divide(0.0, 0.0));
+        return out;
     }
     let vertex_id = get_meshlet_vertex_id(meshlet.start_index_id + vertex_index);
     let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
     let local = get_meshlet_vertex_position(&meshlet, vertex_id);
     let world = mesh_position_local_to_world(world_from_local, vec4(local, 1.0));
     let clip = vsm.levels[level].clip_from_world * vec4(world.xyz, 1.0);
-    return VertexOutput(vec4(clip.xy, 0.5, 1.0), level, clip.z);
+    out.position = vec4(clip.xy, 0.5, 1.0);
+    out.level = level;
+    out.depth = clip.z;
+@if(VSM_CLIP_DISTANCES)
+    out.clip_distances = page_clip_distances(instance_index, clip.xy);
+    return out;
 }
 
 @fragment
-fn fragment(in: VertexOutput) {
+fn fragment(in: FragmentInput) {
     write_depth(in.level, vec2<u32>(in.position.xy), in.depth);
 }
 
