@@ -621,8 +621,15 @@ fn apply_pbr_lighting(
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
         light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
         @if(VIRTUAL_SHADOW_MAP)
-        if (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_VIRTUAL_SHADOW_MAP_BIT) != 0u {
-            light_contrib = virtual_shadow_debug(light_contrib, in.world_position);
+        if (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_VIRTUAL_SHADOW_MAP_BIT) != 0u
+                && view_bindings::virtual_shadow.debug_view != 0u {
+            light_contrib = virtual_shadow_debug(
+                light_contrib,
+                view_bindings::lights.directional_lights[i].color.rgb,
+                in.world_position,
+            );
+            // Keep the debug colours visible in shadow.
+            shadow = 0.4 + 0.6 * shadow;
         }
         direct_light += light_contrib * shadow;
 

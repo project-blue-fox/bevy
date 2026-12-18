@@ -241,6 +241,9 @@ impl Plugin for MeshletPlugin {
                     prepare_meshlet_view_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     virtual_shadow::prepare_meshlet_virtual_shadow_resources
                         .in_set(RenderSystems::PrepareBindGroups),
+                    virtual_shadow::collect_meshlet_virtual_shadow_changes
+                        .in_set(RenderSystems::PrepareResources)
+                        .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
                     prepare_material_meshlet_meshes_main_opaque_pass
                         .in_set(RenderSystems::QueueMeshes)

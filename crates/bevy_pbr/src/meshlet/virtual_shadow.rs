@@ -20,7 +20,7 @@ use bevy_render::{
 use bevy_utils::default;
 
 /// Byte offsets into `CullState` (`virtual_shadow_cull.wesl`).
-const STATE_SIZE: u64 = 80;
+const STATE_SIZE: u64 = 96;
 const BVH_COUNT: [u64; 2] = [0, 4];
 const BVH_DISPATCH: [u64; 2] = [16, 28];
 const CLUSTER_DISPATCH: u64 = 40;
@@ -145,6 +145,59 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
     });
 }
 
+/// Render world: invalidates virtual shadow map pages under meshlet instances that entered or left the
+/// GPU scene, or changed their box, since the last frame. The main world reports a meshlet caster when
+/// its asset is loaded, but the instance reaches the GPU scene frames later; pages rendered in between
+/// would stay cached without it.
+pub(crate) fn collect_meshlet_virtual_shadow_changes(
+    instance_manager: Res<InstanceManager>,
+    mut boxes: ResMut<crate::virtual_shadows::VirtualShadowCasterBoxes>,
+    mut previous: Local<
+        bevy_platform::collections::HashMap<
+            bevy_render::sync_world::MainEntity,
+            bevy_light::WorldBox,
+        >,
+    >,
+    mut current: Local<
+        bevy_platform::collections::HashMap<
+            bevy_render::sync_world::MainEntity,
+            bevy_light::WorldBox,
+        >,
+    >,
+    views: Query<(), With<ViewVirtualShadowMap>>,
+) {
+    if views.is_empty() {
+        previous.clear();
+        return;
+    }
+    current.clear();
+    for ((entity, _, not_shadow_caster), world_box) in instance_manager
+        .instances
+        .iter()
+        .zip(&instance_manager.instance_world_boxes)
+    {
+        if !*not_shadow_caster {
+            current.insert(*entity, *world_box);
+        }
+    }
+    for (entity, world_box) in current.iter() {
+        match previous.get(entity) {
+            Some(before) if before == world_box => {}
+            Some(before) => {
+                boxes.push(*before);
+                boxes.push(*world_box);
+            }
+            None => boxes.push(*world_box),
+        }
+    }
+    for (entity, before) in previous.iter() {
+        if !current.contains_key(entity) {
+            boxes.push(*before);
+        }
+    }
+    core::mem::swap(&mut *previous, &mut *current);
+}
+
 /// Render world: the per-camera resources of the meshlet virtual shadow chain.
 #[derive(Component)]
 pub(crate) struct MeshletVirtualShadowResources {
@@ -159,6 +212,14 @@ pub(crate) struct MeshletVirtualShadowResources {
     virtual_size: u32,
 }
 
+/// Per camera: the chain's counters and its own list of clusters to rasterize. The main view's list
+/// (`visibility_buffer_raster_clusters`) is still read by its material passes after this chain runs.
+pub(crate) struct MeshletVirtualShadowBuffers {
+    state: Buffer,
+    raster_clusters: Buffer,
+    slots: u32,
+}
+
 pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     mut commands: Commands,
     device: Res<RenderDevice>,
@@ -171,7 +232,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     view_uniforms: Res<ViewUniforms>,
     mut texture_cache: ResMut<TextureCache>,
     mut visibility: Local<bevy_platform::collections::HashMap<Entity, StorageBuffer<Vec<u32>>>>,
-    mut states: Local<bevy_platform::collections::HashMap<Entity, Buffer>>,
+    mut buffers: Local<bevy_platform::collections::HashMap<Entity, MeshletVirtualShadowBuffers>>,
     views: Query<(Entity, &ViewVirtualShadowMap, &VirtualShadowMapState)>,
     lights: Query<Option<&RenderLayers>>,
 ) {
@@ -202,17 +263,40 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
         });
         *words.get_mut() = instance_visibility_words(&instance_manager.instances, &layers, true);
         words.write_buffer(&device, &queue);
-        let state_buffer = states
+        let slots = resource_manager.cull_queue_rightmost_slot() + 1;
+        let own = buffers
             .entry(entity)
-            .or_insert_with(|| {
-                device.create_buffer(&BufferDescriptor {
+            .and_modify(|b| {
+                if b.slots != slots {
+                    b.slots = 0;
+                }
+            })
+            .or_insert_with(|| MeshletVirtualShadowBuffers {
+                state: device.create_buffer(&BufferDescriptor {
                     label: Some("meshlet_virtual_shadow_cull_state"),
                     size: STATE_SIZE,
                     usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                })
-            })
-            .clone();
+                }),
+                raster_clusters: device.create_buffer(&BufferDescriptor {
+                    label: Some("meshlet_virtual_shadow_raster_clusters"),
+                    size: u64::from(slots) * 8,
+                    usage: BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
+                slots,
+            });
+        if own.slots != slots {
+            own.raster_clusters = device.create_buffer(&BufferDescriptor {
+                label: Some("meshlet_virtual_shadow_raster_clusters"),
+                size: u64::from(slots) * 8,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            own.slots = slots;
+        }
+        let state_buffer = own.state.clone();
+        let raster_clusters = own.raster_clusters.clone();
         let indirect_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("meshlet_virtual_shadow_indirect"),
             size: STATE_SIZE,
@@ -244,9 +328,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 resource_manager
                     .cluster_cull_candidate_queue
                     .as_entire_binding(),
-                resource_manager
-                    .visibility_buffer_raster_clusters
-                    .as_entire_binding(),
+                raster_clusters.as_entire_binding(),
                 state_buffer.as_entire_binding(),
                 sw_count.as_entire_binding(),
             )),
@@ -255,9 +337,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             "meshlet_virtual_shadow_raster",
             &pipeline_cache.get_bind_group_layout(&pipelines.raster_layout),
             &BindGroupEntries::sequential((
-                resource_manager
-                    .visibility_buffer_raster_clusters
-                    .as_entire_binding(),
+                raster_clusters.as_entire_binding(),
                 mesh_manager.meshlets.binding(),
                 mesh_manager.indices.binding(),
                 mesh_manager.vertex_positions.binding(),
@@ -310,17 +390,22 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
 /// Core3d: culls and rasterizes the meshlet instances into the pages the camera's virtual shadow map
 /// renders this frame.
 pub fn meshlet_virtual_shadow_raster(
-    view: ViewQuery<(&MeshletVirtualShadowResources, &ViewUniformOffset)>,
+    view: ViewQuery<(
+        &MeshletVirtualShadowResources,
+        &VirtualShadowMapState,
+        &ViewUniformOffset,
+    )>,
     pipelines: Option<Res<MeshletVirtualShadowPipelines>>,
     pipeline_cache: Res<PipelineCache>,
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
     mut ctx: RenderContext,
 ) {
+    let (resources, vsm_state, view_offset) = view.into_inner();
     let Some(pipelines) = pipelines else {
+        vsm_state.mark_incomplete();
         return;
     };
-    let (resources, view_offset) = view.into_inner();
     let get = |id| pipeline_cache.get_compute_pipeline(id);
     let (
         Some(cull_begin),
@@ -340,6 +425,7 @@ pub fn meshlet_virtual_shadow_raster(
         pipeline_cache.get_render_pipeline(pipelines.hardware_raster),
     )
     else {
+        vsm_state.mark_incomplete();
         return;
     };
     let rightmost_slot = resource_manager.cull_queue_rightmost_slot();
@@ -359,9 +445,9 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_cull_instances"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(cull_begin);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(true));
-        pass.set_pipeline(cull_begin);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(cull_instances);
         pass.dispatch_workgroups(instance_manager.scene_instance_count.div_ceil(128), 1, 1);
@@ -379,9 +465,9 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_cull_bvh"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(cull_bvh);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(read == 0));
-        pass.set_pipeline(cull_bvh);
         pass.dispatch_workgroups_indirect(&resources.indirect, BVH_DISPATCH[read]);
     }
     {
@@ -390,9 +476,9 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_cull_clusters"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(cull_clusters);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(true));
-        pass.set_pipeline(cull_clusters);
         pass.dispatch_workgroups_indirect(&resources.indirect, CLUSTER_DISPATCH);
         pass.set_pipeline(prepare_raster);
         pass.dispatch_workgroups(1, 1, 1);
@@ -403,10 +489,10 @@ pub fn meshlet_virtual_shadow_raster(
             label: Some("meshlet_virtual_shadow_software_raster"),
             timestamp_writes: None,
         });
+        pass.set_pipeline(software_raster);
         pass.set_bind_group(0, &resources.raster_bind_group, &[view_offset.offset]);
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
-        pass.set_pipeline(software_raster);
         pass.dispatch_workgroups_indirect(&resources.indirect, SW_DISPATCH);
     }
     {
@@ -427,13 +513,14 @@ pub fn meshlet_virtual_shadow_raster(
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_pipeline(hardware_raster);
         let size = resources.virtual_size as f32;
         pass.set_viewport(0.0, 0.0, size, size, 0.0, 1.0);
         pass.set_bind_group(0, &resources.raster_bind_group, &[view_offset.offset]);
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
-        pass.set_pipeline(hardware_raster);
         pass.draw_indirect(&resources.indirect, HW_DRAW);
     }
+    encoder.copy_buffer_to_buffer(&resources.state, 0, vsm_state.raster_stats(), 0, STATE_SIZE);
     encoder.pop_debug_group();
 }

@@ -45,6 +45,8 @@ pub struct InstanceManager {
     pub instance_stand_in_groups: StorageBuffer<Vec<u32>>,
     /// Per-instance index to the root node of the instance's BVH.
     pub instance_bvh_root_nodes: StorageBuffer<Vec<u32>>,
+    /// Per-instance world box of the instance's mesh, for invalidating virtual shadow map pages.
+    pub instance_world_boxes: Vec<bevy_light::WorldBox>,
     /// Per-view per-instance visibility bit. Used for [`RenderLayers`] and [`NotShadowCaster`] support.
     pub view_instance_visibility: EntityHashMap<StorageBuffer<Vec<u32>>>,
 
@@ -93,6 +95,7 @@ impl InstanceManager {
                 buffer
             },
             view_instance_visibility: EntityHashMap::default(),
+            instance_world_boxes: Vec::new(),
 
             next_material_id: 0,
             material_id_lookup: HashMap::default(),
@@ -116,6 +119,14 @@ impl InstanceManager {
         not_shadow_caster: bool,
         stand_in_group: Option<&StandInGroup>,
     ) {
+        self.instance_world_boxes
+            .push(bevy_light::WorldBox::from_aabb(
+                &bevy_camera::primitives::Aabb {
+                    center: aabb.center.into(),
+                    half_extents: aabb.half_extent.into(),
+                },
+                transform,
+            ));
         // Build a MeshUniform for the instance
         let transform = transform.affine();
         let previous_transform = previous_transform.map(|t| t.0).unwrap_or(transform);
@@ -215,6 +226,7 @@ impl InstanceManager {
         self.instance_material_ids.get_mut().clear();
         self.instance_stand_in_groups.get_mut().clear();
         self.instance_bvh_root_nodes.get_mut().clear();
+        self.instance_world_boxes.clear();
         self.view_instance_visibility
             .retain(|view_entity, _| entities.contains(*view_entity));
         self.view_instance_visibility

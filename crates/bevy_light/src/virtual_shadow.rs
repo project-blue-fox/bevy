@@ -59,14 +59,16 @@ pub struct VirtualShadowMap {
     /// Physical pages in the pool shared by all levels. Each takes `VSM_PAGE_SIZE`² × 4 bytes (64 KiB),
     /// twice that with [`Self::static_separation`].
     pub pool_pages: u32,
-    /// Added to the level a pixel picks: `1.0` halves the resolution everywhere (and quarters the
-    /// pages), `-1.0` doubles it.
+    /// Added to the level a pixel picks. At `0.0` a shadow texel is about as wide as the pixel that
+    /// reads it (Unreal's aim); `1.0` halves the resolution everywhere (and quarters the pages),
+    /// `-1.0` doubles it.
     pub resolution_lod_bias: f32,
     /// Keep static casters' depth in its own layer, so that pages under moving or animated casters
     /// re-render only those casters each frame (Unreal's static separation).
     pub static_separation: bool,
-    /// The coarsest levels that are allocated in full around the camera, for receivers that write no
-    /// depth (transparent surfaces, volumetric fog). `0` allocates only what the depth buffer asks for.
+    /// The coarsest levels whose pages near the camera are always allocated, for receivers that write
+    /// no depth (transparent surfaces, volumetric fog). `0` allocates only what the depth buffer asks
+    /// for; such receivers then read the nearest coarser mapped page, or no shadow.
     pub coarse_levels: u32,
     /// How far towards the light, beyond the receivers, shadow casters are kept in depth, in world
     /// units. Casters farther still clamp to the nearest depth and keep casting.
@@ -91,6 +93,9 @@ pub enum VirtualShadowDebugView {
     Pages = 2,
     /// Green where the page was cached, red where it was rendered this frame.
     Cached = 3,
+    /// The depth test at the receiver's own texel: green lit, red shadowed, blue a texel no caster
+    /// wrote.
+    Depth = 4,
 }
 
 impl Default for VirtualShadowMap {
@@ -104,7 +109,7 @@ impl Default for VirtualShadowMap {
             pool_pages: 2048,
             resolution_lod_bias: 0.0,
             static_separation: true,
-            coarse_levels: 2,
+            coarse_levels: 1,
             caster_depth_margin: 1000.0,
             filter: VirtualShadowFilter::default(),
             debug_view: VirtualShadowDebugView::Off,
@@ -268,6 +273,9 @@ pub struct VirtualShadowClipmap {
     pub first_level: i32,
     /// The settings' `resolution_lod_bias`.
     pub resolution_lod_bias: f32,
+    /// The world size of a screen pixel at unit distance from the camera (perspective cameras:
+    /// `2 tan(fov_y / 2) / viewport_height`). `0.0` when unknown: levels then follow coverage only.
+    pub pixel_footprint: f32,
 }
 
 impl VirtualShadowClipmap {
@@ -324,19 +332,39 @@ impl VirtualShadowClipmap {
             pages_per_side,
             first_level: settings.first_level,
             resolution_lod_bias: settings.resolution_lod_bias,
+            pixel_footprint: 0.0,
         }
     }
 
+    /// Sets [`Self::pixel_footprint`], so that levels follow the screen resolution.
+    pub fn with_pixel_footprint(mut self, pixel_footprint: f32) -> Self {
+        self.pixel_footprint = if pixel_footprint.is_finite() {
+            pixel_footprint.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
     /// The level index (into [`Self::levels`]) a receiver at `distance` from the camera reads, before
-    /// checking that it lies in the region: the finest level whose half-size, less the page the
-    /// camera may be off-centre by, reaches `distance`, moved by the resolution bias. `None` beyond
-    /// the last level.
+    /// checking that it lies in the region. Two rules, the coarser wins:
+    ///
+    /// - resolution: the level whose texel is closest to the pixel's footprint at that distance, moved
+    ///   by the resolution bias (with a known [`Self::pixel_footprint`]);
+    /// - coverage: the finest level whose half-size, less the page the camera may be off-centre by,
+    ///   reaches `distance`.
+    ///
+    /// `None` beyond the last level.
     pub fn level_for_distance(&self, distance: f32) -> Option<usize> {
-        let reach = 1.0 - 1.0 / (self.pages_per_side as f32 * 0.5);
-        let level = ops::log2(distance.max(f32::MIN_POSITIVE) / reach).ceil()
-            + self.resolution_lod_bias.round();
-        let index = (level as i32 - self.first_level).max(0) as usize;
-        (index < self.levels.len()).then_some(index)
+        level_index(
+            distance,
+            self.first_level,
+            self.resolution_lod_bias,
+            self.pages_per_side,
+            self.levels.len() as u32,
+            self.pixel_footprint,
+            self.virtual_size,
+        )
     }
 
     /// The level index a receiver at world position `world` reads: [`Self::level_for_distance`], then
@@ -421,6 +449,34 @@ impl VirtualShadowClipmap {
     pub fn clip_from_world(&self, index: usize) -> Mat4 {
         self.levels[index].clip_from_light(self.virtual_size) * self.light_from_world
     }
+}
+
+/// The rule of [`VirtualShadowClipmap::level_for_distance`], as the shaders run it
+/// (`level_for_distance` in `bevy_pbr`'s `virtual_shadows/types.wesl`).
+pub fn level_index(
+    distance: f32,
+    first_level: i32,
+    resolution_lod_bias: f32,
+    pages_per_side: u32,
+    level_count: u32,
+    pixel_footprint: f32,
+    virtual_size: u32,
+) -> Option<usize> {
+    let distance = distance.max(f32::MIN_POSITIVE);
+    let reach = 1.0 - 1.0 / (pages_per_side as f32 * 0.5);
+    let coverage = ops::log2(distance / reach).ceil();
+    // A texel of level `l` is `2^(l + 1) / virtual_size` wide.
+    let resolution = if pixel_footprint > 0.0 {
+        (ops::log2(distance * pixel_footprint * virtual_size as f32 * 0.5) + resolution_lod_bias)
+            .round()
+    } else {
+        coverage + resolution_lod_bias.round()
+    };
+    // Coverage decides whether a level reaches at all; resolution may ask for a coarser level than the
+    // last, which then serves with finer texels than needed.
+    let coverage = (coverage as i32 - first_level).max(0);
+    let resolution = (resolution as i32 - first_level).clamp(0, level_count as i32 - 1);
+    (coverage < level_count as i32).then_some(coverage.max(resolution) as usize)
 }
 
 /// `2^level` for a whole level, exact for the range used here.
@@ -548,6 +604,22 @@ mod tests {
             let i = map.level_for_position(p).unwrap();
             assert_eq!(Some(i), map.level_for_distance(p.length()), "{p}");
         }
+    }
+
+    #[test]
+    fn with_a_pixel_footprint_a_texel_is_about_a_pixel() {
+        // 1080 rows, 60 degrees vertical field of view.
+        let footprint = 2.0 * ops::tan(30f32.to_radians()) / 1080.0;
+        let map = VirtualShadowClipmap::new(&settings(), sun(), Vec3::ZERO, None)
+            .with_pixel_footprint(footprint);
+        for d in [2.0_f32, 7.0, 30.0, 300.0] {
+            let i = map.level_for_distance(d).unwrap();
+            let ratio = map.levels[i].texel_size / (d * footprint);
+            assert!((0.7..=1.42).contains(&ratio), "{d}: {ratio}");
+        }
+        // Far receivers still need a level that reaches them.
+        let i = map.level_for_distance(3000.0).unwrap();
+        assert!(ops::exp2(map.levels[i].level as f32) >= 3000.0);
     }
 
     #[test]

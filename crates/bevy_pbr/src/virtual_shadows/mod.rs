@@ -14,12 +14,12 @@
 //! has a virtual shadow map. Devices without 32-bit texture atomics keep cascades.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
-use bevy_camera::{visibility::RenderLayers, Camera, Camera3d};
+use bevy_camera::{visibility::RenderLayers, Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
     prepass::{DepthPrepass, ViewPrepassTextures},
@@ -40,7 +40,7 @@ use bevy_render::{
     },
     settings::WgpuFeatures,
     sync_world::RenderEntity,
-    view::{Msaa, ViewUniformOffset, ViewUniforms},
+    view::{ExtractedView, Msaa, ViewUniformOffset, ViewUniforms},
     Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_shader::{load_shader_library, ShaderDefVal};
@@ -74,7 +74,9 @@ impl Plugin for VirtualShadowMapPlugin {
             .add_systems(
                 Render,
                 (
-                    prepare_virtual_shadow_maps.in_set(RenderSystems::PrepareResources),
+                    prepare_virtual_shadow_maps
+                        .in_set(RenderSystems::PrepareResources)
+                        .in_set(VirtualShadowSystems::Prepare),
                     prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                 ),
             )
@@ -109,6 +111,8 @@ impl Plugin for VirtualShadowMapPlugin {
 /// The render systems of virtual shadow maps in [`Core3d`], in order.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VirtualShadowSystems {
+    /// [`Render`], `PrepareResources`: places the clipmaps and uploads the frame's invalidations.
+    Prepare,
     /// Marks, allocates and clears the pages of the frame.
     PageManagement,
     /// Rasterizes shadow casters into the pages to render.
@@ -200,6 +204,7 @@ pub struct VirtualShadowUniform {
     filter_rays: u32,
     filter_samples: u32,
     mark_margin_texels: f32,
+    pixel_footprint: f32,
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
@@ -220,10 +225,21 @@ const MAX_INVALIDATIONS: usize = 4096;
 const ALLOC_STATE_SIZE: u64 = 108;
 const ALLOC_DISPATCH_OFFSET: u64 = 76;
 const CLEAR_DISPATCH_OFFSET: u64 = 88;
+/// Bytes of raster counters read back after the page statistics.
+const RASTER_STATS_SIZE: u64 = 96;
 
-/// Render world: this frame's changed casters as light-independent world boxes.
+/// Render world: this frame's changed casters as light-independent world boxes: those of
+/// [`ShadowCasterChanges`], plus what render-world code adds before [`VirtualShadowSystems::Prepare`]
+/// (meshlet instances that appear in or leave the GPU scene, which can lag the main world's change).
 #[derive(Resource, Default)]
-struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>);
+pub struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>);
+
+impl VirtualShadowCasterBoxes {
+    /// Marks the pages under `world_box` stale in every virtual shadow map this frame.
+    pub fn push(&mut self, world_box: bevy_light::WorldBox) {
+        self.0.push(world_box);
+    }
+}
 
 /// Main world: virtual shadow maps mark their pages from the depth prepass.
 fn add_depth_prepass_for_virtual_shadows(
@@ -452,6 +468,9 @@ struct VirtualShadowGpu {
     _pool: Texture,
     pool_view: TextureView,
     stats_readback: Buffer,
+    /// Counters of the raster passes (the meshlet chain's `CullState`), read back with the page
+    /// statistics.
+    raster_stats: Buffer,
     /// Indirect arguments copied out of `alloc`: a buffer bound for writing cannot be read as
     /// indirect arguments in the same dispatch.
     indirect: Buffer,
@@ -548,9 +567,14 @@ impl VirtualShadowGpu {
                 usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            raster_stats: storage(
+                "virtual_shadow_raster_stats",
+                RASTER_STATS_SIZE,
+                BufferUsages::COPY_SRC,
+            ),
             stats_readback: device.create_buffer(&BufferDescriptor {
                 label: Some("virtual_shadow_stats_readback"),
-                size: ALLOC_STATE_SIZE,
+                size: ALLOC_STATE_SIZE + RASTER_STATS_SIZE,
                 usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -569,6 +593,9 @@ pub struct VirtualShadowMapState {
     gpu: VirtualShadowGpu,
     /// Workgroups of the entry passes and the pool passes.
     entry_count: u32,
+    /// Set by a raster pass that could not run this frame (pipelines still compiling): the pages it
+    /// should have filled are cached empty, so the next frame renders every page again.
+    incomplete: AtomicBool,
 }
 
 impl VirtualShadowMapState {
@@ -596,6 +623,16 @@ impl VirtualShadowMapState {
     pub fn pool_view(&self) -> &TextureView {
         &self.gpu.pool_view
     }
+
+    /// Where the meshlet chain copies its counters (`CullState`, 96 bytes) at the end of its passes.
+    pub fn raster_stats(&self) -> &Buffer {
+        &self.gpu.raster_stats
+    }
+
+    /// Called by a raster pass that skipped this frame's pages: the next frame renders every page.
+    pub fn mark_incomplete(&self) {
+        self.incomplete.store(true, Ordering::Relaxed);
+    }
 }
 
 fn prepare_virtual_shadow_maps(
@@ -607,10 +644,12 @@ fn prepare_virtual_shadow_maps(
     mut views: Query<(
         Entity,
         &ViewVirtualShadowMap,
+        &ExtractedView,
+        Option<&MainPassResolutionOverride>,
         Option<&mut VirtualShadowMapState>,
     )>,
 ) {
-    for (entity, view, state) in &mut views {
+    for (entity, view, extracted_view, resolution_override, state) in &mut views {
         let settings = &view.settings;
         let is_fresh = !matches!(&state, Some(state) if state.settings == *settings);
         let mut fresh = None;
@@ -625,6 +664,7 @@ fn prepare_virtual_shadow_maps(
                     frame: 1,
                     gpu: VirtualShadowGpu::new(&device, settings),
                     entry_count: n * n * settings.level_count,
+                    incomplete: AtomicBool::new(false),
                 });
                 fresh.as_mut().unwrap()
             }
@@ -632,16 +672,27 @@ fn prepare_virtual_shadow_maps(
 
         // Statistics of an earlier frame, once read back.
         if state.gpu.stats_state.load(Ordering::Acquire) == STATS_MAPPED {
-            let words: Option<[u32; 27]> = state
+            let words: Option<[u32; 51]> = state
                 .gpu
                 .stats_readback
                 .slice(..)
                 .get_mapped_range()
                 .ok()
-                .map(|view| bytemuck::pod_read_unaligned(&view[..ALLOC_STATE_SIZE as usize]));
+                .map(|view| {
+                    bytemuck::pod_read_unaligned(
+                        &view[..(ALLOC_STATE_SIZE + RASTER_STATS_SIZE) as usize],
+                    )
+                });
             state.gpu.stats_readback.unmap();
             state.gpu.stats_state.store(STATS_IDLE, Ordering::Release);
             if let Some(w) = words {
+                // The meshlet chain's `CullState` follows the 27 words of `AllocState`.
+                let r = &w[27..];
+                bevy_log::debug!(
+                    "virtual shadow pages: requested {} cached {} rendered {} allocated {} overflow {}; \
+                     meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {}) dropped {}",
+                    w[25], w[26], w[1], w[0], w[2], r[20], r[21], r[22], r[13], r[17], r[3]
+                );
                 stats.set(VirtualShadowMapFrameStats {
                     allocated: w[0],
                     rendered: w[1],
@@ -654,14 +705,26 @@ fn prepare_virtual_shadow_maps(
         }
 
         let previous = state.clipmap.as_ref();
+        // A pixel's world size at unit distance (perspective; 0 otherwise: levels follow coverage).
+        let projection = extracted_view.clip_from_view;
+        let rows = resolution_override.map_or(extracted_view.viewport.w, |o| o.0.y) as f32;
+        let pixel_footprint = if projection.w_axis.w == 0.0 && rows > 0.0 {
+            2.0 / (projection.y_axis.y * rows)
+        } else {
+            0.0
+        };
         let clipmap = VirtualShadowClipmap::new(
             settings,
             view.light_from_world,
             view.camera_position,
             previous.filter(|_| state.light_from_world == view.light_from_world),
-        );
+        )
+        .with_pixel_footprint(pixel_footprint);
         let mut flags = 0;
-        if is_fresh || state.light_from_world != view.light_from_world {
+        if is_fresh
+            || state.light_from_world != view.light_from_world
+            || state.incomplete.swap(false, Ordering::Relaxed)
+        {
             flags |= FLAG_INVALIDATE_ALL;
         }
         let mut levels = [GpuVirtualShadowLevel::default(); VSM_MAX_LEVELS as usize];
@@ -732,6 +795,7 @@ fn prepare_virtual_shadow_maps(
             filter_rays: rays,
             filter_samples: samples,
             mark_margin_texels: 2.0,
+            pixel_footprint: clipmap.pixel_footprint,
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);
@@ -963,6 +1027,13 @@ fn copy_virtual_shadow_stats(
             label: Some("virtual_shadow_stats_copy"),
         });
         encoder.copy_buffer_to_buffer(&gpu.alloc, 0, &gpu.stats_readback, 0, ALLOC_STATE_SIZE);
+        encoder.copy_buffer_to_buffer(
+            &gpu.raster_stats,
+            0,
+            &gpu.stats_readback,
+            ALLOC_STATE_SIZE,
+            RASTER_STATS_SIZE,
+        );
         pending.push_encoder(encoder, "virtual_shadow_stats_copy");
     }
 }

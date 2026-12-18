@@ -41,6 +41,11 @@ struct CullState {
     cluster_dispatch: Dispatch,           // [40]
     sw_dispatch: Dispatch,                // [52]
     hw_draw: DrawArgs,                    // [64]
+    // Statistics, read back with the page statistics.
+    instance_entries: atomic<u32>,        // [80] (instance, level) pairs that enter the BVH
+    bvh_nodes: atomic<u32>,               // [84] BVH children kept
+    clusters: atomic<u32>,                // [88] clusters rasterized
+    _pad: u32,                            // [92]
 }
 
 struct Constants {
@@ -92,6 +97,9 @@ fn cull_begin() {
     state.hw_draw.first_vertex = 0u;
     state.hw_draw.first_instance = 0u;
     atomicStore(&sw_count, 0u);
+    atomicStore(&state.instance_entries, 0u);
+    atomicStore(&state.bvh_nodes, 0u);
+    atomicStore(&state.clusters, 0u);
 }
 
 /// Whether any page of `level_index` in the region-relative page rectangle `lo..=hi` is rendered this
@@ -184,6 +192,7 @@ fn cull_instances(@builtin(global_invocation_id) global_invocation_id: vec3<u32>
     let root = instance_bvh_root_nodes[instance_id];
     for (var level = 0u; level < vsm.level_count; level += 1u) {
         if box_needs_render(aabb, transform, level) {
+            atomicAdd(&state.instance_entries, 1u);
             push_bvh_node(true, InstancedOffset(instance_id | (level << LEVEL_SHIFT), root));
         }
     }
@@ -220,6 +229,7 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         return;
     }
 
+    atomicAdd(&state.bvh_nodes, 1u);
     if child_count == 255u {
         push_bvh_node(!read_from_a, InstancedOffset(entry.instance_id, child_offset));
         return;
@@ -272,6 +282,7 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
         slot = constants.rightmost_slot - hw;
     }
     raster_clusters[slot] = entry;
+    atomicAdd(&state.clusters, 1u);
 }
 
 /// The software raster's dispatch: one workgroup per cluster, in two dimensions past 65535.

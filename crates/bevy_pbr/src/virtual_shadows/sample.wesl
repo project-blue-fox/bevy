@@ -64,6 +64,8 @@ fn fetch_virtual_shadow(
         (*vsm).lod_bias,
         (*vsm).pages_per_side,
         (*vsm).level_count,
+        (*vsm).pixel_footprint,
+        (*vsm).virtual_size,
     );
     if first < 0 { return 1.0; }
     for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
@@ -82,11 +84,14 @@ fn fetch_virtual_shadow(
 }
 
 /// Debug colouring (`VirtualShadowMap` debug view): 1 clipmap level, 2 physical page, 3 cached (green)
-/// or rendered this frame (red).
-fn virtual_shadow_debug(output_color: vec3<f32>, frag_position: vec4<f32>) -> vec3<f32> {
+/// or rendered this frame (red), 4 depth test at the receiver's texel (green lit, red shadowed, blue
+/// a cleared texel that no caster wrote). Magenta: no level holds a mapped page for the receiver;
+/// yellow: beyond the last level. `light_color` scales the colours to the scene's exposure.
+fn virtual_shadow_debug(output_color: vec3<f32>, light_color: vec3<f32>, frag_position: vec4<f32>) -> vec3<f32> {
     let vsm = &view_bindings::virtual_shadow;
     let mode = (*vsm).debug_view;
     if mode == 0u { return output_color; }
+    let scale = 0.5 * dot(light_color, vec3(0.2126, 0.7152, 0.0722));
     let light = ((*vsm).light_from_world * vec4(frag_position.xyz, 1.0)).xyz;
     let first = level_for_distance(
         length(light - (*vsm).camera_light),
@@ -94,23 +99,37 @@ fn virtual_shadow_debug(output_color: vec3<f32>, frag_position: vec4<f32>) -> ve
         (*vsm).lod_bias,
         (*vsm).pages_per_side,
         (*vsm).level_count,
+        (*vsm).pixel_footprint,
+        (*vsm).virtual_size,
     );
-    if first < 0 { return output_color; }
-    var color = vec3(0.0);
-    for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
-        let level = (*vsm).levels[i];
-        let texel = vec2<i32>(floor((light.xy - level.origin) / level.texel_size));
-        let entry = texel_entry(i, level, texel);
-        if (entry & ENTRY_MAPPED) == 0u { continue; }
-        if mode == 1u {
-            color = hsv_to_rgb(vec3(f32(i) / 8.0 * PI_2, 1.0, 1.0));
-        } else if mode == 2u {
-            let p = entry & ENTRY_PHYS_MASK;
-            color = hsv_to_rgb(vec3(f32((p * 2654435761u) >> 8u) / 16777216.0 * PI_2, 0.8, 1.0));
-        } else {
-            color = select(vec3(0.1, 0.9, 0.1), vec3(1.0, 0.1, 0.1), (entry & ENTRY_RENDER) != 0u);
+    var color = vec3(1.0, 1.0, 0.0);
+    if first >= 0 {
+        color = vec3(1.0, 0.0, 1.0);
+        for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
+            let level = (*vsm).levels[i];
+            let texel = vec2<i32>(floor((light.xy - level.origin) / level.texel_size));
+            let entry = texel_entry(i, level, texel);
+            if (entry & ENTRY_MAPPED) == 0u { continue; }
+            if mode == 1u {
+                // The level read; darker when a coarser level than the first stands in.
+                let value = select(0.4, 1.0, i == u32(first));
+                color = hsv_to_rgb(vec3(f32(i) / 7.0 * PI_2, 1.0, value));
+            } else if mode == 2u {
+                let p = entry & ENTRY_PHYS_MASK;
+                color = hsv_to_rgb(vec3(f32((p * 2654435761u) >> 8u) / 16777216.0 * PI_2, 0.8, 1.0));
+            } else if mode == 3u {
+                color = select(vec3(0.1, 0.9, 0.1), vec3(1.0, 0.1, 0.1), (entry & ENTRY_RENDER) != 0u);
+            } else {
+                let stored = texel_depth(entry, texel);
+                let receiver = level_depth(level.depth_anchor, level.depth_half_range, light.z);
+                if stored <= 0.0 {
+                    color = vec3(0.1, 0.2, 1.0);
+                } else {
+                    color = select(vec3(1.0, 0.1, 0.1), vec3(0.1, 0.9, 0.1), receiver >= stored - 1e-5);
+                }
+            }
+            break;
         }
-        break;
     }
-    return mix(output_color, color, 0.6);
+    return mix(output_color, color * scale, 0.7);
 }

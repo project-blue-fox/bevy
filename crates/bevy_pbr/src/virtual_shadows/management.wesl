@@ -29,6 +29,8 @@ struct PhysicalPage {
 }
 
 const BUCKETS: u32 = 5u;
+/// Half-size, in pages, of the square around the camera that coarse levels keep.
+const COARSE_RADIUS_PAGES: u32 = 8u;
 const NO_BUCKET: u32 = 0xFFFFFFFFu;
 
 struct AllocState {
@@ -139,6 +141,8 @@ fn mark_position(world: vec3<f32>) {
         vsm.lod_bias,
         vsm.pages_per_side,
         vsm.level_count,
+        vsm.pixel_footprint,
+        vsm.virtual_size,
     );
     if first < 0 { return; }
     for (var i = u32(first); i < vsm.level_count; i += 1u) {
@@ -186,9 +190,16 @@ fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
     if e >= entry_count() { return; }
     let level_index = e / (vsm.pages_per_side * vsm.pages_per_side);
     var entry = atomicLoad(&page_table[e]);
-    // The coarsest levels are kept in full, for receivers without depth.
+    // The coarsest levels keep the pages around the camera, for receivers without depth.
     if level_index + vsm.coarse_levels >= vsm.level_count {
-        entry |= ENTRY_REQUESTED;
+        let n = vsm.pages_per_side;
+        let cell = e % (n * n);
+        let slot = vec2(cell % n, cell / n);
+        let page = region_page_in_slot(vsm.levels[level_index].origin_page, slot, n);
+        let rel = page - vsm.levels[level_index].origin_page - vec2(i32(n / 2u));
+        if all(abs(rel) < vec2(i32(COARSE_RADIUS_PAGES))) {
+            entry |= ENTRY_REQUESTED;
+        }
     }
     if (entry & ENTRY_REQUESTED) == 0u { return; }
     atomicAdd(&alloc.requested_count, 1u);
