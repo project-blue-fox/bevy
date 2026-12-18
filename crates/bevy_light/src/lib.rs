@@ -46,8 +46,10 @@ mod volumetric;
 pub use volumetric::{FogVolume, VolumetricFog, VolumetricLight};
 pub mod cascade;
 mod caster_changes;
+pub mod virtual_shadow;
 use cascade::build_directional_light_cascades;
 pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, StaggeredCascades};
+pub use virtual_shadow::{VirtualShadowFilter, VirtualShadowMap};
 pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
 };
@@ -241,7 +243,10 @@ impl Plugin for LightPlugin {
                         .in_set(SimulationLightSystems::UpdateBounds)
                         .before(VisibilitySystems::UpdateFrusta),
                     collect_shadow_caster_changes
-                        .run_if(any_with_component::<StaggeredCascades>)
+                        .run_if(
+                            any_with_component::<StaggeredCascades>
+                                .or_else(any_with_component::<VirtualShadowMap>),
+                        )
                         .in_set(SimulationLightSystems::CollectShadowCasterChanges)
                         .after(TransformSystems::Propagate)
                         .after(VisibilitySystems::VisibilityPropagate)
