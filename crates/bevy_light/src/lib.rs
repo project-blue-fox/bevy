@@ -49,10 +49,10 @@ mod caster_changes;
 pub mod virtual_shadow;
 use cascade::build_directional_light_cascades;
 pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, StaggeredCascades};
-pub use virtual_shadow::{VirtualShadowFilter, VirtualShadowMap};
 pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
 };
+pub use virtual_shadow::{VirtualShadowFilter, VirtualShadowMap};
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,

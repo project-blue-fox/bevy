@@ -28,7 +28,7 @@
 //!   light and stays while the camera is near it, so cached depth stays valid.
 
 use bevy_ecs::prelude::*;
-use bevy_math::{IVec2, Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
+use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 
 use crate::WorldBox;
@@ -314,7 +314,7 @@ impl VirtualShadowClipmap {
     /// the last level.
     pub fn level_for_distance(&self, distance: f32) -> Option<usize> {
         let reach = 1.0 - 1.0 / (self.pages_per_side as f32 * 0.5);
-        let level = (distance.max(f32::MIN_POSITIVE) / reach).log2().ceil()
+        let level = ops::log2(distance.max(f32::MIN_POSITIVE) / reach).ceil()
             + self.resolution_lod_bias.round();
         let index = (level as i32 - self.first_level).max(0) as usize;
         (index < self.levels.len()).then_some(index)
@@ -360,10 +360,15 @@ impl VirtualShadowClipmap {
     ///
     /// The cut is conservative: the frustum is cut by the plane at the reach's view depth (every point
     /// within reach has a smaller depth) and by the box around the sphere of that radius.
-    pub fn receiver_rect(&self, index: usize, frustum_corners: &[Vec3A; 8]) -> Option<(Vec2, Vec2)> {
+    pub fn receiver_rect(
+        &self,
+        index: usize,
+        frustum_corners: &[Vec3A; 8],
+    ) -> Option<(Vec2, Vec2)> {
         let level = self.levels.get(index)?;
         let reach = exp2i(level.level);
-        let corners = frustum_corners.map(|c| self.light_from_world.transform_point3(Vec3::from(c)));
+        let corners =
+            frustum_corners.map(|c| self.light_from_world.transform_point3(Vec3::from(c)));
         let eye = self.camera_light;
         let near_center = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
         let far_center = (corners[4] + corners[5] + corners[6] + corners[7]) * 0.25;
@@ -401,7 +406,7 @@ impl VirtualShadowClipmap {
 
 /// `2^level` for a whole level, exact for the range used here.
 fn exp2i(level: i32) -> f32 {
-    (level as f32).exp2()
+    ops::exp2(level as f32)
 }
 
 #[cfg(test)]
@@ -426,7 +431,7 @@ mod tests {
         assert_eq!(map.pages_per_side, 128);
         for (i, level) in map.levels.iter().enumerate() {
             assert_eq!(level.level, i as i32);
-            let half = (i as f32).exp2();
+            let half = ops::exp2(i as f32);
             assert_eq!(level.texel_size, 2.0 * half / 16384.0);
             assert_eq!(level.page_size, level.texel_size * 128.0);
         }
@@ -480,7 +485,7 @@ mod tests {
     }
 
     fn settings_page(level: i32) -> f32 {
-        2.0 * (level as f32).exp2() / 16384.0 * 128.0
+        2.0 * ops::exp2(level as f32) / 16384.0 * 128.0
     }
 
     #[test]
@@ -566,7 +571,7 @@ mod tests {
         assert_ne!(c.levels[0].depth_anchor, b.levels[0].depth_anchor);
         // Every receiver and caster in reach stays inside the depth range.
         for level in &c.levels {
-            let half = (level.level as f32).exp2();
+            let half = ops::exp2(level.level as f32);
             let z = c.camera_light.z;
             assert!(level.depth(z - half) > 0.0);
             assert!(level.depth(z + half + s.caster_depth_margin) < 1.0);
@@ -582,16 +587,23 @@ mod tests {
             let clip = map.clip_from_world(index);
             let world_from_light = map.light_from_world.inverse();
             // The region's corner with the smallest light x and y is the top left of the viewport.
-            let corner = world_from_light.transform_point3(level.origin().extend(level.depth_anchor));
+            let corner =
+                world_from_light.transform_point3(level.origin().extend(level.depth_anchor));
             let ndc = clip.project_point3(corner);
-            assert!((ndc - Vec3::new(-1.0, 1.0, 0.5)).abs().max_element() < 1e-3, "{ndc}");
+            assert!(
+                (ndc - Vec3::new(-1.0, 1.0, 0.5)).abs().max_element() < 1e-3,
+                "{ndc}"
+            );
             // A point's virtual texel follows from its ndc (row 0 at the top).
             let p = Vec3::new(3.3, 0.7, -2.2);
             let ndc = clip.project_point3(p);
             let light = map.light_from_world.transform_point3(p);
             let texel = level.virtual_texel(light.truncate());
             let from_ndc = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * s.virtual_size as f32;
-            assert!((texel - from_ndc).abs().max_element() < 0.05, "{texel} {from_ndc}");
+            assert!(
+                (texel - from_ndc).abs().max_element() < 0.05,
+                "{texel} {from_ndc}"
+            );
             assert!((ndc.z - level.depth(light.z)).abs() < 1e-5);
         }
     }
@@ -633,8 +645,14 @@ mod tests {
         ];
         let (min, max) = map.receiver_rect(4, &corners).unwrap();
         // Level 4 reaches 16 units: the frustum from its near plane to depth 16, 8 units to the side.
-        assert!((min - Vec2::new(1.0, -8.0)).abs().max_element() < 1e-3, "{min}");
-        assert!((max - Vec2::new(16.0, 8.0)).abs().max_element() < 1e-3, "{max}");
+        assert!(
+            (min - Vec2::new(1.0, -8.0)).abs().max_element() < 1e-3,
+            "{min}"
+        );
+        assert!(
+            (max - Vec2::new(16.0, 8.0)).abs().max_element() < 1e-3,
+            "{max}"
+        );
     }
 
     #[test]
