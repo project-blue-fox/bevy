@@ -3199,6 +3199,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                 } else {
                     "early_view_shadow_indirect_parameters_building"
                 },
+                None,
             );
         }
 

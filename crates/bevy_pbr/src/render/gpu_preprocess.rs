@@ -1177,6 +1177,7 @@ pub fn early_prepass_build_indirect_parameters(
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
         "early_prepass_indirect_parameters_building",
+        None,
     );
 }
 
@@ -1204,6 +1205,7 @@ pub fn late_prepass_build_indirect_parameters(
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.late_phase,
         "late_prepass_indirect_parameters_building",
+        None,
     );
 }
 
@@ -1228,6 +1230,7 @@ pub fn main_build_indirect_parameters(
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.main_phase,
         "main_indirect_parameters_building",
+        None,
     );
 }
 
@@ -1242,6 +1245,7 @@ pub(crate) fn run_build_indirect_parameters(
     build_indirect_parameters_uniform_indices: &BuildIndirectParametersMetadata,
     preprocess_phase_pipelines: &PreprocessPhasePipelines,
     label: &'static str,
+    timestamp_writes: Option<bevy_render::render_resource::ComputePassTimestampWrites>,
 ) {
     let Some(build_indirect_params_bind_groups) = build_indirect_params_bind_groups else {
         return;
@@ -1259,7 +1263,7 @@ pub(crate) fn run_build_indirect_parameters(
 
     let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some(label),
-        timestamp_writes: None,
+        timestamp_writes,
     });
 
     // Fetch the pipeline.

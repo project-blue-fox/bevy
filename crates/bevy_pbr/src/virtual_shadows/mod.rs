@@ -69,6 +69,7 @@ use bevy_utils::default;
 mod model;
 mod projection;
 mod standard;
+mod timers;
 
 pub use projection::{
     virtual_shadow_projection, ViewVirtualShadowMask, ViewVirtualShadowMaskTexture,
@@ -80,6 +81,10 @@ pub use standard::{
     prepare_virtual_shadow_standard_resources, virtual_shadow_cull_layout,
     virtual_shadow_raster_layout, virtual_shadow_standard_raster, VirtualShadowInstanceLevels,
     VirtualShadowStandardBindGroup, VirtualShadowStandardResources, VirtualShadowStandardView,
+};
+pub use timers::{
+    timed_compute_pass, timed_render_pass, VirtualShadowGpuTimerSamples, VirtualShadowGpuTimers,
+    VirtualShadowTimerState, FRAME_SLOTS as GPU_TIMER_FRAME_SLOTS, TOTAL_LABEL as GPU_TIMER_TOTAL,
 };
 
 /// Adds virtual shadow maps for directional lights with [`VirtualShadowMap`].
@@ -112,13 +117,21 @@ impl Plugin for VirtualShadowMapPlugin {
                     projection::init_virtual_shadow_projection_pipeline,
                 ),
             )
-            .add_systems(ExtractSchedule, extract_virtual_shadow_views)
+            .add_systems(
+                ExtractSchedule,
+                (
+                    extract_virtual_shadow_views,
+                    timers::extract_virtual_shadow_gpu_timers,
+                ),
+            )
             .add_systems(
                 Render,
                 (
                     prepare_virtual_shadow_maps
                         .in_set(RenderSystems::PrepareResources)
                         .in_set(VirtualShadowSystems::Prepare),
+                    timers::prepare_virtual_shadow_gpu_timers
+                        .in_set(RenderSystems::PrepareResources),
                     prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     projection::prepare_virtual_shadow_masks
                         .in_set(RenderSystems::PrepareResources),
@@ -159,7 +172,11 @@ impl Plugin for VirtualShadowMapPlugin {
                     copy_virtual_shadow_stats
                         .after(RenderGraphSystems::Render)
                         .before(RenderGraphSystems::Submit),
+                    timers::resolve_virtual_shadow_gpu_timers
+                        .after(RenderGraphSystems::Render)
+                        .before(RenderGraphSystems::Submit),
                     map_virtual_shadow_stats.in_set(RenderGraphSystems::Finish),
+                    timers::map_virtual_shadow_gpu_timers.in_set(RenderGraphSystems::Finish),
                 ),
             );
     }
@@ -1088,11 +1105,13 @@ pub fn virtual_shadow_page_management(
     )>,
     pipelines: Option<Res<VirtualShadowPipelines>>,
     pipeline_cache: Res<PipelineCache>,
+    timers: Option<Res<VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
     let Some(pipelines) = pipelines else {
         return;
     };
+    let timers = timers.as_deref();
     let (state, bind_groups, view_offset, prepass, msaa) = view.into_inner();
     let get = |id| pipeline_cache.get_compute_pipeline(id);
     let (
@@ -1141,7 +1160,7 @@ pub fn virtual_shadow_page_management(
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("virtual_shadow_page_management"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "virtual_shadow_page_management"),
         });
         pass.set_bind_group(0, &bind_groups.management, &[]);
         pass.set_pipeline(update_entries);
@@ -1167,7 +1186,7 @@ pub fn virtual_shadow_page_management(
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("virtual_shadow_allocate"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "virtual_shadow_allocate"),
         });
         pass.set_bind_group(0, &bind_groups.management, &[]);
         pass.set_pipeline(allocate);
@@ -1179,7 +1198,7 @@ pub fn virtual_shadow_page_management(
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("virtual_shadow_clear_pages"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "virtual_shadow_clear_pages"),
         });
         pass.set_bind_group(0, &bind_groups.management, &[]);
         pass.set_bind_group(1, &bind_groups.clear, &[]);
@@ -1189,7 +1208,7 @@ pub fn virtual_shadow_page_management(
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("virtual_shadow_render_mask"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "virtual_shadow_render_mask"),
         });
         pass.set_bind_group(0, &bind_groups.management, &[]);
         pass.set_pipeline(build_mask_base);

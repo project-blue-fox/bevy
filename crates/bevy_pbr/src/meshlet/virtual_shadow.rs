@@ -435,9 +435,12 @@ pub fn meshlet_virtual_shadow_raster(
     pipeline_cache: Res<PipelineCache>,
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
+    timers: Option<Res<crate::virtual_shadows::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
     let (resources, vsm_state, view_offset) = view.into_inner();
+    let timers = timers.as_deref();
+    use crate::virtual_shadows::{timed_compute_pass, timed_render_pass};
     let Some(pipelines) = pipelines else {
         vsm_state.mark_incomplete();
         return;
@@ -479,7 +482,7 @@ pub fn meshlet_virtual_shadow_raster(
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_cull_instances"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "meshlet_virtual_shadow_cull_instances"),
         });
         pass.set_pipeline(cull_begin);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
@@ -499,7 +502,7 @@ pub fn meshlet_virtual_shadow_raster(
         encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_cull_bvh"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "meshlet_virtual_shadow_cull_bvh"),
         });
         pass.set_pipeline(cull_bvh);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
@@ -510,7 +513,7 @@ pub fn meshlet_virtual_shadow_raster(
         encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_cull_clusters"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "meshlet_virtual_shadow_cull_clusters"),
         });
         pass.set_pipeline(cull_clusters);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
@@ -523,7 +526,7 @@ pub fn meshlet_virtual_shadow_raster(
         encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_software_raster"),
-            timestamp_writes: None,
+            timestamp_writes: timed_compute_pass(timers, "meshlet_virtual_shadow_software_raster"),
         });
         pass.set_pipeline(software_raster);
         pass.set_bind_group(0, &resources.raster_bind_group, &[view_offset.offset]);
@@ -545,7 +548,7 @@ pub fn meshlet_virtual_shadow_raster(
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timed_render_pass(timers, "meshlet_virtual_shadow_hardware_raster"),
             occlusion_query_set: None,
             multiview_mask: None,
         });

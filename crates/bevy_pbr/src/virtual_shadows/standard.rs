@@ -65,7 +65,7 @@ use bevy_render::{
     view::{ExtractedView, NoIndirectDrawing, ViewUniformOffset},
 };
 
-use super::{VirtualShadowMapState, VirtualShadowUniform};
+use super::{timed_compute_pass, timed_render_pass, VirtualShadowMapState, VirtualShadowUniform};
 use crate::{
     BuildIndirectParametersBindGroups, MeshInputUniform, MeshUniform, PendingShadowQueues,
     PhasePreprocessBindGroups, PreprocessBindGroups, PreprocessPipelines, Shadow,
@@ -281,9 +281,11 @@ pub fn virtual_shadow_standard_raster(
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
     pipeline_cache: Res<PipelineCache>,
+    timers: Option<Res<super::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
     let (state, resources) = view.into_inner();
+    let timers = timers.as_deref();
     let Ok((view, bind_groups, view_uniform_offset, replication, no_indirect_drawing)) =
         standard_views.get(resources.view)
     else {
@@ -341,7 +343,7 @@ pub fn virtual_shadow_standard_raster(
             .command_encoder()
             .begin_compute_pass(&ComputePassDescriptor {
                 label: Some("virtual_shadow_standard_preprocess"),
-                timestamp_writes: None,
+                timestamp_writes: timed_compute_pass(timers, "virtual_shadow_standard_preprocess"),
             });
         pass.set_pipeline(cull_pipeline);
         pass.set_bind_group(1, &resources.cull_bind_group, &[]);
@@ -397,6 +399,7 @@ pub fn virtual_shadow_standard_raster(
                 metadata,
                 &preprocess_pipelines.early_phase,
                 "virtual_shadow_standard_indirect_parameters",
+                timed_compute_pass(timers, "virtual_shadow_standard_indirect_parameters"),
             );
         }
 
@@ -414,7 +417,7 @@ pub fn virtual_shadow_standard_raster(
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timed_render_pass(timers, "virtual_shadow_standard_raster"),
             occlusion_query_set: None,
             multiview_mask: None,
         });
