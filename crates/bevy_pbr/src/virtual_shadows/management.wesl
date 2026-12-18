@@ -3,7 +3,8 @@
 //!
 //! Order of the passes each frame:
 //! 1. `update_entries`: forget last frame's per-frame flags, release pages that scrolled out of their
-//!    level's region or whose level's depth mapping changed, mark pages under changed casters dirty.
+//!    level's region or whose level's depth mapping changed; `invalidate`: mark pages under changed
+//!    casters dirty.
 //! 2. `mark_depth`: every depth pixel requests the page it reads (and the neighbour when it is near a
 //!    page edge, for filtering).
 //! 3. `collect_requests`: requested mapped pages are kept (and queued for rendering when dirty);
@@ -101,21 +102,37 @@ fn update_entries(@builtin(global_invocation_id) id: vec3<u32>) {
             // Scrolled out of the region, or the level's depth moved: give the page back.
             physical_pages[entry & ENTRY_PHYS_MASK].entry = NO_ENTRY;
             entry = 0u;
-        } else {
-            var dirty = (vsm.flags & FLAG_INVALIDATE_ALL) != 0u;
-            let page_size = level.texel_size * f32(PAGE_SIZE);
-            let page_min = vec2<f32>(expected) * page_size;
-            let page_max = page_min + vec2(page_size);
-            for (var i = 0u; i < vsm.invalidation_count && !dirty; i += 1u) {
-                let rect = invalidations[i];
-                dirty = all(rect.xy <= page_max) && all(rect.zw >= page_min);
-            }
-            if dirty {
-                entry |= ENTRY_DIRTY;
-            }
+        } else if (vsm.flags & FLAG_INVALIDATE_ALL) != 0u {
+            entry |= ENTRY_DIRTY;
         }
     }
     atomicStore(&page_table[e], entry);
+}
+
+/// Marks the mapped pages under changed casters dirty: one workgroup per (caster rectangle, level), its
+/// threads striding over the rectangle's pages within the level's region.
+@compute
+@workgroup_size(64, 1, 1)
+fn invalidate(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) thread: u32,
+) {
+    let rect = invalidations[group.x];
+    let level_index = group.y;
+    let level = vsm.levels[level_index];
+    let n = i32(vsm.pages_per_side);
+    let page_size = level.texel_size * f32(PAGE_SIZE);
+    let lo = max(world_page(rect.xy, page_size), level.origin_page);
+    let hi = min(world_page(rect.zw, page_size), level.origin_page + vec2(n - 1));
+    if any(hi < lo) { return; }
+    let size = vec2<u32>(hi - lo) + 1u;
+    for (var i = thread; i < size.x * size.y; i += 64u) {
+        let page = lo + vec2(i32(i % size.x), i32(i / size.x));
+        let e = entry_index(level_index, page_slot(page, vsm.pages_per_side), vsm.pages_per_side);
+        if (atomicLoad(&page_table[e]) & ENTRY_MAPPED) != 0u && all(page_owner[e] == page) {
+            atomicOr(&page_table[e], ENTRY_DIRTY);
+        }
+    }
 }
 
 fn request(level_index: u32, page: vec2<i32>) {

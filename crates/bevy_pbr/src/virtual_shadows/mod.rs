@@ -143,11 +143,11 @@ pub struct VirtualShadowMapStats(Arc<Mutex<Option<VirtualShadowMapFrameStats>>>)
 impl VirtualShadowMapStats {
     /// The latest statistics read back, if any.
     pub fn get(&self) -> Option<VirtualShadowMapFrameStats> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set(&self, stats: VirtualShadowMapFrameStats) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
     }
 }
 
@@ -329,6 +329,7 @@ pub struct VirtualShadowPipelines {
     mark_layout_multisampled: BindGroupLayoutDescriptor,
     clear_layout: BindGroupLayoutDescriptor,
     update_entries: CachedComputePipelineId,
+    invalidate: CachedComputePipelineId,
     mark_depth: CachedComputePipelineId,
     mark_depth_multisampled: CachedComputePipelineId,
     collect_requests: CachedComputePipelineId,
@@ -421,6 +422,7 @@ fn init_virtual_shadow_pipelines(
     let m = || vec![management_layout.clone()];
     commands.insert_resource(VirtualShadowPipelines {
         update_entries: pipeline("update_entries", m(), vec![]),
+        invalidate: pipeline("invalidate", m(), vec![]),
         mark_depth: pipeline(
             "mark_depth",
             vec![management_layout.clone(), mark_layout_single.clone()],
@@ -596,6 +598,8 @@ pub struct VirtualShadowMapState {
     /// Set by a raster pass that could not run this frame (pipelines still compiling): the pages it
     /// should have filled are cached empty, so the next frame renders every page again.
     incomplete: AtomicBool,
+    /// Changed-caster rectangles uploaded this frame.
+    invalidation_count: u32,
 }
 
 impl VirtualShadowMapState {
@@ -665,6 +669,7 @@ fn prepare_virtual_shadow_maps(
                     gpu: VirtualShadowGpu::new(&device, settings),
                     entry_count: n * n * settings.level_count,
                     incomplete: AtomicBool::new(false),
+                    invalidation_count: 0,
                 });
                 fresh.as_mut().unwrap()
             }
@@ -799,6 +804,12 @@ fn prepare_virtual_shadow_maps(
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);
+        // Every page is dirty anyway when everything is invalidated.
+        state.invalidation_count = if flags & FLAG_INVALIDATE_ALL != 0 {
+            0
+        } else {
+            rects.len() as u32
+        };
         state.clipmap = Some(clipmap);
         state.light_from_world = view.light_from_world;
         state.frame = state.frame.wrapping_add(1).max(1);
@@ -902,6 +913,7 @@ pub fn virtual_shadow_page_management(
     let get = |id| pipeline_cache.get_compute_pipeline(id);
     let (
         Some(update_entries),
+        Some(invalidate),
         Some(mark_depth),
         Some(collect_requests),
         Some(classify_pool),
@@ -914,6 +926,7 @@ pub fn virtual_shadow_page_management(
         Some(build_mask_mip),
     ) = (
         get(pipelines.update_entries),
+        get(pipelines.invalidate),
         get(if msaa.samples() > 1 {
             pipelines.mark_depth_multisampled
         } else {
@@ -948,6 +961,10 @@ pub fn virtual_shadow_page_management(
         pass.set_bind_group(0, &bind_groups.management, &[]);
         pass.set_pipeline(update_entries);
         pass.dispatch_workgroups(entry_groups, 1, 1);
+        if state.invalidation_count > 0 {
+            pass.set_pipeline(invalidate);
+            pass.dispatch_workgroups(state.invalidation_count, state.settings.level_count, 1);
+        }
         pass.set_pipeline(mark_depth);
         pass.set_bind_group(1, &bind_groups.mark, &[view_offset.offset]);
         pass.dispatch_workgroups(depth_size.x.div_ceil(8), depth_size.y.div_ceil(8), 1);
