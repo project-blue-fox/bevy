@@ -193,8 +193,7 @@ fn ssao(
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, pipeline_id, bind_groups, view_uniform_offset, resolution_override) =
-        view.into_inner();
+    let (camera, pipeline_id, bind_groups, view_uniform_offset, resolution_override) = view.into_inner();
 
     let (
         Some(camera_size),

@@ -17,7 +17,7 @@
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED, NO_ENTRY,
     FLAG_INVALIDATE_ALL, LEVEL_FLAG_RESET, VirtualShadowUniform, level_for_distance, world_page,
-    page_slot, region_page_in_slot, entry_index, pool_page_origin,
+    page_slot, region_page_in_slot, entry_index, pool_page_origin, mask_level_size, mask_mip_offset,
 };
 @if(MARK_DEPTH) import bevy_render::view::View;
 
@@ -58,6 +58,11 @@ struct AllocState {
 @group(0) @binding(6) var<storage, read_write> available: array<u32>;
 @group(0) @binding(7) var<storage, read_write> render_list: array<u32>;
 @group(0) @binding(8) var<storage, read> invalidations: array<vec4<f32>>;
+@group(0) @binding(9) var<storage, read_write> render_mask: array<u32>;
+
+/// The mip of the render mask that `build_mask_mip` builds.
+@if(BUILD_MASK_MIP)
+var<immediate> mask_mip: u32;
 
 /// Only `mark_depth` binds the view and its depth.
 @if(MARK_DEPTH)
@@ -291,4 +296,42 @@ fn clear_pages(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = render_list[id.z];
     let p = atomicLoad(&page_table[e]) & ENTRY_PHYS_MASK;
     textureStore(pool, pool_page_origin(p, vsm.pool_columns) + id.xy, vec4(0u));
+}
+
+/// Render mask, mip 0: per level, one word per page of the region (region-relative, row major), 1
+/// where the page is rendered this frame. Culling tests rectangles against its mips.
+@compute
+@workgroup_size(64, 1, 1)
+fn build_mask_base(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= entry_count() { return; }
+    let n = vsm.pages_per_side;
+    let per_level = n * n;
+    let level_index = i / per_level;
+    let cell = i % per_level;
+    let page = vsm.levels[level_index].origin_page + vec2(i32(cell % n), i32(cell / n));
+    let entry = atomicLoad(&page_table[entry_index(level_index, page_slot(page, n), n)]);
+    render_mask[level_index * mask_level_size(n)
+        + cell] = select(0u, 1u, (entry & ENTRY_RENDER) != 0u);
+}
+
+/// Render mask, mip `mask_mip` (1 and up): 1 where any of the four cells below is 1.
+@if(BUILD_MASK_MIP)
+@compute
+@workgroup_size(64, 1, 1)
+fn build_mask_mip(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = vsm.pages_per_side;
+    let size = n >> mask_mip;
+    let below = n >> (mask_mip - 1u);
+    let per_level = size * size;
+    let i = id.x;
+    if i >= per_level * vsm.level_count { return; }
+    let level_index = i / per_level;
+    let cell = i % per_level;
+    let x = (cell % size) * 2u;
+    let y = (cell / size) * 2u;
+    let base = level_index * mask_level_size(n) + mask_mip_offset(n, mask_mip - 1u);
+    let any_set = render_mask[base + y * below + x] | render_mask[base + y * below + x + 1u]
+        | render_mask[base + (y + 1u) * below + x] | render_mask[base + (y + 1u) * below + x + 1u];
+    render_mask[level_index * mask_level_size(n) + mask_mip_offset(n, mask_mip) + cell] = any_set;
 }

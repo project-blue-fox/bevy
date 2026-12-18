@@ -106,3 +106,18 @@ fn pool_page_origin(physical_page: u32, pool_columns: u32) -> vec2<u32> {
 fn level_depth(depth_anchor: f32, depth_half_range: f32, light_z: f32) -> f32 {
     return clamp(0.5 + 0.5 * (light_z - depth_anchor) / depth_half_range, 0.0, 1.0);
 }
+
+/// Words of one level's render mask: every mip from `pages_per_side`² down to 1.
+fn mask_level_size(pages_per_side: u32) -> u32 {
+    return mask_mip_offset(pages_per_side, firstTrailingBit(pages_per_side) + 1u);
+}
+
+/// Offset of mip `mip` within a level's render mask.
+fn mask_mip_offset(pages_per_side: u32, mip: u32) -> u32 {
+    var offset = 0u;
+    for (var m = 0u; m < mip; m += 1u) {
+        let size = pages_per_side >> m;
+        offset += size * size;
+    }
+    return offset;
+}
