@@ -65,11 +65,35 @@ impl MeshletMesh {
         mesh: &Mesh,
         vertex_position_quantization_factor: u8,
     ) -> Result<Self, MeshToMeshletMeshConversionError> {
+        Self::from_mesh_with_locks(mesh, vertex_position_quantization_factor, &[])
+    }
+
+    /// Like [`MeshletMesh::from_mesh`], but the vertices marked in `locked_vertices` (one entry per
+    /// vertex of `mesh`, or empty for none) are kept at every level of detail: simplification never
+    /// moves or removes them, nor any vertex at the same position.
+    ///
+    /// Bevy only locks the borders between the meshlet groups of one mesh. The open borders of a
+    /// mesh simplify along themselves, so two meshes that meet along a shared edge (terrain tiles,
+    /// modular pieces) crack apart as soon as either draws a coarser level. Locking the shared edge's
+    /// vertices in both meshes (with the same quantization and transforms as described on
+    /// [`MeshletMesh::from_mesh`]) keeps the edge identical at every level, like Nanite does with open
+    /// boundaries. Locked vertices cost triangles at the coarse levels, so lock only what must match.
+    pub fn from_mesh_with_locks(
+        mesh: &Mesh,
+        vertex_position_quantization_factor: u8,
+        locked_vertices: &[bool],
+    ) -> Result<Self, MeshToMeshletMeshConversionError> {
         let s = debug_span!("build meshlet mesh");
         let _e = s.enter();
 
         // Validate mesh format
         let indices = validate_input_mesh(mesh)?;
+        if !locked_vertices.is_empty() && locked_vertices.len() != mesh.count_vertices() {
+            return Err(MeshToMeshletMeshConversionError::WrongLockCount {
+                vertices: mesh.count_vertices(),
+                locks: locked_vertices.len(),
+            });
+        }
 
         // Get meshlet vertices
         let vertex_buffer = mesh.create_packed_vertex_buffer_data();
@@ -85,6 +109,16 @@ impl MeshletMesh {
             compute_meshlets(&indices, &vertices, &position_only_vertex_remap, None);
 
         let mut vertex_locks = vec![false; vertices.vertex_count];
+
+        // The caller's locks, by position: a vertex shares the lock of every vertex at its position
+        let mut position_user_locks = vec![false; vertices.vertex_count];
+        for (vertex_id, _) in locked_vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, locked)| **locked)
+        {
+            position_user_locks[position_only_vertex_remap[vertex_id] as usize] = true;
+        }
 
         // Build further LODs
         let mut bvh = BvhBuilder::default();
@@ -117,6 +151,7 @@ impl MeshletMesh {
                 &groups,
                 &meshlets,
                 &position_only_vertex_remap,
+                &position_user_locks,
             );
 
             let simplified = groups.par_chunk_map(AsyncComputeTaskPool::get(), 1, |_, groups| {
@@ -493,6 +528,7 @@ fn lock_group_borders(
     groups: &[TempMeshletGroup],
     meshlets: &Meshlets,
     position_only_vertex_remap: &[u32],
+    position_user_locks: &[bool],
 ) {
     let mut position_only_locks = vec![-1; position_only_vertex_remap.len()];
 
@@ -516,10 +552,10 @@ fn lock_group_borders(
         }
     }
 
-    // Lock vertices used by more than 1 group
+    // Lock vertices used by more than 1 group, and those the caller locked
     for i in 0..vertex_locks.len() {
         let vertex_id = position_only_vertex_remap[i] as usize;
-        vertex_locks[i] = position_only_locks[vertex_id] == -2;
+        vertex_locks[i] = position_only_locks[vertex_id] == -2 || position_user_locks[vertex_id];
     }
 }
 
@@ -1096,4 +1132,171 @@ pub enum MeshToMeshletMeshConversionError {
     },
     #[error("Mesh has no indices")]
     MeshMissingIndices,
+    #[error("Mesh has {vertices} vertices, but {locks} vertex locks were given")]
+    WrongLockCount { vertices: usize, locks: usize },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_asset::RenderAssetUsages;
+    use bitvec::field::BitField;
+
+    const SPACING: f32 = 0.5;
+    const SIDE: usize = 65;
+
+    /// A bumpy height field grid: `SIDE` x `SIDE` vertices, `SPACING` apart, so it simplifies.
+    fn grid() -> Mesh {
+        let height = |x: f32, z: f32| {
+            bevy_math::ops::sin(x * 0.9) * 0.6
+                + bevy_math::ops::cos(z * 1.3) * 0.4
+                + bevy_math::ops::sin(x * z * 0.05)
+        };
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        for j in 0..SIDE {
+            for i in 0..SIDE {
+                let (x, z) = (i as f32 * SPACING, j as f32 * SPACING);
+                positions.push([x, height(x, z), z]);
+                normals.push([0.0, 1.0, 0.0]);
+                uvs.push([i as f32 / (SIDE - 1) as f32, j as f32 / (SIDE - 1) as f32]);
+            }
+        }
+        let mut indices = Vec::new();
+        for j in 0..SIDE - 1 {
+            for i in 0..SIDE - 1 {
+                let a = (j * SIDE + i) as u32;
+                let (b, c) = (a + 1, a + SIDE as u32);
+                indices.extend_from_slice(&[a, c, b, c, c + 1, b]);
+            }
+        }
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    fn border(i: usize, j: usize) -> bool {
+        i == 0 || j == 0 || i == SIDE - 1 || j == SIDE - 1
+    }
+
+    /// The triangles of the mesh as quantized positions, one list per set of meshlets made by the same
+    /// simplification step (they share their group's LOD sphere): each set covers its group's surface.
+    fn triangles_by_group(mesh: &MeshletMesh) -> HashMap<[u32; 4], Vec<[IVec3; 3]>> {
+        let bits = BitVec::<u32, Lsb0>::from_slice(&mesh.vertex_positions);
+        let mut out: HashMap<[u32; 4], Vec<[IVec3; 3]>> = HashMap::default();
+        for (meshlet, cull) in mesh.meshlets.iter().zip(mesh.meshlet_cull_data.iter()) {
+            let sphere = cull.lod_group_sphere;
+            let key = bytemuck::cast::<_, [u32; 4]>(sphere);
+            let widths = [
+                meshlet.bits_per_vertex_position_channel_x as usize,
+                meshlet.bits_per_vertex_position_channel_y as usize,
+                meshlet.bits_per_vertex_position_channel_z as usize,
+            ];
+            let min = IVec3::new(
+                meshlet.min_vertex_position_channel_x as i32,
+                meshlet.min_vertex_position_channel_y as i32,
+                meshlet.min_vertex_position_channel_z as i32,
+            );
+            let mut at = meshlet.start_vertex_position_bit as usize;
+            let mut read = |width: usize| {
+                let value = if width == 0 {
+                    0
+                } else {
+                    bits[at..at + width].load_le::<u32>()
+                };
+                at += width;
+                value as i32
+            };
+            let vertices: Vec<IVec3> = (0..meshlet.vertex_count_minus_one as usize + 1)
+                .map(|_| min + IVec3::new(read(widths[0]), read(widths[1]), read(widths[2])))
+                .collect();
+            let list = out.entry(key).or_default();
+            for t in 0..meshlet.triangle_count as usize {
+                let index = |c: usize| {
+                    vertices[mesh.indices[meshlet.start_index_id as usize + t * 3 + c] as usize]
+                };
+                list.push([index(0), index(1), index(2)]);
+            }
+        }
+        out
+    }
+
+    /// The longest outline edge on the grid's outer border, in grid steps, over every group's surface. An
+    /// outline edge (used by one triangle of its group) longer than a step skips border vertices: a crack
+    /// against a neighbour that keeps them.
+    fn longest_border_edge(mesh: &MeshletMesh) -> f32 {
+        let step = SPACING * 1600.0; // 1/16 cm units
+        let last = (SIDE - 1) as f32 * step;
+        let on = |v: i32| v == 0 || (v as f32 - last).abs() < 1.0;
+        let mut longest: f32 = 0.0;
+        for triangles in triangles_by_group(mesh).values() {
+            let mut edges: HashMap<(IVec3, IVec3), u32> = HashMap::default();
+            for triangle in triangles {
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    let (a, b) = (triangle[a], triangle[b]);
+                    if (on(a.x) && a.x == b.x) || (on(a.z) && a.z == b.z) {
+                        let key = if a.to_array() < b.to_array() {
+                            (a, b)
+                        } else {
+                            (b, a)
+                        };
+                        *edges.entry(key).or_default() += 1;
+                    }
+                }
+            }
+            for ((a, b), count) in edges {
+                if count == 1 {
+                    longest = longest.max((a.xz() - b.xz()).abs().max_element() as f32 / step);
+                }
+            }
+        }
+        longest
+    }
+
+    #[test]
+    fn locked_border_vertices_survive_every_level() {
+        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        let mesh = grid();
+        let locks: Vec<bool> = (0..SIDE * SIDE)
+            .map(|k| border(k % SIDE, k / SIDE))
+            .collect();
+        let free =
+            MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
+                .unwrap();
+        let locked = MeshletMesh::from_mesh_with_locks(
+            &mesh,
+            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+            &locks,
+        )
+        .unwrap();
+        let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
+        assert!(
+            free.meshlets.len() > level_0 && locked.meshlets.len() > level_0,
+            "the grid simplifies into coarser levels, locked or not"
+        );
+        assert!(
+            longest_border_edge(&free) > 1.0,
+            "without locks the open border simplifies along itself"
+        );
+        assert_eq!(
+            longest_border_edge(&locked),
+            1.0,
+            "with locks every level keeps every border vertex"
+        );
+    }
+
+    #[test]
+    fn a_lock_list_of_the_wrong_length_is_refused() {
+        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        assert!(matches!(
+            MeshletMesh::from_mesh_with_locks(&grid(), 4, &[true; 3]),
+            Err(MeshToMeshletMeshConversionError::WrongLockCount { locks: 3, .. })
+        ));
+    }
 }
