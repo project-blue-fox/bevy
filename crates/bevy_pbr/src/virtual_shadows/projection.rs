@@ -183,6 +183,7 @@ pub fn virtual_shadow_projection(
     )>,
     pipeline: Option<Res<VirtualShadowProjectionPipeline>>,
     pipeline_cache: Res<PipelineCache>,
+    timers: Option<Res<super::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
     let Some(pipeline) = pipeline else {
@@ -195,7 +196,7 @@ pub fn virtual_shadow_projection(
     let encoder = ctx.command_encoder();
     let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some("virtual_shadow_projection"),
-        timestamp_writes: None,
+        timestamp_writes: super::timed_compute_pass(timers.as_deref(), "virtual_shadow_projection"),
     });
     pass.set_pipeline(compute);
     pass.set_bind_group(0, &bind_group.0, &[view_offset.offset]);

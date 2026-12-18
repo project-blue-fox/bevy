@@ -372,7 +372,9 @@ fn add_depth_prepass_for_virtual_shadows(
         .any(|map| matches!(map.filter, VirtualShadowFilter::RayTraced { .. }));
     for (camera, depth, normal) in &cameras {
         if !depth {
-            info_once!("A directional light has a VirtualShadowMap: adding DepthPrepass to 3D cameras");
+            info_once!(
+                "A directional light has a VirtualShadowMap: adding DepthPrepass to 3D cameras"
+            );
             commands.entity(camera).insert(DepthPrepass);
         }
         if traces && !normal {
@@ -416,8 +418,15 @@ fn extract_virtual_shadow_views(
     boxes.0.clear();
     boxes.0.extend(changes.boxes.iter().copied());
     let supported = pipelines.is_some();
-    for (camera_entity, camera, camera_transform, camera_layers, depth_prepass, normal_prepass, msaa) in
-        &cameras
+    for (
+        camera_entity,
+        camera,
+        camera_transform,
+        camera_layers,
+        depth_prepass,
+        normal_prepass,
+        msaa,
+    ) in &cameras
     {
         let camera_layers = camera_layers.cloned().unwrap_or_default();
         let light = (supported && camera.is_active && depth_prepass)
