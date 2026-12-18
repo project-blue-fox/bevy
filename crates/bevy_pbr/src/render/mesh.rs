@@ -387,6 +387,7 @@ pub fn check_views_need_specialization(
             Has<ExtractedAtmosphere>,
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
+            Has<virtual_shadows::ViewVirtualShadowMap>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -406,7 +407,7 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows),
+        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_virtual_shadow_map),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -456,6 +457,10 @@ pub fn check_views_need_specialization(
 
         if has_contact_shadows {
             view_key |= MeshPipelineKey::CONTACT_SHADOWS;
+        }
+
+        if has_virtual_shadow_map {
+            view_key |= MeshPipelineKey::VIRTUAL_SHADOW_MAP;
         }
 
         if view.invert_culling {
@@ -893,12 +898,12 @@ impl_atomic_pod!(
     field(
         material_bindings_index: MaterialBindingId,
         material_bindings_index,
-        set_material_bindings_index
+        set_material_bindings_index,
     ),
     field(
         lightmap_slab_index: LightmapSlabIndexFlat,
         lightmap_slab_index_flat,
-        set_lightmap_slab_index_flat
+        set_lightmap_slab_index_flat,
     ),
     field(tag: u32, tag, set_tag),
     field(flags: RenderMeshInstanceFlags, flags, set_flags),
@@ -3136,7 +3141,8 @@ bitflags::bitflags! {
         const INVERT_CULLING                    = 1 << 22;
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
-        const LAST_FLAG                         = Self::CONTACT_SHADOWS.bits();
+        const VIRTUAL_SHADOW_MAP                = 1 << 25; // The view samples a directional light's virtual shadow map
+        const LAST_FLAG                         = Self::VIRTUAL_SHADOW_MAP.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3523,6 +3529,10 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             shader_defs.push("CONTACT_SHADOWS".into());
+        }
+
+        if key.contains(MeshPipelineKey::VIRTUAL_SHADOW_MAP) {
+            shader_defs.push("VIRTUAL_SHADOW_MAP".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {

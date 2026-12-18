@@ -1,0 +1,108 @@
+//! Types and helpers shared by the virtual shadow map passes: page management, raster and sampling.
+//! The layout is described in `bevy_light::virtual_shadow` (CPU side, same rules).
+
+/// Texels per side of a page.
+const PAGE_SIZE: u32 = 128u;
+/// Most clipmap levels.
+const MAX_LEVELS: u32 = 16u;
+
+/// Page-table entry: the physical page in the low 16 bits, flags above.
+const ENTRY_PHYS_MASK: u32 = 0xFFFFu;
+/// The entry has a physical page, owned by the world page its slot holds in the current region.
+const ENTRY_MAPPED: u32 = 0x80000000u;
+/// The page's depth is stale (a caster changed); it is rendered again when next requested.
+const ENTRY_DIRTY: u32 = 0x40000000u;
+/// The page is rendered this frame.
+const ENTRY_RENDER: u32 = 0x20000000u;
+/// A pixel needs the page this frame.
+const ENTRY_REQUESTED: u32 = 0x10000000u;
+
+/// A physical page that no entry owns.
+const NO_ENTRY: u32 = 0xFFFFFFFFu;
+
+/// Uniform flag: every mapped page is stale (the light turned, or the settings changed).
+const FLAG_INVALIDATE_ALL: u32 = 1u;
+/// Level flag: the level's depth mapping changed; its pages are released.
+const LEVEL_FLAG_RESET: u32 = 1u;
+
+struct VirtualShadowLevel {
+    /// World to the level's clip space (x, y over the region, row 0 at the top; z the stored depth).
+    clip_from_world: mat4x4<f32>,
+    /// Light-space x and y of the region's smallest corner.
+    origin: vec2<f32>,
+    /// The world page at the region's smallest corner.
+    origin_page: vec2<i32>,
+    texel_size: f32,
+    depth_anchor: f32,
+    depth_half_range: f32,
+    flags: u32,
+}
+
+struct VirtualShadowUniform {
+    light_from_world: mat4x4<f32>,
+    camera_light: vec3<f32>,
+    level_count: u32,
+    first_level: i32,
+    pages_per_side: u32,
+    virtual_size: u32,
+    pool_pages: u32,
+    pool_columns: u32,
+    frame: u32,
+    flags: u32,
+    invalidation_count: u32,
+    lod_bias: f32,
+    coarse_levels: u32,
+    debug_view: u32,
+    filter_rays: u32,
+    filter_samples: u32,
+    mark_margin_texels: f32,
+    levels: array<VirtualShadowLevel, MAX_LEVELS>,
+}
+
+/// The level index a receiver at `distance` from the camera reads first (before checking it lies in
+/// the region), or -1 beyond the last level. Matches `VirtualShadowClipmap::level_for_distance`.
+fn level_for_distance(
+    distance: f32,
+    first_level: i32,
+    lod_bias: f32,
+    pages_per_side: u32,
+    level_count: u32,
+) -> i32 {
+    let reach = 1.0 - 1.0 / (f32(pages_per_side) * 0.5);
+    let level = i32(ceil(log2(max(distance, 1e-30) / reach)) + round(lod_bias));
+    let index = max(level - first_level, 0);
+    return select(-1, index, index < i32(level_count));
+}
+
+/// The world page of a light-space position at a level with pages `page_size` wide.
+fn world_page(light_xy: vec2<f32>, page_size: f32) -> vec2<i32> {
+    return vec2<i32>(floor(light_xy / page_size));
+}
+
+/// The toroidal slot of a world page.
+fn page_slot(page: vec2<i32>, pages_per_side: u32) -> vec2<u32> {
+    let n = i32(pages_per_side);
+    return vec2<u32>(((page % n) + n) % n);
+}
+
+/// The world page a region starting at `origin_page` keeps in `slot`.
+fn region_page_in_slot(origin_page: vec2<i32>, slot: vec2<u32>, pages_per_side: u32) -> vec2<i32> {
+    let n = i32(pages_per_side);
+    let offset = (((vec2<i32>(slot) - origin_page) % n) + n) % n;
+    return origin_page + offset;
+}
+
+/// Index of a page-table entry.
+fn entry_index(level_index: u32, slot: vec2<u32>, pages_per_side: u32) -> u32 {
+    return (level_index * pages_per_side + slot.y) * pages_per_side + slot.x;
+}
+
+/// The texel at the top-left corner of a physical page in the pool.
+fn pool_page_origin(physical_page: u32, pool_columns: u32) -> vec2<u32> {
+    return vec2(physical_page % pool_columns, physical_page / pool_columns) * PAGE_SIZE;
+}
+
+/// The stored depth of light-space z at a level: 0.5 at the anchor, larger nearer the light.
+fn level_depth(depth_anchor: f32, depth_half_range: f32, light_z: f32) -> f32 {
+    return clamp(0.5 + 0.5 * (light_z - depth_anchor) / depth_half_range, 0.0, 1.0);
+}

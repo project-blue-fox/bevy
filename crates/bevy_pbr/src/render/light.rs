@@ -179,6 +179,7 @@ bitflags::bitflags! {
         const VOLUMETRIC                        = 1 << 1;
         const AFFECTS_LIGHTMAPPED_MESH_DIFFUSE  = 1 << 2;
         const CONTACT_SHADOWS_ENABLED           = 1 << 3;
+        const VIRTUAL_SHADOW_MAP                = 1 << 4;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -1112,6 +1113,7 @@ pub fn prepare_lights(
             Option<&RenderLayers>,
             Has<NoIndirectDrawing>,
             Option<&AmbientLight>,
+            Option<&virtual_shadows::ViewVirtualShadowMap>,
         ),
         With<Camera3d>,
     >,
@@ -1498,6 +1500,7 @@ pub fn prepare_lights(
         maybe_layers,
         _no_indirect_drawing,
         _maybe_ambient_override,
+        virtual_shadow_map,
     ) in sorted_cameras
         .0
         .iter()
@@ -1508,6 +1511,10 @@ pub fn prepare_lights(
 
         for light_entity in directional_light_entities.iter() {
             let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
+            // A light with a virtual shadow map in this view needs no cascades.
+            if virtual_shadow_map.is_some_and(|vsm| vsm.light == *light_entity) {
+                continue;
+            }
             if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
                 num_directional_cascades_for_this_view += light
                     .cascade_shadow_config
@@ -1780,6 +1787,7 @@ pub fn prepare_lights(
         maybe_layers,
         no_indirect_drawing,
         maybe_ambient_override,
+        virtual_shadow_map,
     ) in sorted_cameras
         .0
         .iter()
@@ -1844,7 +1852,11 @@ pub fn prepare_lights(
 
             // Shadow enabled lights are second
             let mut num_cascades = 0;
-            if light.shadow_maps_enabled {
+            let virtual_shadows = virtual_shadow_map.is_some_and(|vsm| vsm.light == *light_entity);
+            if light.shadow_maps_enabled && virtual_shadows {
+                flags |= DirectionalLightFlags::SHADOW_MAPS_ENABLED
+                    | DirectionalLightFlags::VIRTUAL_SHADOW_MAP;
+            } else if light.shadow_maps_enabled {
                 let cascades = light
                     .cascade_shadow_config
                     .bounds
@@ -1972,12 +1984,19 @@ pub fn prepare_lights(
                 continue;
             }
 
+            // A light with a virtual shadow map in this view draws no cascades for it.
+            let cascade_count =
+                if gpu_light.flags & DirectionalLightFlags::VIRTUAL_SHADOW_MAP.bits() != 0 {
+                    0
+                } else {
+                    MAX_CASCADES_PER_LIGHT
+                };
             let cascades = light
                 .cascades
                 .get(&entity)
                 .unwrap()
                 .iter()
-                .take(MAX_CASCADES_PER_LIGHT);
+                .take(cascade_count);
             let frusta = light
                 .frusta
                 .get(&entity)

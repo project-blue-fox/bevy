@@ -7,6 +7,9 @@ import package::render::{
     }
 };
 
+@if(VIRTUAL_SHADOW_MAP) import package::virtual_shadows::sample::fetch_virtual_shadow;
+@if(VIRTUAL_SHADOW_MAP) import package::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_VIRTUAL_SHADOW_MAP_BIT;
+
 import bevy_render::{
     color_operations::hsv_to_rgb,
     maths::{orthonormalize, PI_2}
@@ -227,6 +230,19 @@ fn fetch_directional_shadow(
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
     let light = &view_bindings::lights.directional_lights[light_id];
+
+    // A light with a virtual shadow map in this view reads it instead of cascades.
+    @if(VIRTUAL_SHADOW_MAP)
+    if (((*light).flags & DIRECTIONAL_LIGHT_FLAGS_VIRTUAL_SHADOW_MAP_BIT) != 0u) {
+        return fetch_virtual_shadow(
+            frag_position,
+            surface_normal,
+            (*light).shadow_normal_bias,
+            (*light).shadow_depth_bias,
+            (*light).direction_to_light,
+        );
+    }
+
     let cascade_index = get_cascade_index(light_id, view_z);
 
     if (cascade_index >= (*light).num_cascades) {

@@ -52,7 +52,7 @@ pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, Sta
 pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
 };
-pub use virtual_shadow::{VirtualShadowFilter, VirtualShadowMap};
+pub use virtual_shadow::{VirtualShadowDebugView, VirtualShadowFilter, VirtualShadowMap};
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,

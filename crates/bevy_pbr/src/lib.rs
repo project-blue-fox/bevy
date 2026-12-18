@@ -53,6 +53,7 @@ mod ssao;
 mod ssr;
 mod stand_in;
 mod transmission;
+pub mod virtual_shadows;
 mod volumetric_fog;
 
 use bevy_color::{Color, LinearRgba};
@@ -247,6 +248,7 @@ impl Plugin for PbrPlugin {
                 ScatteringMediumPlugin,
                 AtmospherePlugin,
                 GpuClusteringPlugin,
+                virtual_shadows::VirtualShadowMapPlugin,
             ));
 
         #[cfg(feature = "bevy_gltf")]
