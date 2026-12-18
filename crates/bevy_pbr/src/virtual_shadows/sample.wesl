@@ -51,16 +51,14 @@ fn sample_level_hard(level_index: u32, level: VirtualShadowLevel, position: vec2
 /// Whether the shadow map holds an occluder above light-space position `p` (nearer the light than
 /// `p.z`), read from the finest level at or above `level_index` whose page there is mapped. `true`
 /// when no level has the page (unknown: lit).
-fn occluded_at(level_index: u32, p: vec3<f32>, slope: f32) -> bool {
+fn occluded_at(level_index: u32, p: vec3<f32>) -> bool {
     let vsm = &view_bindings::virtual_shadow;
     for (var i = level_index; i < (*vsm).level_count; i += 1u) {
         let level = (*vsm).levels[i];
         let texel = vec2<i32>(floor((p.xy - level.origin) / level.texel_size));
         let entry = texel_entry(i, level, texel);
         if (entry & ENTRY_MAPPED) == 0u { continue; }
-        // The receiver's surface may rise by its slope over a texel of this level.
-        let z = p.z + slope * 1.5 * level.texel_size;
-        return texel_depth(entry, texel) > level_depth(level.depth_anchor, level.depth_half_range, z);
+        return texel_depth(entry, texel) > level_depth(level.depth_anchor, level.depth_half_range, p.z);
     }
     return false;
 }
@@ -84,8 +82,10 @@ fn ray_traced_visibility(
     // Start above the receiver's own texel slope.
     let start = 2.0 * base_texel;
     let noise = interleaved_gradient_noise(frag_coord_xy, (*vsm).frame);
-    // How fast the receiver's surface rises towards the light per unit of light-space xy (Unreal's
-    // slope bias), capped for surfaces nearly parallel to the light.
+    // How fast the receiver's surface rises towards the light per unit of light-space xy, capped for
+    // surfaces nearly parallel to the light: a probe off the receiver's xy is lowered by it. The
+    // receiver's own texel is covered by the normal offset, as in the hard filter (a slope bias per
+    // texel would swallow short occluders such as grass under a low sun).
     let slope = min(length(light_normal.xy) / max(abs(light_normal.z), 1e-3), 8.0);
     var lit = 0u;
     for (var r = 0u; r < rays; r += 1u) {
@@ -94,6 +94,10 @@ fn ray_traced_visibility(
         let angle = PI_2 * fract(noise * 7.0 + f32(r) * 0.754878);
         let offset = sqrt(u) * tan_radius * vec2(cos(angle), sin(angle));
         var hit = false;
+        // The ray's height at the previous probe: a probe's occluder counts when it rises above the
+        // ray anywhere between the two probes (conservative, so a short occluder next to the
+        // receiver is never stepped over).
+        var below = start;
         for (var k = 0u; k < samples && !hit; k += 1u) {
             let t = (f32(k) + fract(noise * 13.0 + f32(r) * 0.5698)) / f32(samples);
             let height = start + t * t * (*vsm).ray_length;
@@ -104,8 +108,9 @@ fn ray_traced_visibility(
                 level += 1u;
             }
             // The surface under the probe may rise by the slope over the probe's offset.
-            let probe = receiver + vec3(offset * height, height - slope * reach);
-            hit = occluded_at(level, probe, slope);
+            let probe = receiver + vec3(offset * height, below - slope * reach);
+            hit = occluded_at(level, probe);
+            below = height;
         }
         lit += select(1u, 0u, hit);
     }
