@@ -44,6 +44,9 @@ pub struct MeshletPipelines {
     resolve_material_depth_stand_in_groups: CachedRenderPipelineId,
     remap_1d_to_2d_dispatch: Option<CachedComputePipelineId>,
     fill_counts: CachedComputePipelineId,
+    count_material_tiles: CachedComputePipelineId,
+    allocate_material_tiles: CachedComputePipelineId,
+    write_material_tiles: CachedComputePipelineId,
     pub(crate) meshlet_mesh_material: Handle<Shader>,
 }
 
@@ -97,6 +100,7 @@ pub fn init_meshlet_pipelines(
     let remap_1d_to_2d_dispatch_layout = resource_manager
         .remap_1d_to_2d_dispatch_bind_group_layout
         .clone();
+    let material_tiles_layout = resource_manager.material_tiles_bind_group_layout.clone();
 
     let downsample_depth_shader = downsample_shaders.depth.clone();
     let vertex_state = fullscreen_shader.to_vertex_state();
@@ -120,6 +124,7 @@ pub fn init_meshlet_pipelines(
     let remap_1d_to_2d_dispatch =
         load_embedded_asset!(asset_server.as_ref(), "remap_1d_to_2d_dispatch.wesl");
     let fill_counts = load_embedded_asset!(asset_server.as_ref(), "fill_counts.wesl");
+    let material_tiles = load_embedded_asset!(asset_server.as_ref(), "material_tiles.wesl");
     let meshlet_mesh_material =
         load_embedded_asset!(asset_server.as_ref(), "meshlet_mesh_material.wesl");
 
@@ -557,6 +562,30 @@ pub fn init_meshlet_pipelines(
             })
         }),
 
+        count_material_tiles: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("meshlet_count_material_tiles_pipeline".into()),
+            layout: vec![material_tiles_layout.clone()],
+            shader: material_tiles.clone(),
+            entry_point: Some("count_material_tiles".into()),
+            ..default()
+        }),
+
+        allocate_material_tiles: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("meshlet_allocate_material_tiles_pipeline".into()),
+            layout: vec![material_tiles_layout.clone()],
+            shader: material_tiles.clone(),
+            entry_point: Some("allocate_material_tiles".into()),
+            ..default()
+        }),
+
+        write_material_tiles: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("meshlet_write_material_tiles_pipeline".into()),
+            layout: vec![material_tiles_layout],
+            shader: material_tiles,
+            entry_point: Some("write_material_tiles".into()),
+            ..default()
+        }),
+
         meshlet_mesh_material,
     });
 }
@@ -567,6 +596,19 @@ impl MeshletPipelines {
         let pipeline_cache = world.get_resource::<PipelineCache>()?;
         let pipeline = world.get_resource::<Self>()?;
         pipeline_cache.get_render_pipeline(pipeline.resolve_material_depth_stand_in_groups)
+    }
+
+    /// The material tile count, allocate and write pipelines, once compiled.
+    pub fn material_tiles(
+        world: &World,
+    ) -> Option<(&ComputePipeline, &ComputePipeline, &ComputePipeline)> {
+        let pipeline_cache = world.get_resource::<PipelineCache>()?;
+        let pipeline = world.get_resource::<Self>()?;
+        Some((
+            pipeline_cache.get_compute_pipeline(pipeline.count_material_tiles)?,
+            pipeline_cache.get_compute_pipeline(pipeline.allocate_material_tiles)?,
+            pipeline_cache.get_compute_pipeline(pipeline.write_material_tiles)?,
+        ))
     }
 
     /// The instance, BVH and cluster cull pipelines without occlusion culling, once compiled.

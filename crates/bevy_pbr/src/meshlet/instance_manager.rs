@@ -196,6 +196,11 @@ impl InstanceManager {
         self.material_face_flags.insert(material_asset_id, flags);
     }
 
+    /// One more than the highest material ID handed out this frame (ID 0 is no material).
+    pub fn material_id_count(&self) -> u32 {
+        self.next_material_id + 1
+    }
+
     pub fn material_present_in_scene(&self, material_id: &u32) -> bool {
         self.material_ids_present_in_scene.contains(material_id)
     }

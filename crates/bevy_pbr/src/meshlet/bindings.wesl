@@ -84,6 +84,11 @@ struct InstancedOffset {
 
 const CENTIMETERS_PER_METER = 100.0;
 
+/// Edge length in pixels of the screen tiles the material passes draw, see `material_tiles.wesl`.
+const MESHLET_MATERIAL_TILE_SIZE = 64u;
+/// The tile list offset of a material whose tiles did not fit in the list: it draws every tile.
+const MESHLET_MATERIAL_TILES_ALL = 0xffffffffu;
+
 @if(MESHLET_INSTANCE_CULLING_PASS)
 struct Constants { scene_instance_count: u32 }
 @if(MESHLET_INSTANCE_CULLING_PASS) {
@@ -293,6 +298,8 @@ fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) 
 @group(2) @binding(5) var<storage, read> meshlet_vertex_normals: array<u32>; // Many per meshlet
 @group(2) @binding(6) var<storage, read> meshlet_vertex_uvs: array<vec2<f32>>; // Many per meshlet
 @group(2) @binding(7) var<storage, read> meshlet_instance_uniforms: array<Mesh>; // Per entity instance
+@group(2) @binding(8) var<storage, read> meshlet_material_tile_offsets: array<u32>; // Per material
+@group(2) @binding(9) var<storage, read> meshlet_material_tiles: array<u32>; // Many per material
 }
 
 // TODO: Load only twice, instead of 3x in cases where you load 3 indices per thread?

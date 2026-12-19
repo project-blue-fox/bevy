@@ -3,7 +3,7 @@ use super::{
         MeshletViewMaterialsDeferredGBufferPrepass, MeshletViewMaterialsMainOpaquePass,
         MeshletViewMaterialsPrepass,
     },
-    resource_manager::{MeshletViewBindGroups, MeshletViewResources},
+    resource_manager::{MeshletMaterialTiles, MeshletViewBindGroups, MeshletViewResources},
     InstanceManager,
 };
 use crate::{MeshViewBindGroup, PrepassViewBindGroup};
@@ -16,16 +16,17 @@ use bevy_ecs::{prelude::*, query::Has};
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
+    render_phase::TrackedRenderPass,
     render_resource::{
-        LoadOp, Operations, PipelineCache, RenderPassDepthStencilAttachment, RenderPassDescriptor,
-        StoreOp,
+        BindGroup, CachedRenderPipelineId, DrawIndirectArgs, LoadOp, Operations, PipelineCache,
+        RenderPassDepthStencilAttachment, RenderPassDescriptor, StoreOp,
     },
     renderer::{RenderContext, ViewQuery},
     view::{ViewTarget, ViewUniformOffset},
 };
 
 ///
-/// Fullscreen shading pass based on the visibility buffer generated from rasterizing meshlets.
+/// Shading pass based on the visibility buffer generated from rasterizing meshlets.
 pub fn meshlet_main_opaque_pass(
     view: ViewQuery<(
         &ExtractedCamera,
@@ -58,6 +59,9 @@ pub fn meshlet_main_opaque_pass(
         meshlet_view_resources.material_depth.as_ref(),
         meshlet_view_bind_groups.material_shade.as_ref(),
     ) else {
+        return;
+    };
+    let Some(meshlet_material_tiles) = meshlet_view_resources.material_tiles.as_ref() else {
         return;
     };
 
@@ -95,23 +99,18 @@ pub fn meshlet_main_opaque_pass(
     render_pass.set_bind_group(1, &mesh_view_bind_group.binding_array, &[]);
     render_pass.set_bind_group(2, meshlet_material_shade_bind_group, &[]);
 
-    // 1 fullscreen triangle draw per material
-    for (material_id, material_pipeline_id, material_bind_group) in meshlet_view_materials.iter() {
-        if instance_manager.material_present_in_scene(material_id)
-            && let Some(material_pipeline) =
-                pipeline_cache.get_render_pipeline(*material_pipeline_id)
-        {
-            let x = *material_id * 3;
-            render_pass.set_render_pipeline(material_pipeline);
-            render_pass.set_bind_group(3, material_bind_group, &[]);
-            render_pass.draw(x..(x + 3), 0..1);
-        }
-    }
+    draw_material_tiles(
+        &mut render_pass,
+        meshlet_view_materials,
+        meshlet_material_tiles,
+        &instance_manager,
+        &pipeline_cache,
+    );
     pass_span.end(&mut render_pass);
 }
 
 ///
-/// Fullscreen pass to generate prepass textures based on the visibility buffer generated from rasterizing meshlets.
+/// Pass to generate prepass textures based on the visibility buffer generated from rasterizing meshlets.
 pub fn meshlet_prepass(
     view: ViewQuery<(
         &ExtractedCamera,
@@ -149,6 +148,9 @@ pub fn meshlet_prepass(
         meshlet_view_resources.material_depth.as_ref(),
         meshlet_view_bind_groups.material_shade.as_ref(),
     ) else {
+        return;
+    };
+    let Some(meshlet_material_tiles) = meshlet_view_resources.material_tiles.as_ref() else {
         return;
     };
 
@@ -212,23 +214,18 @@ pub fn meshlet_prepass(
     render_pass.set_bind_group(1, &prepass_view_bind_group.empty_bind_group, &[]);
     render_pass.set_bind_group(2, meshlet_material_shade_bind_group, &[]);
 
-    // 1 fullscreen triangle draw per material
-    for (material_id, material_pipeline_id, material_bind_group) in meshlet_view_materials.iter() {
-        if instance_manager.material_present_in_scene(material_id)
-            && let Some(material_pipeline) =
-                pipeline_cache.get_render_pipeline(*material_pipeline_id)
-        {
-            let x = *material_id * 3;
-            render_pass.set_render_pipeline(material_pipeline);
-            render_pass.set_bind_group(3, material_bind_group, &[]);
-            render_pass.draw(x..(x + 3), 0..1);
-        }
-    }
+    draw_material_tiles(
+        &mut render_pass,
+        meshlet_view_materials,
+        meshlet_material_tiles,
+        &instance_manager,
+        &pipeline_cache,
+    );
 
     pass_span.end(&mut render_pass);
 }
 
-/// Fullscreen pass to generate a gbuffer based on the visibility buffer generated from rasterizing meshlets.
+/// Pass to generate a gbuffer based on the visibility buffer generated from rasterizing meshlets.
 pub fn meshlet_deferred_gbuffer_prepass(
     view: ViewQuery<(
         &ExtractedCamera,
@@ -266,6 +263,9 @@ pub fn meshlet_deferred_gbuffer_prepass(
         meshlet_view_resources.material_depth.as_ref(),
         meshlet_view_bind_groups.material_shade.as_ref(),
     ) else {
+        return;
+    };
+    let Some(meshlet_material_tiles) = meshlet_view_resources.material_tiles.as_ref() else {
         return;
     };
 
@@ -334,18 +334,39 @@ pub fn meshlet_deferred_gbuffer_prepass(
     render_pass.set_bind_group(1, &prepass_view_bind_group.empty_bind_group, &[]);
     render_pass.set_bind_group(2, meshlet_material_shade_bind_group, &[]);
 
-    // 1 fullscreen triangle draw per material
-    for (material_id, material_pipeline_id, material_bind_group) in meshlet_view_materials.iter() {
-        if instance_manager.material_present_in_scene(material_id)
+    draw_material_tiles(
+        &mut render_pass,
+        meshlet_view_materials,
+        meshlet_material_tiles,
+        &instance_manager,
+        &pipeline_cache,
+    );
+
+    pass_span.end(&mut render_pass);
+}
+
+/// Draws each material present in the scene over the screen tiles it covers, with the indirect
+/// draws the material tile classification wrote (`material_tiles.wesl`): 6 vertices per tile,
+/// instead of a fullscreen triangle that every material rasterized over the whole view.
+fn draw_material_tiles<'a>(
+    render_pass: &mut TrackedRenderPass<'a>,
+    materials: &'a [(u32, CachedRenderPipelineId, BindGroup)],
+    material_tiles: &'a MeshletMaterialTiles,
+    instance_manager: &InstanceManager,
+    pipeline_cache: &'a PipelineCache,
+) {
+    for (material_id, material_pipeline_id, material_bind_group) in materials {
+        if *material_id < material_tiles.material_count
+            && instance_manager.material_present_in_scene(material_id)
             && let Some(material_pipeline) =
                 pipeline_cache.get_render_pipeline(*material_pipeline_id)
         {
-            let x = *material_id * 3;
             render_pass.set_render_pipeline(material_pipeline);
             render_pass.set_bind_group(3, material_bind_group, &[]);
-            render_pass.draw(x..(x + 3), 0..1);
+            render_pass.draw_indirect(
+                &material_tiles.draws,
+                u64::from(*material_id) * size_of::<DrawIndirectArgs>() as u64,
+            );
         }
     }
-
-    pass_span.end(&mut render_pass);
 }

@@ -104,7 +104,7 @@ struct VertexOutput {
     // Screen-space derivatives of `world_position` (per pixel, analytic like `ddx_uv`): what
     // `dpdx`/`dpdy` would give on a rasterized triangle. Materials that compute UVs from the world
     // position (triplanar, world-space tiling) need them to pick mips; fragment derivatives are
-    // meaningless in this fullscreen pass.
+    // meaningless in these screen-tile passes.
     ddx_world_position: vec3<f32>,
     ddy_world_position: vec3<f32>,
     world_tangent: vec4<f32>,

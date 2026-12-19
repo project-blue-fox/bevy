@@ -164,6 +164,13 @@ pub fn meshlet_visibility_buffer_raster(
         MeshletPipelines::resolve_material_depth_stand_in_groups(world),
         depth_viewport.as_ref(),
     );
+    classify_material_tiles(
+        &mut ctx,
+        meshlet_view_resources,
+        meshlet_view_bind_groups,
+        MeshletPipelines::material_tiles(world),
+        view_offset,
+    );
     ctx.command_encoder().pop_debug_group();
     time_span.end(ctx.command_encoder());
 
@@ -797,4 +804,38 @@ fn resolve_material_depth(
         resolve_pass.set_bind_group(0, resolve_material_depth_bind_group, &[]);
         resolve_pass.draw(0..3, 0..1);
     }
+}
+
+/// Builds the list of screen tiles each material covers from the material depth, and each
+/// material's indirect draw over them, for the material passes (see `material_tiles.wesl`).
+fn classify_material_tiles(
+    ctx: &mut RenderContext,
+    meshlet_view_resources: &MeshletViewResources,
+    meshlet_view_bind_groups: &MeshletViewBindGroups,
+    pipelines: Option<(&ComputePipeline, &ComputePipeline, &ComputePipeline)>,
+    view_offset: &ViewUniformOffset,
+) {
+    // Without the pipelines, the zeroed draws draw nothing until they have compiled.
+    let (Some(material_tiles), Some(bind_group), Some((count, allocate, write))) = (
+        meshlet_view_resources.material_tiles.as_ref(),
+        meshlet_view_bind_groups.material_tiles.as_ref(),
+        pipelines,
+    ) else {
+        return;
+    };
+    let grid = material_tiles.grid;
+
+    let mut pass = ctx
+        .command_encoder()
+        .begin_compute_pass(&ComputePassDescriptor {
+            label: Some("meshlet_material_tiles"),
+            timestamp_writes: None,
+        });
+    pass.set_bind_group(0, bind_group, &[view_offset.offset]);
+    pass.set_pipeline(count);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
+    pass.set_pipeline(allocate);
+    pass.dispatch_workgroups(material_tiles.material_count.div_ceil(64), 1, 1);
+    pass.set_pipeline(write);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
 }

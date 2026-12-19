@@ -162,6 +162,7 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "resolve_render_targets.wesl");
         embedded_asset!(app, "remap_1d_to_2d_dispatch.wesl");
         embedded_asset!(app, "fill_counts.wesl");
+        embedded_asset!(app, "material_tiles.wesl");
 
         let capacity_report = MeshletCapacityReport::default();
         app.init_asset::<MeshletMesh>()
@@ -250,7 +251,7 @@ impl Plugin for MeshletPlugin {
                     // clear and the standard prepasses load. Standard meshes are then depth
                     // tested against the meshlet depth and overwrite the meshlet normals, motion
                     // vectors and G-buffer where they are nearer. Run after the standard
-                    // prepasses instead, the fullscreen meshlet passes (only tested against the
+                    // prepasses instead, the meshlet material passes (only tested against the
                     // material depth) overwrote nearer standard meshes: a scan buried under
                     // standard ground gave the ground its normals, and SSAO drew it through.
                     meshlet_prepass

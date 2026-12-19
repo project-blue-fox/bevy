@@ -76,6 +76,7 @@ pub struct ResourceManager {
     pub resolve_depth_shadow_view_bind_group_layout: BindGroupLayoutDescriptor,
     pub resolve_material_depth_bind_group_layout: BindGroupLayoutDescriptor,
     pub material_shade_bind_group_layout: BindGroupLayoutDescriptor,
+    pub material_tiles_bind_group_layout: BindGroupLayoutDescriptor,
     pub fill_counts_bind_group_layout: BindGroupLayoutDescriptor,
     pub remap_1d_to_2d_dispatch_bind_group_layout: Option<BindGroupLayoutDescriptor>,
 }
@@ -450,6 +451,25 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        // The material tiles, read by the vertex shader that places them.
+                        storage_buffer_read_only_sized(false, None)
+                            .visibility(ShaderStages::VERTEX),
+                        storage_buffer_read_only_sized(false, None)
+                            .visibility(ShaderStages::VERTEX),
+                    ),
+                ),
+            ),
+            material_tiles_bind_group_layout: BindGroupLayoutDescriptor::new(
+                "meshlet_material_tiles_bind_group_layout",
+                &BindGroupLayoutEntries::sequential(
+                    ShaderStages::COMPUTE,
+                    (
+                        texture_depth_2d(),
+                        storage_buffer_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        uniform_buffer::<ViewUniform>(true),
                     ),
                 ),
             ),
@@ -531,9 +551,42 @@ pub struct MeshletViewResources {
     pub material_depth: Option<CachedTexture>,
     /// Per-pixel [`StandInGroup`](crate::StandInGroup), see [`ViewStandInGroups`].
     pub stand_in_groups: Option<CachedTexture>,
+    /// With [`Self::material_depth`].
+    pub material_tiles: Option<MeshletMaterialTiles>,
     pub view_size: UVec2,
     not_shadow_view: bool,
 }
+
+/// The screen tiles each material covers, built from the material depth by `material_tiles.wesl`,
+/// so that a material pass draws a quad per covered tile instead of a fullscreen triangle per
+/// material in the scene: the cost follows the covered pixels, not the scene's material count.
+pub struct MeshletMaterialTiles {
+    /// Per material: its tile count, then its cursor into its range of [`Self::tiles`]. Slot 0
+    /// (no material) is the allocator of the ranges.
+    counts: Buffer,
+    /// Per material: the start of its range of [`Self::tiles`].
+    offsets: Buffer,
+    /// The tile IDs of every material, in one range per material.
+    tiles: Buffer,
+    /// Per material: [`DrawIndirectArgs`] drawing its tiles.
+    pub draws: Buffer,
+    /// Tiles in x and y, one workgroup each.
+    pub grid: UVec2,
+    /// Material IDs, the allocate dispatch's thread count.
+    pub material_count: u32,
+}
+
+/// Edge length in pixels of a material tile (`MESHLET_MATERIAL_TILE_SIZE` in `bindings.wesl`).
+///
+/// 64 as in Nanite: a tile costs a 6-vertex instance per material in it and a workgroup to
+/// classify, and its pixels without the material are rejected by the depth test. 32 pixel tiles
+/// fit material edges tighter but quadruple the tile entries and vertices; at 64, a 2560x1440 view
+/// has 920 tiles.
+const MATERIAL_TILE_SIZE: u32 = 64;
+
+/// The tile list holds this many materials per tile on average. A material that does not fit
+/// falls back to drawing every tile.
+const MATERIAL_TILE_LIST_MATERIALS_PER_TILE: u32 = 64;
 
 impl MeshletViewResources {
     /// Whether this view culls in two passes against depth pyramids (the camera, point and spot
@@ -561,6 +614,7 @@ pub struct MeshletViewBindGroups {
     pub resolve_depth: BindGroup,
     pub resolve_material_depth: Option<BindGroup>,
     pub material_shade: Option<BindGroup>,
+    pub material_tiles: Option<BindGroup>,
     pub remap_1d_to_2d_dispatch: Option<BindGroup>,
     pub fill_counts: BindGroup,
 }
@@ -897,7 +951,8 @@ pub fn prepare_meshlet_per_frame_resources(
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::Depth16Unorm,
-            usage: TextureUsages::RENDER_ATTACHMENT,
+            // Read by the material tile classification.
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
 
@@ -922,6 +977,51 @@ pub fn prepare_meshlet_per_frame_resources(
                 .entity(view_entity)
                 .insert(ViewStandInGroups(texture.default_view.clone()));
         }
+
+        let material_tiles = not_shadow_view.then(|| {
+            let grid = UVec2::new(
+                view_size.x.div_ceil(MATERIAL_TILE_SIZE),
+                view_size.y.div_ceil(MATERIAL_TILE_SIZE),
+            );
+            let material_count = instance_manager.material_id_count();
+            let tile_list_size =
+                grid.x * grid.y * material_count.min(MATERIAL_TILE_LIST_MATERIALS_PER_TILE);
+            // Created zeroed every frame: the counts need no clear, and a material whose tiles
+            // were not classified (pipelines still compiling) draws nothing.
+            let per_material_buffer = |label, size: usize, usage| {
+                render_device.create_buffer(&BufferDescriptor {
+                    label: Some(label),
+                    size: (material_count as usize * size) as u64,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            MeshletMaterialTiles {
+                counts: per_material_buffer(
+                    "meshlet_material_tile_counts",
+                    size_of::<u32>(),
+                    BufferUsages::STORAGE,
+                ),
+                offsets: per_material_buffer(
+                    "meshlet_material_tile_offsets",
+                    size_of::<u32>(),
+                    BufferUsages::STORAGE,
+                ),
+                tiles: render_device.create_buffer(&BufferDescriptor {
+                    label: Some("meshlet_material_tiles"),
+                    size: tile_list_size as u64 * size_of::<u32>() as u64,
+                    usage: BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
+                draws: per_material_buffer(
+                    "meshlet_material_tile_draws",
+                    size_of::<DrawIndirectArgs>(),
+                    BufferUsages::STORAGE | BufferUsages::INDIRECT,
+                ),
+                grid,
+                material_count,
+            }
+        });
 
         commands.entity(view_entity).insert(MeshletViewResources {
             scene_instance_count: instance_manager.scene_instance_count,
@@ -955,6 +1055,7 @@ pub fn prepare_meshlet_per_frame_resources(
             material_depth: not_shadow_view
                 .then(|| texture_cache.get(&render_device, material_depth)),
             stand_in_groups,
+            material_tiles,
             view_size,
             not_shadow_view,
         });
@@ -1311,25 +1412,50 @@ pub fn prepare_meshlet_view_bind_groups(
             )
         });
 
-        let material_shade = view_resources.material_depth.as_ref().map(|_| {
-            render_device.create_bind_group(
-                "meshlet_mesh_material_shade_bind_group",
-                &pipeline_cache
-                    .get_bind_group_layout(&resource_manager.material_shade_bind_group_layout),
-                &BindGroupEntries::sequential((
-                    &view_resources.visibility_buffer.default_view,
-                    resource_manager
-                        .visibility_buffer_raster_clusters
-                        .as_entire_binding(),
-                    meshlet_mesh_manager.meshlets.binding(),
-                    meshlet_mesh_manager.indices.binding(),
-                    meshlet_mesh_manager.vertex_positions.binding(),
-                    meshlet_mesh_manager.vertex_normals.binding(),
-                    meshlet_mesh_manager.vertex_uvs.binding(),
-                    instance_manager.instance_uniforms.binding().unwrap(),
-                )),
-            )
-        });
+        let material_shade = view_resources
+            .material_tiles
+            .as_ref()
+            .map(|material_tiles| {
+                render_device.create_bind_group(
+                    "meshlet_mesh_material_shade_bind_group",
+                    &pipeline_cache
+                        .get_bind_group_layout(&resource_manager.material_shade_bind_group_layout),
+                    &BindGroupEntries::sequential((
+                        &view_resources.visibility_buffer.default_view,
+                        resource_manager
+                            .visibility_buffer_raster_clusters
+                            .as_entire_binding(),
+                        meshlet_mesh_manager.meshlets.binding(),
+                        meshlet_mesh_manager.indices.binding(),
+                        meshlet_mesh_manager.vertex_positions.binding(),
+                        meshlet_mesh_manager.vertex_normals.binding(),
+                        meshlet_mesh_manager.vertex_uvs.binding(),
+                        instance_manager.instance_uniforms.binding().unwrap(),
+                        material_tiles.offsets.as_entire_binding(),
+                        material_tiles.tiles.as_entire_binding(),
+                    )),
+                )
+            });
+
+        let material_tiles = view_resources
+            .material_depth
+            .as_ref()
+            .zip(view_resources.material_tiles.as_ref())
+            .map(|(material_depth, material_tiles)| {
+                render_device.create_bind_group(
+                    "meshlet_material_tiles_bind_group",
+                    &pipeline_cache
+                        .get_bind_group_layout(&resource_manager.material_tiles_bind_group_layout),
+                    &BindGroupEntries::sequential((
+                        &material_depth.default_view,
+                        material_tiles.counts.as_entire_binding(),
+                        material_tiles.offsets.as_entire_binding(),
+                        material_tiles.tiles.as_entire_binding(),
+                        material_tiles.draws.as_entire_binding(),
+                        view_uniforms.clone(),
+                    )),
+                )
+            });
 
         let remap_1d_to_2d_dispatch = resource_manager
             .remap_1d_to_2d_dispatch_bind_group_layout
@@ -1406,6 +1532,7 @@ pub fn prepare_meshlet_view_bind_groups(
             resolve_depth,
             resolve_material_depth,
             material_shade,
+            material_tiles,
             remap_1d_to_2d_dispatch,
             fill_counts,
         });
