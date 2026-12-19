@@ -717,54 +717,65 @@ pub fn prepare_meshlet_per_frame_resources(
             usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
         });
 
+        // One count and one dispatch slot per BVH level (`max_bvh_depth` levels, plus the slot the
+        // last level appends to), zeroed here, so no level needs a clear. Level L reads slot L of one
+        // side and appends to slot L + 1 of the other: an indirect buffer cannot also be bound for
+        // writing in the same dispatch. The front holds the even levels, the back the odd ones.
+        let bvh_levels = instance_manager.max_bvh_depth as usize + 1;
+        let bvh_cull_counts = vec![0u32; bvh_levels];
+        let bvh_cull_counts = bytemuck::cast_slice(&bvh_cull_counts);
+        let bvh_cull_dispatches = DispatchIndirectArgs { x: 0, y: 1, z: 1 }
+            .as_bytes()
+            .repeat(bvh_levels);
+
         let first_bvh_cull_count_front =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_first_bvh_cull_count_front"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                contents: bvh_cull_counts,
+                usage: BufferUsages::STORAGE,
             });
         let first_bvh_cull_dispatch_front =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_first_bvh_cull_dispatch_front"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                contents: &bvh_cull_dispatches,
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
         let first_bvh_cull_count_back =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_first_bvh_cull_count_back"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                contents: bvh_cull_counts,
+                usage: BufferUsages::STORAGE,
             });
         let first_bvh_cull_dispatch_back =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_first_bvh_cull_dispatch_back"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                contents: &bvh_cull_dispatches,
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
 
         let second_bvh_cull_count_front =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_second_bvh_cull_count_front"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                contents: bvh_cull_counts,
+                usage: BufferUsages::STORAGE,
             });
         let second_bvh_cull_dispatch_front =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_second_bvh_cull_dispatch_front"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                contents: &bvh_cull_dispatches,
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
         let second_bvh_cull_count_back =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_second_bvh_cull_count_back"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                contents: bvh_cull_counts,
+                usage: BufferUsages::STORAGE,
             });
         let second_bvh_cull_dispatch_back =
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("meshlet_second_bvh_cull_dispatch_back"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                contents: &bvh_cull_dispatches,
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
 
         let front_meshlet_cull_count =

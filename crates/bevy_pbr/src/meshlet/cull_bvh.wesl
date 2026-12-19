@@ -36,7 +36,7 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let dispatch_id = global_invocation_id.x;
     var node = dispatch_id >> 3u;
     let subnode = dispatch_id & 7u;
-    if node >= meshlet_bvh_cull_count_read { return; }
+    if node >= meshlet_bvh_cull_count_read[constants.level] { return; }
 
     // A count past the queue's capacity (its writes were refused) reads nothing; from the back the
     // index wraps around.
@@ -93,14 +93,14 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 
     // If we pass, push the children to the next BVH cull
     if child_count == 255u {
-        let id = atomicAdd(&meshlet_bvh_cull_count_write, 1u);
+        let id = atomicAdd(&meshlet_bvh_cull_count_write[constants.level + 1u], 1u);
         let index = select(constants.rightmost_slot - id, id, constants.read_from_front == 0u);
         let side = select(CAPACITY_BVH_BACK, CAPACITY_BVH_FRONT, constants.read_from_front == 0u);
         if queue_write_fits(id <= constants.rightmost_slot, side, id + 1u) {
             meshlet_bvh_cull_queue[index] = value;
         }
         if ((id & 15u) == 0u) {
-            atomicAdd(&meshlet_bvh_cull_dispatch.x, 1u);
+            atomicAdd(&meshlet_bvh_cull_dispatch[constants.level + 1u].x, 1u);
         }
     } else {
 @if(MESHLET_FIRST_CULLING_PASS) {

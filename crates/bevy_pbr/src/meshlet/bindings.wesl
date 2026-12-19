@@ -100,7 +100,7 @@ var<immediate> constants: Constants;
 @group(0) @binding(5) var<storage, read> meshlet_instance_aabbs: array<MeshletAabb>;
 @group(0) @binding(6) var<storage, read> meshlet_instance_bvh_root_nodes: array<u32>;
 
-// BVH cull queue data
+// BVH cull queue data: slot 0 (level 0) of the per-level count and dispatch arrays
 @group(0) @binding(7) var<storage, read_write> meshlet_bvh_cull_count_write: atomic<u32>;
 @group(0) @binding(8) var<storage, read_write> meshlet_bvh_cull_dispatch: DispatchIndirectArgs;
 @group(0) @binding(9) var<storage, read_write> meshlet_bvh_cull_queue: array<InstancedOffset>;
@@ -154,7 +154,7 @@ fn queue_write_fits(fits: bool, stat: u32, needed: u32) -> bool {
 }
 
 @if(MESHLET_BVH_CULLING_PASS)
-struct Constants { read_from_front: u32, rightmost_slot: u32 }
+struct Constants { read_from_front: u32, rightmost_slot: u32, level: u32 }
 @if(MESHLET_BVH_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -169,10 +169,10 @@ var<immediate> constants: Constants;
 // Per entity instance data
 @group(0) @binding(4) var<storage, read> meshlet_instance_uniforms: array<Mesh>;
 
-// BVH cull queue data
-@group(0) @binding(5) var<storage, read> meshlet_bvh_cull_count_read: u32;
-@group(0) @binding(6) var<storage, read_write> meshlet_bvh_cull_count_write: atomic<u32>;
-@group(0) @binding(7) var<storage, read_write> meshlet_bvh_cull_dispatch: DispatchIndirectArgs;
+// BVH cull queue data, counts and dispatches indexed by BVH level (read at `level`, written at `level + 1`)
+@group(0) @binding(5) var<storage, read> meshlet_bvh_cull_count_read: array<u32>;
+@group(0) @binding(6) var<storage, read_write> meshlet_bvh_cull_count_write: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> meshlet_bvh_cull_dispatch: array<DispatchIndirectArgs>;
 @group(0) @binding(8) var<storage, read_write> meshlet_bvh_cull_queue: array<InstancedOffset>;
 
 // Meshlet cull queue data
@@ -183,7 +183,7 @@ var<immediate> constants: Constants;
 @group(0) @binding(13) var<storage, read_write> meshlet_meshlet_cull_queue: array<InstancedOffset>;
 }
 
-// Second pass queue data
+// Second pass queue data: slot 0 (level 0) of the second pass's count and dispatch arrays
 @if(MESHLET_BVH_CULLING_PASS && MESHLET_FIRST_CULLING_PASS) {
 @group(0) @binding(14) var<storage, read_write> meshlet_second_pass_bvh_count: atomic<u32>;
 @group(0) @binding(15) var<storage, read_write> meshlet_second_pass_bvh_dispatch: DispatchIndirectArgs;

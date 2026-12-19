@@ -393,8 +393,10 @@ fn first_cull(
 
     ctx.command_encoder()
         .push_debug_group("meshlet_first_bvh_cull");
+    // Level L dispatches from slot L of its dispatch buffer and appends to slot L + 1 of the other,
+    // so nothing has to be cleared between levels.
     let mut ping = true;
-    for _ in 0..meshlet_view_resources.max_bvh_depth {
+    for level in 0..meshlet_view_resources.max_bvh_depth {
         cull_pass(
             "meshlet_first_bvh_cull_dispatch",
             ctx,
@@ -406,7 +408,7 @@ fn first_cull(
             view_offset,
             previous_view_offset,
             first_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
+            &[ping as u32, meshlet_view_resources.rightmost_slot, level],
         )
         .dispatch_workgroups_indirect(
             if ping {
@@ -414,25 +416,7 @@ fn first_cull(
             } else {
                 &meshlet_view_resources.first_bvh_cull_dispatch_back
             },
-            0,
-        );
-        ctx.command_encoder().clear_buffer(
-            if ping {
-                &meshlet_view_resources.first_bvh_cull_count_front
-            } else {
-                &meshlet_view_resources.first_bvh_cull_count_back
-            },
-            0,
-            Some(4),
-        );
-        ctx.command_encoder().clear_buffer(
-            if ping {
-                &meshlet_view_resources.first_bvh_cull_dispatch_front
-            } else {
-                &meshlet_view_resources.first_bvh_cull_dispatch_back
-            },
-            0,
-            Some(4),
+            level as u64 * size_of::<DispatchIndirectArgs>() as u64,
         );
         ping = !ping;
     }
@@ -484,8 +468,10 @@ fn second_cull(
 
     ctx.command_encoder()
         .push_debug_group("meshlet_second_bvh_cull");
+    // Level L dispatches from slot L of its dispatch buffer and appends to slot L + 1 of the other,
+    // so nothing has to be cleared between levels.
     let mut ping = true;
-    for _ in 0..meshlet_view_resources.max_bvh_depth {
+    for level in 0..meshlet_view_resources.max_bvh_depth {
         cull_pass(
             "meshlet_second_bvh_cull_dispatch",
             ctx,
@@ -497,7 +483,7 @@ fn second_cull(
             view_offset,
             previous_view_offset,
             second_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
+            &[ping as u32, meshlet_view_resources.rightmost_slot, level],
         )
         .dispatch_workgroups_indirect(
             if ping {
@@ -505,7 +491,7 @@ fn second_cull(
             } else {
                 &meshlet_view_resources.second_bvh_cull_dispatch_back
             },
-            0,
+            level as u64 * size_of::<DispatchIndirectArgs>() as u64,
         );
         ping = !ping;
     }
