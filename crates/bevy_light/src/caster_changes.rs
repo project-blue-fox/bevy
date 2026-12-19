@@ -2,10 +2,10 @@
 //!
 //! A staggered cascade keeps its shadow map between redraws. When a shadow caster inside that map
 //! changes (spawns, despawns, moves, is shown or hidden, gets another mesh or bounds, starts or stops
-//! casting, or crosses a [`VisibilityRange`] boundary), the kept map is wrong, so the cascade must be
-//! redrawn in this frame. [`collect_shadow_caster_changes`] gathers the world-space boxes of such
-//! casters into [`ShadowCasterChanges`], and `build_directional_light_cascades` redraws every kept
-//! cascade whose map one of them touches.
+//! casting, or crosses an abrupt [`VisibilityRange`] boundary, by a camera move or a new range), the
+//! kept map is wrong, so the cascade must be redrawn in this frame. [`collect_shadow_caster_changes`]
+//! gathers the world-space boxes of such casters into [`ShadowCasterChanges`], and
+//! `build_directional_light_cascades` redraws every kept cascade whose map one of them touches.
 //!
 //! Changes that only happen in a shader (wind, vertex animation) are not seen here.
 
@@ -167,11 +167,18 @@ fn in_range(range: &VisibilityRange, position: Vec3A, eyes: &[Vec3A]) -> bool {
 }
 
 /// Fills [`ShadowCasterChanges`] with the casters that changed since the last frame. Runs only
-/// while some light has [`StaggeredCascades`](crate::StaggeredCascades).
+/// while some light has [`StaggeredCascades`](crate::StaggeredCascades) or a
+/// [`VirtualShadowMap`](crate::VirtualShadowMap).
 ///
 /// A caster counts while it casts: visible, without [`NotShadowCaster`], and, with a
 /// [`VisibilityRange`], within or fading at that range for some camera. A change of a caster that
 /// does not count before or after (a chunk spawned beyond its draw distance) changes no shadow.
+///
+/// A new [`VisibilityRange`] on an otherwise unchanged caster that had one before (a LOD system
+/// moving its switch distances) counts like a camera move: the caster's band is compared under the
+/// old and the new range, and only an abrupt step (over a margin of zero width, or past a whole
+/// fade band) pushes its box. Entering or leaving a fade band does not, since a fade starts and
+/// ends fully dithered out.
 pub fn collect_shadow_caster_changes(
     mut changes: ResMut<ShadowCasterChanges>,
     mut record: Local<CasterRecord>,
@@ -184,11 +191,12 @@ pub fn collect_shadow_caster_changes(
                 Changed<Aabb>,
                 Changed<InheritedVisibility>,
                 Changed<Mesh3d>,
-                Changed<VisibilityRange>,
+                Added<VisibilityRange>,
                 Added<NotShadowCaster>,
             )>,
         ),
     >,
+    range_changed: Query<Entity, (With<Aabb>, Changed<VisibilityRange>)>,
     casters: Query<(
         &GlobalTransform,
         &Aabb,
@@ -210,6 +218,13 @@ pub fn collect_shadow_caster_changes(
     let mut component_changed: EntityHashSet = changed.iter().collect();
     component_changed.extend(stopped_hiding.read());
     component_changed.extend(removed.read());
+    // A range that replaced another on an otherwise unchanged caster is judged by its band below,
+    // as a camera move is. A caster without a band yet (it had no range or did not cast) changed.
+    component_changed.extend(
+        range_changed
+            .iter()
+            .filter(|entity| !bands.contains_key(entity)),
+    );
     let mut todo = component_changed.clone();
 
     // Visibility ranges switch with the camera's distance, not with a component change.
@@ -308,5 +323,135 @@ mod tests {
         assert!(band_step_switches(2, 4));
         assert!(band_step_switches(0, 2));
         assert!(!band_step_switches(2, 2));
+    }
+
+    fn range(start: core::ops::Range<f32>, end: core::ops::Range<f32>) -> VisibilityRange {
+        VisibilityRange {
+            start_margin: start,
+            end_margin: end,
+            use_aabb: true,
+        }
+    }
+
+    /// A camera at the origin and one caster whose AABB center is 60 m ahead (its origin at 0, as
+    /// a part of a scene whose meshes all keep the scene origin). Returns the boxes pushed when
+    /// the caster's range changes from `before` to `after` with nothing else changing.
+    fn boxes_for_range_change(before: VisibilityRange, after: VisibilityRange) -> usize {
+        let mut world = World::new();
+        world.init_resource::<ShadowCasterChanges>();
+        world.spawn((Camera::default(), GlobalTransform::IDENTITY));
+        let caster = world
+            .spawn((
+                GlobalTransform::IDENTITY,
+                Aabb {
+                    center: Vec3A::new(0.0, 0.0, -60.0),
+                    half_extents: Vec3A::splat(1.0),
+                },
+                InheritedVisibility::VISIBLE,
+                before,
+            ))
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(collect_shadow_caster_changes);
+        for _ in 0..3 {
+            schedule.run(&mut world);
+        }
+        assert!(world.resource::<ShadowCasterChanges>().boxes.is_empty());
+        world.entity_mut(caster).insert(after);
+        schedule.run(&mut world);
+        let boxes = world.resource::<ShadowCasterChanges>().boxes.len();
+        // The next frame is quiet again.
+        schedule.run(&mut world);
+        assert!(world.resource::<ShadowCasterChanges>().boxes.is_empty());
+        boxes
+    }
+
+    #[test]
+    fn ranges_measure_from_the_aabb_center() {
+        let t = GlobalTransform::from(Transform::from_xyz(5.0, 0.0, 0.0));
+        let aabb = Aabb {
+            center: Vec3A::new(0.0, 0.0, -60.0),
+            half_extents: Vec3A::splat(1.0),
+        };
+        assert_eq!(
+            range_position(&range(0.0..0.0, 50.0..50.0), &t, &aabb),
+            Vec3A::new(5.0, 0.0, -60.0)
+        );
+        let origin = VisibilityRange {
+            use_aabb: false,
+            ..range(0.0..0.0, 50.0..50.0)
+        };
+        assert_eq!(
+            range_position(&origin, &t, &aabb),
+            Vec3A::new(5.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_new_range_on_an_unchanged_caster_counts_like_a_camera_move() {
+        let visible = range(0.0..0.0, 70.0..80.0);
+        // The switch moves but the caster stays fully visible, or only starts fading out.
+        assert_eq!(
+            boxes_for_range_change(visible.clone(), range(0.0..0.0, 65.0..75.0)),
+            0
+        );
+        assert_eq!(
+            boxes_for_range_change(visible.clone(), range(0.0..0.0, 55.0..65.0)),
+            0
+        );
+        // Fading out, then past the fade's end: the caster leaves while fully dithered out.
+        assert_eq!(
+            boxes_for_range_change(range(0.0..0.0, 55.0..65.0), range(0.0..0.0, 50.0..59.0)),
+            0
+        );
+        // Out of range, then fading in.
+        assert_eq!(
+            boxes_for_range_change(range(0.0..0.0, 40.0..50.0), range(0.0..0.0, 55.0..65.0)),
+            0
+        );
+        // An abrupt end before the caster: its shadow is gone at once.
+        assert_eq!(
+            boxes_for_range_change(visible.clone(), range(0.0..0.0, 50.0..50.0)),
+            1
+        );
+        // A whole fade band jumped over: the same.
+        assert_eq!(
+            boxes_for_range_change(visible.clone(), range(0.0..0.0, 40.0..50.0)),
+            1
+        );
+        // An abrupt start: the caster appears at once.
+        assert_eq!(
+            boxes_for_range_change(
+                range(70.0..70.0, 90.0..100.0),
+                range(50.0..50.0, 90.0..100.0)
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_first_range_on_a_caster_is_a_component_change() {
+        let mut world = World::new();
+        world.init_resource::<ShadowCasterChanges>();
+        world.spawn((Camera::default(), GlobalTransform::IDENTITY));
+        let caster = world
+            .spawn((
+                GlobalTransform::IDENTITY,
+                Aabb {
+                    center: Vec3A::new(0.0, 0.0, -60.0),
+                    half_extents: Vec3A::splat(1.0),
+                },
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(collect_shadow_caster_changes);
+        for _ in 0..3 {
+            schedule.run(&mut world);
+        }
+        // A range that puts the casting caster out of range, even with a fade band: it vanished.
+        world.entity_mut(caster).insert(range(0.0..0.0, 40.0..50.0));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<ShadowCasterChanges>().boxes.len(), 1);
     }
 }
