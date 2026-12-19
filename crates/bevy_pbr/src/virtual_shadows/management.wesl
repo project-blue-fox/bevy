@@ -6,7 +6,7 @@
 //!    `ENTRY_DYNAMIC`), release pages that scrolled out of their level's region or whose level's depth
 //!    mapping changed; `invalidate`: mark pages under changed casters dirty.
 //! 2. `mark_depth`: every depth pixel requests the page it reads (and the neighbour when it is near a
-//!    page edge, for filtering).
+//!    page edge, for filtering), once per run of equal requests in its 16 x 16 pixel tile.
 //! 3. `collect_requests`: requested mapped pages are kept, and queued for rendering when dirty (their
 //!    static casters too: `ENTRY_STATIC_RENDER`) or, with static separation, when a dynamic caster
 //!    overlapped them last frame (only the dynamic casters, over the static layer such a page keeps:
@@ -149,22 +149,27 @@ fn invalidate(
     }
 }
 
-fn request(level_index: u32, page: vec2<i32>) {
-    let e = entry_index(level_index, page_slot(page, vsm.pages_per_side), vsm.pages_per_side);
-    if (atomicLoad(&page_table[e]) & ENTRY_REQUESTED) == 0u {
-        atomicOr(&page_table[e], ENTRY_REQUESTED);
-    }
-}
-
 fn in_region(page: vec2<i32>, origin_page: vec2<i32>) -> bool {
     let rel = page - origin_page;
     return all(rel >= vec2(0)) && all(rel < vec2(i32(vsm.pages_per_side)));
 }
 
-/// Requests the page a receiver at world position `world` reads, and its neighbours when the receiver
+/// The pages a receiver requests: its page of a level and the neighbours within the filter margin.
+struct Marks {
+    level: u32,
+    page: vec2<i32>,
+    /// The neighbours: -1, 0 or 1 pages from `page` per axis.
+    lo: vec2<i32>,
+    hi: vec2<i32>,
+    /// `marks_key` of these, 0 for none.
+    key: u32,
+}
+
+/// What a receiver at world position `world` requests: the page it reads, and its neighbours when it
 /// is within the filter margin of the page's edge.
 @if(MARK_DEPTH)
-fn mark_position(world: vec3<f32>) {
+fn marks_at(world: vec3<f32>) -> Marks {
+    var out = Marks(0u, vec2(0), vec2(0), vec2(0), 0u);
     let light = (vsm.light_from_world * vec4(world, 1.0)).xyz;
     let first = level_for_distance(
         length(light - vsm.camera_light),
@@ -175,43 +180,100 @@ fn mark_position(world: vec3<f32>) {
         vsm.pixel_footprint,
         vsm.virtual_size,
     );
-    if first < 0 { return; }
+    if first < 0 { return out; }
     for (var i = u32(first); i < vsm.level_count; i += 1u) {
         let level = vsm.levels[i];
         let page_size = level.texel_size * f32(PAGE_SIZE);
         let page = world_page(light.xy, page_size);
         if !in_region(page, level.origin_page) { continue; }
-        request(i, page);
         let in_page = light.xy / level.texel_size - vec2<f32>(page) * f32(PAGE_SIZE);
         let margin = vsm.mark_margin_texels;
-        let lo = select(vec2(0), vec2(-1), in_page < vec2(margin));
-        let hi = select(vec2(0), vec2(1), in_page > vec2(f32(PAGE_SIZE) - margin));
-        for (var y = lo.y; y <= hi.y; y += 1) {
-            for (var x = lo.x; x <= hi.x; x += 1) {
-                let neighbour = page + vec2(x, y);
-                if (x != 0 || y != 0) && in_region(neighbour, level.origin_page) {
-                    request(i, neighbour);
-                }
-            }
-        }
-        return;
+        out.level = i;
+        out.page = page;
+        out.lo = select(vec2(0), vec2(-1), in_page < vec2(margin));
+        out.hi = select(vec2(0), vec2(1), in_page > vec2(f32(PAGE_SIZE) - margin));
+        let e = entry_index(i, page_slot(page, vsm.pages_per_side), vsm.pages_per_side);
+        let sides = vec4<u32>(vec4(-out.lo, out.hi));
+        out.key = ((e << 4u) | sides.x | (sides.y << 1u) | (sides.z << 2u) | (sides.w << 3u)) + 1u;
+        return out;
+    }
+    return out;
+}
+
+fn request(level_index: u32, page: vec2<i32>) {
+    let e = entry_index(level_index, page_slot(page, vsm.pages_per_side), vsm.pages_per_side);
+    if (atomicLoad(&page_table[e]) & ENTRY_REQUESTED) == 0u {
+        atomicOr(&page_table[e], ENTRY_REQUESTED);
     }
 }
 
+/// Requests the pages of `marks`.
+fn request_marks(marks: Marks) {
+    let level = vsm.levels[marks.level];
+    for (var y = marks.lo.y; y <= marks.hi.y; y += 1) {
+        for (var x = marks.lo.x; x <= marks.hi.x; x += 1) {
+            let page = marks.page + vec2(x, y);
+            if (x == 0 && y == 0) || in_region(page, level.origin_page) {
+                request(marks.level, page);
+            }
+        }
+    }
+}
+
+/// Pixels per side of the tile of a `mark_depth` workgroup: 8 x 8 threads of 2 x 2 pixels.
+const MARK_TILE: u32 = 16u;
+
+/// The `Marks::key` of each pixel of the workgroup's tile (row-major).
+@if(MARK_DEPTH)
+var<workgroup> tile_keys: array<u32, 256>;
+
+/// What the receiver at a pixel `id` of the main pass viewport requests (`key` 0: nothing).
+@if(MARK_DEPTH)
+fn marks_at_pixel(id: vec2<u32>) -> Marks {
+    let viewport = view.main_pass_viewport;
+    if any(vec2<f32>(id) >= viewport.zw) {
+        return Marks(0u, vec2(0), vec2(0), vec2(0), 0u);
+    }
+    let d = textureLoad(depth, vec2<u32>(viewport.xy) + id, 0);
+    // Reverse z: 0 is the far plane (sky).
+    if d <= 0.0 {
+        return Marks(0u, vec2(0), vec2(0), vec2(0), 0u);
+    }
+    let uv = (vec2<f32>(id) + 0.5) / viewport.zw;
+    let ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    let world = view.world_from_clip * ndc;
+    return marks_at(world.xyz / world.w);
+}
+
+/// Requests the pages the pixels' receivers read, 2 x 2 pixels per thread. The pixels of a tile
+/// mostly request the same pages, and the page table's atomics are costly: a pixel requests only when
+/// its left and top neighbours in the tile request something else. Every distinct request of the tile
+/// is still made, by the pixel at the top left of each run of equal ones.
 @if(MARK_DEPTH)
 @compute
 @workgroup_size(8, 8, 1)
-fn mark_depth(@builtin(global_invocation_id) id: vec3<u32>) {
-    let viewport = view.main_pass_viewport;
-    if any(vec2<f32>(id.xy) >= viewport.zw) { return; }
-    let pixel = vec2<u32>(viewport.xy) + id.xy;
-    let d = textureLoad(depth, pixel, 0);
-    // Reverse z: 0 is the far plane (sky).
-    if d <= 0.0 { return; }
-    let uv = (vec2<f32>(id.xy) + 0.5) / viewport.zw;
-    let ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-    let world = view.world_from_clip * ndc;
-    mark_position(world.xyz / world.w);
+fn mark_depth(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    var marks: array<Marks, 4>;
+    for (var i = 0u; i < 4u; i += 1u) {
+        let in_tile = local.xy * 2u + vec2(i & 1u, i >> 1u);
+        marks[i] = marks_at_pixel(group.xy * MARK_TILE + in_tile);
+        tile_keys[in_tile.y * MARK_TILE + in_tile.x] = marks[i].key;
+    }
+    workgroupBarrier();
+    for (var i = 0u; i < 4u; i += 1u) {
+        let key = marks[i].key;
+        let in_tile = local.xy * 2u + vec2(i & 1u, i >> 1u);
+        let at = in_tile.y * MARK_TILE + in_tile.x;
+        if key == 0u
+            || (in_tile.x > 0u && tile_keys[at - 1u] == key)
+            || (in_tile.y > 0u && tile_keys[at - MARK_TILE] == key) {
+            continue;
+        }
+        request_marks(marks[i]);
+    }
 }
 
 @compute

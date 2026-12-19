@@ -184,6 +184,9 @@ impl Plugin for VirtualShadowMapPlugin {
     }
 }
 
+/// The timer label of the page management's depth marking (with the entry update before it).
+const MARK_DEPTH_LABEL: &str = "virtual_shadow_mark_depth";
+
 /// The render systems of virtual shadow maps in [`Core3d`], in order.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VirtualShadowSystems {
@@ -1193,30 +1196,62 @@ pub fn virtual_shadow_page_management(
     encoder.push_debug_group("virtual_shadow_page_management");
     encoder.clear_buffer(&gpu.alloc, 0, None);
     encoder.clear_buffer(&gpu.standard_stats, 0, None);
-    {
-        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("virtual_shadow_page_management"),
-            timestamp_writes: timed_compute_pass(timers, "virtual_shadow_page_management"),
-        });
-        pass.set_bind_group(0, &bind_groups.management, &[]);
-        pass.set_pipeline(update_entries);
-        pass.dispatch_workgroups(entry_groups, 1, 1);
-        if state.invalidation_count > 0 {
-            pass.set_pipeline(invalidate);
-            pass.dispatch_workgroups(state.invalidation_count, state.settings.level_count, 1);
-        }
-        pass.set_pipeline(mark_depth);
-        pass.set_bind_group(1, &bind_groups.mark, &[view_offset.offset]);
-        pass.dispatch_workgroups(depth_size.x.div_ceil(8), depth_size.y.div_ceil(8), 1);
-        pass.set_pipeline(collect_requests);
-        pass.dispatch_workgroups(entry_groups, 1, 1);
-        pass.set_pipeline(classify_pool);
-        pass.dispatch_workgroups(pool_groups, 1, 1);
-        pass.set_pipeline(prefix);
-        pass.dispatch_workgroups(1, 1, 1);
-        pass.set_pipeline(scatter_pool);
-        pass.dispatch_workgroups(pool_groups, 1, 1);
+    // The page management's dispatches, in order: one compute pass; with GPU timers one pass per
+    // label, so that their times show apart. The entry update (and invalidation, both a few
+    // microseconds) share the depth marking's pass: a pass of their own would not wait for the
+    // prepass's depth on Metal and would start the frame's total early.
+    let mut steps: Vec<(&'static str, &ComputePipeline, [u32; 3])> = Vec::with_capacity(7);
+    steps.push((MARK_DEPTH_LABEL, update_entries, [entry_groups, 1, 1]));
+    if state.invalidation_count > 0 {
+        steps.push((
+            MARK_DEPTH_LABEL,
+            invalidate,
+            [state.invalidation_count, state.settings.level_count, 1],
+        ));
     }
+    steps.push((
+        MARK_DEPTH_LABEL,
+        mark_depth,
+        [depth_size.x.div_ceil(16), depth_size.y.div_ceil(16), 1],
+    ));
+    steps.push((
+        "virtual_shadow_collect_requests",
+        collect_requests,
+        [entry_groups, 1, 1],
+    ));
+    steps.push((
+        "virtual_shadow_classify_pool",
+        classify_pool,
+        [pool_groups, 1, 1],
+    ));
+    steps.push(("virtual_shadow_prefix", prefix, [1, 1, 1]));
+    steps.push((
+        "virtual_shadow_scatter_pool",
+        scatter_pool,
+        [pool_groups, 1, 1],
+    ));
+    let mut pass: Option<(&'static str, ComputePass)> = None;
+    for (label, pipeline, groups) in steps {
+        let pass_label = if timers.is_some() {
+            label
+        } else {
+            "virtual_shadow_page_management"
+        };
+        if pass.as_ref().is_none_or(|(open, _)| *open != pass_label) {
+            pass = None;
+            let mut new_pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some(pass_label),
+                timestamp_writes: timed_compute_pass(timers, pass_label),
+            });
+            new_pass.set_bind_group(0, &bind_groups.management, &[]);
+            new_pass.set_bind_group(1, &bind_groups.mark, &[view_offset.offset]);
+            pass = Some((pass_label, new_pass));
+        }
+        let (_, pass) = pass.as_mut().unwrap();
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+    }
+    drop(pass);
     // The indirect arguments `prefix` wrote, into a buffer that no bind group writes.
     encoder.copy_buffer_to_buffer(&gpu.alloc, ALLOC_DISPATCH_OFFSET, &gpu.indirect, 0, 12);
     {
