@@ -131,7 +131,11 @@ pub fn meshlet_visibility_buffer_raster(
                 bins: bins
                     .bins
                     .iter()
-                    .map(|bin| (cache.get_render_pipeline(bin.pipeline), &bin.bind_group))
+                    .map(|bin| MaskedBin {
+                        hardware: cache.get_render_pipeline(bin.pipeline),
+                        software: cache.get_compute_pipeline(bin.software_pipeline),
+                        material_bind_group: &bin.bind_group,
+                    })
                     .collect(),
             })
         }
@@ -324,10 +328,17 @@ struct ViewChainPipelines<'a> {
 struct MaskedBins<'a> {
     reserve: &'a ComputePipeline,
     scatter: &'a ComputePipeline,
-    /// Group 0 of the bins' hardware raster pipelines.
+    /// Group 0 of the bins' raster pipelines.
     raster_bind_group: &'a BindGroup,
-    /// Bin 1 and up: the pipeline (if compiled) and the material bind group.
-    bins: Vec<(Option<&'a RenderPipeline>, &'a BindGroup)>,
+    /// Bin 1 and up.
+    bins: Vec<MaskedBin<'a>>,
+}
+
+/// One masked raster bin's pipelines (if compiled) and material bind group.
+struct MaskedBin<'a> {
+    hardware: Option<&'a RenderPipeline>,
+    software: Option<&'a ComputePipeline>,
+    material_bind_group: &'a BindGroup,
 }
 
 /// Records one view's chain up to (not including) the resolve passes in five passes:
@@ -401,6 +412,12 @@ fn cull_and_raster_view(
             meshlet_view_resources,
             view_offset,
         );
+        masked_software_raster(
+            &mut pass,
+            pipelines.masked_bins,
+            meshlet_view_resources,
+            view_offset,
+        );
     }
     hardware_raster(
         ctx,
@@ -462,6 +479,12 @@ fn cull_and_raster_view(
             "raster_software_second",
             pipelines.software_raster,
             meshlet_view_bind_groups,
+            meshlet_view_resources,
+            view_offset,
+        );
+        masked_software_raster(
+            &mut pass,
+            pipelines.masked_bins,
             meshlet_view_resources,
             view_offset,
         );
@@ -716,6 +739,38 @@ fn software_raster(
     pass.pop_debug_group();
 }
 
+/// The masked bins' software rasters (each its mask shader's compute entry point and material bind
+/// group), after the opaque software raster: the same `textureAtomicMax`, so the order does not
+/// change the result.
+fn masked_software_raster(
+    pass: &mut ComputePass,
+    masked_bins: Option<&MaskedBins>,
+    meshlet_view_resources: &MeshletViewResources,
+    view_offset: &ViewUniformOffset,
+) {
+    let Some(masked_bins) = masked_bins else {
+        return;
+    };
+    pass.push_debug_group("raster_software_masked");
+    for (bin, masked_bin) in (1u32..).zip(&masked_bins.bins) {
+        let Some(bin_pipeline) = masked_bin.software else {
+            continue;
+        };
+        pass.set_pipeline(bin_pipeline);
+        pass.set_immediates(
+            0,
+            bytemuck::cast_slice(&[meshlet_view_resources.rightmost_slot, bin]),
+        );
+        pass.set_bind_group(0, masked_bins.raster_bind_group, &[view_offset.offset]);
+        pass.set_bind_group(1, masked_bin.material_bind_group, &[]);
+        pass.dispatch_workgroups_indirect(
+            &meshlet_view_resources.masked_software_raster_indirect_args,
+            bin as u64 * size_of::<DispatchIndirectArgs>() as u64,
+        );
+    }
+    pass.pop_debug_group();
+}
+
 fn hardware_raster(
     ctx: &mut RenderContext,
     label: &'static str,
@@ -762,8 +817,8 @@ fn hardware_raster(
     let Some(masked_bins) = masked_bins else {
         return;
     };
-    for (bin, (bin_pipeline, material_bind_group)) in (1u32..).zip(&masked_bins.bins) {
-        let Some(bin_pipeline) = bin_pipeline else {
+    for (bin, masked_bin) in (1u32..).zip(&masked_bins.bins) {
+        let Some(bin_pipeline) = masked_bin.hardware else {
             continue;
         };
         hardware_pass.set_render_pipeline(bin_pipeline);
@@ -772,7 +827,7 @@ fn hardware_raster(
             bytemuck::cast_slice(&[meshlet_view_resources.rightmost_slot, bin]),
         );
         hardware_pass.set_bind_group(0, masked_bins.raster_bind_group, &[view_offset.offset]);
-        hardware_pass.set_bind_group(1, material_bind_group, &[]);
+        hardware_pass.set_bind_group(1, masked_bin.material_bind_group, &[]);
         hardware_pass.draw_indirect(
             &meshlet_view_resources.masked_raster_indirect_args,
             bin as u64 * size_of::<DrawIndirectArgs>() as u64,

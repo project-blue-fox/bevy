@@ -606,7 +606,15 @@ pub fn init_meshlet_pipelines(
             // [bin_count, max_workgroups_per_dimension]
             immediate_size: 8,
             shader: raster_bins.clone(),
-            shader_defs: vec!["MESHLET_RESERVE_RASTER_BINS".into()],
+            shader_defs: vec![
+                "MESHLET_RESERVE_RASTER_BINS".into(),
+                if remap_1d_to_2d_dispatch_layout.is_some() {
+                    "MESHLET_2D_DISPATCH"
+                } else {
+                    ""
+                }
+                .into(),
+            ],
             entry_point: Some("reserve_raster_bins".into()),
             ..default()
         }),

@@ -85,14 +85,27 @@ struct InstancedOffset {
 /// A raster bin (Nanite's programmable raster bins): the clusters of the instances whose material
 /// has a mask shader and one bind group. Bin 0 is the opaque path and does not use its entry; the
 /// masked bins' clusters are counted by the cluster cull, given a range of `meshlet_raster_clusters`
-/// by `reserve_raster_bins` and written there by `scatter_raster_bins` (`raster_bins.wesl`).
+/// by `reserve_raster_bins` and written there by `scatter_raster_bins` (`raster_bins.wesl`). Like the
+/// opaque clusters, a bin has two ranges: its hardware raster clusters at the back of
+/// `meshlet_raster_clusters`, its software raster clusters at the front.
 struct MeshletRasterBin {
-    /// Clusters of the bin culled in this pass so far (cluster cull), reset by the reserve.
+    /// Hardware raster clusters of the bin culled in this pass so far (cluster cull), reset by the
+    /// reserve.
     count: atomic<u32>,
-    /// First slot of the bin's range in this pass, counted from the back of `meshlet_raster_clusters`.
+    /// First slot of the bin's hardware range in this pass, counted from the back of
+    /// `meshlet_raster_clusters`.
     offset: u32,
-    /// Next slot the scatter writes.
+    /// Next hardware slot the scatter writes.
     cursor: atomic<u32>,
+    /// Software raster clusters of the bin culled in this pass so far, reset by the reserve.
+    software_count: atomic<u32>,
+    /// First slot of the bin's software range in this pass, from the front of `meshlet_raster_clusters`.
+    software_offset: u32,
+    /// Next software slot the scatter writes.
+    software_cursor: atomic<u32>,
+    /// Software raster clusters of the bin in this pass (the reserve's copy of `software_count`, read
+    /// by the bin's software raster).
+    software_total: u32,
     _padding: u32,
 }
 
@@ -100,10 +113,13 @@ struct MeshletRasterBin {
 /// (`staging_count`), then to their bins.
 struct MeshletRasterBins {
     staging_count: atomic<u32>,
-    /// Masked clusters of this pass, written by the reserve; the scatter's thread count and what
-    /// `fill_counts` adds to the hardware raster's running total.
+    /// Masked hardware raster clusters of this pass, written by the reserve: what `fill_counts` adds
+    /// to the hardware raster's running total.
     masked_total: u32,
-    _padding: vec2<u32>,
+    /// Masked software raster clusters of this pass, written by the reserve: what `fill_counts` adds
+    /// to the software raster's running total.
+    masked_software_total: u32,
+    _padding: u32,
     bins: array<MeshletRasterBin>,
 }
 
@@ -112,6 +128,10 @@ struct MeshletRasterBinRead {
     count: u32,
     offset: u32,
     cursor: u32,
+    software_count: u32,
+    software_offset: u32,
+    software_cursor: u32,
+    software_total: u32,
     _padding: u32,
 }
 
@@ -119,9 +139,14 @@ struct MeshletRasterBinRead {
 struct MeshletRasterBinsRead {
     staging_count: u32,
     masked_total: u32,
-    _padding: vec2<u32>,
+    masked_software_total: u32,
+    _padding: u32,
     bins: array<MeshletRasterBinRead>,
 }
+
+/// Set in the `instance_id` of a cluster in `meshlet_masked_staging` that goes to its bin's software
+/// raster (the cluster cull's size test), cleared when the scatter moves it to its bin.
+const MASKED_SOFTWARE_RASTER_BIT = 0x80000000u;
 
 const CENTIMETERS_PER_METER = 100.0;
 
@@ -165,17 +190,17 @@ var<immediate> constants: Constants;
 
 // Capacity statistics of the culling queues, see `MeshletCapacity` (the last binding of each culling pass).
 @if(MESHLET_INSTANCE_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
 @if(MESHLET_INSTANCE_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
+@group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
 @if(MESHLET_BVH_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
+@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
 @if(MESHLET_BVH_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
+@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
 @if(MESHLET_CLUSTER_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
 @if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(11) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
+@group(0) @binding(11) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
 
 // Indices into `meshlet_capacity_stats` (keep in step with `MeshletCapacity::from_stats`).
 const CAPACITY_REFUSED_WRITES = 0u;
@@ -187,6 +212,8 @@ const CAPACITY_CLUSTER_CULL_BACK = 5u;
 const CAPACITY_RASTER_FRONT = 6u;
 const CAPACITY_RASTER_BACK = 7u;
 const CAPACITY_MASKED_STAGING = 8u;
+/// Not a queue: masked clusters the scatter moved to a software raster range, summed over the frame.
+const CAPACITY_MASKED_SOFTWARE = 9u;
 
 // Whether a queue write at a slot fits: `needed` slots of the queue in use from `stat`'s end. A write
 // that does not fit is counted and must be skipped; Bevy's shaders run without bounds checks, so it
@@ -301,8 +328,9 @@ var<immediate> constants: Constants;
 @group(0) @binding(7) var meshlet_visibility_buffer: texture_storage_2d<r32uint, atomic>;
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS)
 @group(0) @binding(8) var<uniform> view: View;
-// The masked hardware raster (a bin's pipeline, `MESHLET_MASKED_RASTER`) also reads UV0 and its bin's
-// range of `meshlet_raster_clusters`.
+// The masked rasters (a bin's pipelines, `MESHLET_MASKED_RASTER`: the hardware raster and the
+// software raster of the material type's mask shader) also read UV0 and their bin's ranges of
+// `meshlet_raster_clusters`.
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER) {
 @group(0) @binding(9) var<storage, read> meshlet_vertex_uvs: array<vec2<f32>>; // Many per meshlet
 @group(0) @binding(10) var<storage, read> meshlet_raster_bins: MeshletRasterBinsRead;

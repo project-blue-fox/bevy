@@ -538,7 +538,7 @@ impl ResourceManager {
             visibility_buffer_masked_raster_bind_group_layout: BindGroupLayoutDescriptor::new(
                 "meshlet_visibility_buffer_masked_raster_bind_group_layout",
                 &BindGroupLayoutEntries::sequential(
-                    ShaderStages::FRAGMENT | ShaderStages::VERTEX,
+                    ShaderStages::FRAGMENT | ShaderStages::VERTEX | ShaderStages::COMPUTE,
                     (
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
@@ -565,6 +565,11 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
+                        // The bins' software raster dispatches, the opaque software raster's
+                        // dispatch and cluster count (`remap_1d_to_2d`)
+                        storage_buffer_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
                     ),
                 ),
             ),
@@ -634,6 +639,9 @@ pub struct MeshletViewResources {
     pub raster_bin_count: u32,
     /// One [`DrawIndirectArgs`] per bin (bin 0's unused), written by `reserve_raster_bins`.
     pub masked_raster_indirect_args: Buffer,
+    /// One [`DispatchIndirectArgs`] per bin (bin 0's unused) for the bin's software raster, written
+    /// by `reserve_raster_bins`.
+    pub masked_software_raster_indirect_args: Buffer,
     /// The dispatch of `scatter_raster_bins`, written by `reserve_raster_bins`.
     pub scatter_raster_bins_dispatch: Buffer,
     /// Slots of the masked staging queue bound to this view's cluster culls.
@@ -1025,16 +1033,22 @@ pub fn prepare_meshlet_per_frame_resources(
                 usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
 
-        // A 16-byte head (staging count, masked total) and 16 bytes per bin, zeroed.
+        // A 16-byte head (staging count, masked totals) and 32 bytes per bin, zeroed.
         let raster_bins = render_device.create_buffer(&BufferDescriptor {
             label: Some("meshlet_raster_bins"),
-            size: 16 * (1 + raster_bin_count as u64),
+            size: 16 + 32 * raster_bin_count as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         let masked_raster_indirect_args = render_device.create_buffer(&BufferDescriptor {
             label: Some("meshlet_masked_raster_indirect_args"),
             size: size_of::<DrawIndirectArgs>() as u64 * raster_bin_count as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
+            mapped_at_creation: false,
+        });
+        let masked_software_raster_indirect_args = render_device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_masked_software_raster_indirect_args"),
+            size: size_of::<DispatchIndirectArgs>() as u64 * raster_bin_count as u64,
             usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
@@ -1195,6 +1209,7 @@ pub fn prepare_meshlet_per_frame_resources(
             raster_bins,
             raster_bin_count,
             masked_raster_indirect_args,
+            masked_software_raster_indirect_args,
             scatter_raster_bins_dispatch,
             masked_staging_slots,
             depth_pyramid,
@@ -1723,6 +1738,15 @@ pub fn prepare_meshlet_view_bind_groups(
                     .as_entire_binding(),
                 view_resources
                     .scatter_raster_bins_dispatch
+                    .as_entire_binding(),
+                view_resources
+                    .masked_software_raster_indirect_args
+                    .as_entire_binding(),
+                view_resources
+                    .visibility_buffer_software_raster_indirect_args
+                    .as_entire_binding(),
+                resource_manager
+                    .software_raster_cluster_count
                     .as_entire_binding(),
             )),
         );

@@ -272,14 +272,20 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
-    /// Returns this material's [`crate::meshlet::MeshletMesh`] mask shader: the fragment stage of the
-    /// hardware raster pipeline of the material's masked raster bin, which tests the material's alpha
-    /// before it writes the visibility buffer (see `meshlet/standard_material_mask.wesl`). With
-    /// [`ShaderRef::Default`] (no mask shader) the meshlet passes draw only the type's
-    /// [`AlphaMode::Opaque`] materials.
+    /// Returns this material's [`crate::meshlet::MeshletMesh`] mask shader: both rasters of the
+    /// material's masked raster bin, which test the material's alpha before they write the
+    /// visibility buffer (see `meshlet/standard_material_mask.wesl`). With [`ShaderRef::Default`] (no
+    /// mask shader) the meshlet passes draw only the type's [`AlphaMode::Opaque`] materials.
     ///
-    /// The shader imports `bevy_pbr::meshlet::hardware_raster_io` for its input and the visibility
-    /// buffer write; the material's bind group is bound at `MATERIAL_BIND_GROUP` as in the other passes.
+    /// The shader has two entry points:
+    /// - `fragment`, the fragment stage of the bin's hardware raster pipeline: it imports
+    ///   `bevy_pbr::meshlet::hardware_raster_io` for its input and the visibility buffer write;
+    /// - `rasterize_masked_cluster`, the bin's software raster (a compute shader, compiled with
+    ///   `MESHLET_MASKED_SOFTWARE_RASTER`): it imports `bevy_pbr::meshlet::masked_software_raster`
+    ///   for the cluster setup, the pixel scan (UV0 and its screen-space gradients per pixel, as
+    ///   compute has no implicit derivatives) and the visibility buffer write.
+    ///
+    /// The material's bind group is bound at `MATERIAL_BIND_GROUP` as in the other passes.
     ///
     /// This is part of an experimental feature, and is unnecessary to implement unless you are using `MeshletMesh`'s.
     #[cfg(feature = "meshlet")]
