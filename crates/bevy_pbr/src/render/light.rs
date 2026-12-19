@@ -3126,6 +3126,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         world,
         &shadow_render_phases,
         &mut ctx,
+        None,
     );
 }
 
@@ -3152,6 +3153,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     pipeline_cache: Res<PipelineCache>,
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
+    timers: Option<Res<virtual_shadows::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
     let view_lights = view.into_inner();
@@ -3212,13 +3214,16 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             world,
             &shadow_render_phases,
             &mut ctx,
+            timers.as_deref(),
         );
     }
 
     time_span.end(ctx.command_encoder());
 }
 
-/// A common helper function to render a shadow map.
+/// A common helper function to render a shadow map, timed under
+/// [`crate::virtual_shadows::GPU_TIMER_CASCADE_PREFIX`] with `cascade_timers` (the directional light's
+/// cascades, for benchmarks).
 fn view_shadow_pass<const IS_LATE: bool>(
     view_light_entity: Entity,
     view_light: &ShadowView,
@@ -3227,6 +3232,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     world: &World,
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
     ctx: &mut RenderContext,
+    cascade_timers: Option<&virtual_shadows::VirtualShadowTimerState>,
 ) {
     if IS_LATE && !occlusion_culling {
         return;
@@ -3246,7 +3252,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
         label: Some(&view_light.pass_name),
         color_attachments: &[],
         depth_stencil_attachment,
-        timestamp_writes: None,
+        timestamp_writes: virtual_shadows::timed_render_pass(
+            cascade_timers,
+            "cascade_shadow_raster",
+        ),
         occlusion_query_set: None,
         multiview_mask: None,
     });

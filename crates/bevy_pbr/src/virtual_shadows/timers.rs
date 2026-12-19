@@ -17,6 +17,10 @@
 //! - [`TOTAL_LABEL`]: from the start of the first timed pass of the frame to the end of the last one,
 //!   the time the whole chain takes on the GPU (other work in between included). Pass spans are
 //!   durations and may overlap; their sum is not the total.
+//! - The directional light's shadow cascades are timed too, under labels with [`CASCADE_PREFIX`] and
+//!   their sum per frame as [`CASCADE_TOTAL_LABEL`], to compare the two. A span over several passes
+//!   ([`VirtualShadowTimerState::span`]) has its begin written by the first pass and its end by the
+//!   last.
 //!
 //! The main pass's sampling of the map is not a pass of its own and is not timed.
 //!
@@ -42,6 +46,11 @@ pub const FRAME_SLOTS: u32 = 8;
 pub const QUERIES_PER_FRAME: u32 = 128;
 /// The label of the span over the whole chain.
 pub const TOTAL_LABEL: &str = "virtual_shadow_total";
+/// The prefix of the labels of the cascade shadow passes.
+pub const CASCADE_PREFIX: &str = "cascade_";
+/// The label of the sum of the cascade shadow passes (they run in two places of the frame, the
+/// meshlets' raster and the shadow pass: a span would hold the work between).
+pub const CASCADE_TOTAL_LABEL: &str = "cascade_shadow_total";
 
 /// Main world: the samples of the virtual shadow map GPU timers. Insert it to time the passes (on
 /// devices with `TIMESTAMP_QUERY`); the render world adds a sample per timed frame.
@@ -208,6 +217,31 @@ impl VirtualShadowTimerState {
                 end_of_pass_write_index: Some(index + 1),
             })
     }
+
+    /// The queries of a span labelled `label` over several passes (`None`: not timed): the first
+    /// pass takes [`Self::span_begin_compute`], the last [`Self::span_end_render`]. Both must
+    /// dispatch or draw.
+    pub fn span(&self, label: &'static str) -> Option<u32> {
+        self.take_queries(label)
+    }
+
+    /// The `timestamp_writes` of the compute pass that begins the span `span`.
+    pub fn span_begin_compute(&self, span: Option<u32>) -> Option<ComputePassTimestampWrites<'_>> {
+        span.map(|index| ComputePassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: Some(index),
+            end_of_pass_write_index: None,
+        })
+    }
+
+    /// The `timestamp_writes` of the render pass that ends the span `span`.
+    pub fn span_end_render(&self, span: Option<u32>) -> Option<RenderPassTimestampWrites<'_>> {
+        span.map(|index| RenderPassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(index + 1),
+        })
+    }
 }
 
 /// The timer state's `compute_pass`, when there are timers.
@@ -296,7 +330,8 @@ pub(super) fn prepare_virtual_shadow_gpu_timers(
     recording.slot = (state.slots[slot].state.load(Ordering::Acquire) == SLOT_IDLE).then_some(slot);
 }
 
-/// One frame's spans: per label the summed milliseconds, then [`TOTAL_LABEL`].
+/// One frame's spans: per label the summed milliseconds, then [`TOTAL_LABEL`] over the virtual shadow
+/// map's labels and [`CASCADE_TOTAL_LABEL`], the sum of the cascades' ([`CASCADE_PREFIX`]).
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct FrameSpans {
     pub spans: Vec<(&'static str, f32)>,
@@ -311,8 +346,10 @@ pub(crate) fn frame_spans(
     period_ns: f32,
 ) -> FrameSpans {
     let mut out = FrameSpans::default();
+    // The virtual shadow map's passes: the first begin and the last end. The cascades': the sum.
     let mut first = u64::MAX;
     let mut last = 0u64;
+    let mut cascades: Option<f32> = None;
     for (i, label) in labels.iter().enumerate() {
         let (Some(&begin), Some(&end)) = (timestamps.get(2 * i), timestamps.get(2 * i + 1)) else {
             out.skipped += 1;
@@ -322,9 +359,13 @@ pub(crate) fn frame_spans(
             out.skipped += 1;
             continue;
         }
-        first = first.min(begin);
-        last = last.max(end);
         let ms = ((end - begin) as f64 * f64::from(period_ns) / 1e6) as f32;
+        if label.starts_with(CASCADE_PREFIX) {
+            *cascades.get_or_insert(0.0) += ms;
+        } else {
+            first = first.min(begin);
+            last = last.max(end);
+        }
         match out.spans.iter_mut().find(|(l, _)| l == label) {
             Some((_, sum)) => *sum += ms,
             None => out.spans.push((label, ms)),
@@ -335,6 +376,9 @@ pub(crate) fn frame_spans(
             TOTAL_LABEL,
             ((last - first) as f64 * f64::from(period_ns) / 1e6) as f32,
         ));
+    }
+    if let Some(ms) = cascades {
+        out.spans.push((CASCADE_TOTAL_LABEL, ms));
     }
     out
 }
@@ -453,6 +497,25 @@ mod tests {
         assert_eq!(
             frame.spans,
             vec![("x", 3.0), ("y", 3.0), (TOTAL_LABEL, 4.0)]
+        );
+    }
+
+    #[test]
+    fn cascades_have_a_total_of_their_own() {
+        let frame = frame_spans(
+            &["x", "cascade_a", "cascade_b"],
+            &[1_000, 2_000, 3_000, 4_000, 6_000, 9_000],
+            1000.0,
+        );
+        assert_eq!(
+            frame.spans,
+            vec![
+                ("x", 1.0),
+                ("cascade_a", 1.0),
+                ("cascade_b", 3.0),
+                (TOTAL_LABEL, 1.0),
+                (CASCADE_TOTAL_LABEL, 4.0)
+            ]
         );
     }
 

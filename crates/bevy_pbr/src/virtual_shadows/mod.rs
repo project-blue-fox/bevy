@@ -84,7 +84,9 @@ pub use standard::{
 };
 pub use timers::{
     timed_compute_pass, timed_render_pass, VirtualShadowGpuTimerSamples, VirtualShadowGpuTimers,
-    VirtualShadowTimerState, FRAME_SLOTS as GPU_TIMER_FRAME_SLOTS, TOTAL_LABEL as GPU_TIMER_TOTAL,
+    VirtualShadowTimerState, CASCADE_PREFIX as GPU_TIMER_CASCADE_PREFIX,
+    CASCADE_TOTAL_LABEL as GPU_TIMER_CASCADE_TOTAL, FRAME_SLOTS as GPU_TIMER_FRAME_SLOTS,
+    TOTAL_LABEL as GPU_TIMER_TOTAL,
 };
 
 /// Adds virtual shadow maps for directional lights with [`VirtualShadowMap`].

@@ -46,6 +46,7 @@ pub fn meshlet_visibility_buffer_raster(
         Without<CachedShadowView>,
     >,
     resource_manager: Res<ResourceManager>,
+    timers: Option<Res<crate::virtual_shadows::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
     let (
@@ -146,6 +147,7 @@ pub fn meshlet_visibility_buffer_raster(
         previous_view_offset,
         sized_viewport.as_ref(),
         max_compute_workgroups_per_dimension,
+        None,
     );
 
     resolve_depth(
@@ -154,6 +156,7 @@ pub fn meshlet_visibility_buffer_raster(
         meshlet_view_bind_groups,
         resolve_depth_pipeline,
         depth_viewport.as_ref(),
+        None,
     );
     resolve_material_depth(
         &mut ctx,
@@ -205,6 +208,13 @@ pub fn meshlet_visibility_buffer_raster(
         ));
         let time_span_shadow =
             diagnostics.time_span(ctx.command_encoder(), shadow_view.pass_name.clone());
+        // GPU timers (benchmarks): a directional light's cascade from its first cull pass to its
+        // depth resolve.
+        let timers = timers.as_deref();
+        let cascade_span = match light_type {
+            LightEntity::Directional { .. } => timers.and_then(|t| t.span("cascade_meshlet")),
+            _ => None,
+        };
 
         // Views without occlusion culling run only the first pass, with these pipelines.
         let (first_instance_cull, first_bvh_cull, first_meshlet_cull) =
@@ -245,6 +255,7 @@ pub fn meshlet_visibility_buffer_raster(
             previous_view_offset,
             None,
             max_compute_workgroups_per_dimension,
+            timers.and_then(|t| t.span_begin_compute(cascade_span)),
         );
 
         resolve_depth(
@@ -253,6 +264,7 @@ pub fn meshlet_visibility_buffer_raster(
             meshlet_view_bind_groups,
             resolve_depth_shadow_view_pipeline,
             camera.viewport.as_ref(),
+            timers.and_then(|t| t.span_end_render(cascade_span)),
         );
         ctx.command_encoder().pop_debug_group();
         time_span_shadow.end(ctx.command_encoder());
@@ -307,6 +319,7 @@ fn cull_and_raster_view(
     previous_view_offset: &PreviousViewUniformOffset,
     viewport: Option<&Viewport>,
     max_compute_workgroups_per_dimension: u32,
+    first_pass_timestamp_writes: Option<ComputePassTimestampWrites>,
 ) {
     ctx.command_encoder().push_debug_group("meshlet_first_pass");
     {
@@ -314,7 +327,7 @@ fn cull_and_raster_view(
             .command_encoder()
             .begin_compute_pass(&ComputePassDescriptor {
                 label: Some("meshlet_first_cull_and_sw_raster"),
-                timestamp_writes: None,
+                timestamp_writes: first_pass_timestamp_writes,
             });
         clear_visibility_buffer(
             &mut pass,
@@ -723,12 +736,13 @@ fn resolve_depth(
     meshlet_view_bind_groups: &MeshletViewBindGroups,
     resolve_depth_pipeline: &RenderPipeline,
     viewport: Option<&Viewport>,
+    timestamp_writes: Option<RenderPassTimestampWrites>,
 ) {
     let mut resolve_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("resolve_depth"),
         color_attachments: &[],
         depth_stencil_attachment: Some(depth_stencil_attachment),
-        timestamp_writes: None,
+        timestamp_writes,
         occlusion_query_set: None,
         multiview_mask: None,
     });
