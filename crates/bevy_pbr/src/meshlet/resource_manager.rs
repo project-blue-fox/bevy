@@ -52,6 +52,9 @@ pub struct ResourceManager {
     depth_pyramid_sampler: Sampler,
     /// Dummy texture view for binding depth pyramids with less than the maximum amount of mips
     depth_pyramid_dummy_texture: TextureView,
+    /// Bound in place of the previous depth pyramid by views that cull without occlusion: the cull
+    /// bind group layouts need a texture there, but these views' shaders never read it.
+    no_occlusion_depth_pyramid: TextureView,
 
     // TODO
     previous_depth_pyramids: EntityHashMap<(UVec2, TextureView)>,
@@ -150,6 +153,18 @@ impl ResourceManager {
                 "meshlet_depth_pyramid_dummy_texture",
                 "meshlet_depth_pyramid_dummy_texture_view",
             ),
+            no_occlusion_depth_pyramid: render_device
+                .create_texture(&TextureDescriptor {
+                    label: Some("meshlet_no_occlusion_depth_pyramid"),
+                    size: Extent3d::default(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::R32Float,
+                    usage: TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&TextureViewDescriptor::default()),
 
             previous_depth_pyramids: EntityHashMap::default(),
 
@@ -510,13 +525,23 @@ pub struct MeshletViewResources {
     pub meshlet_cull_queue: Buffer,
     pub visibility_buffer_software_raster_indirect_args: Buffer,
     pub visibility_buffer_hardware_raster_indirect_args: Buffer,
-    pub depth_pyramid: ViewDepthPyramid,
+    /// `None` for views that cull without occlusion, see [`Self::occlusion_culling`].
+    pub depth_pyramid: Option<ViewDepthPyramid>,
     previous_depth_pyramid: TextureView,
     pub material_depth: Option<CachedTexture>,
     /// Per-pixel [`StandInGroup`](crate::StandInGroup), see [`ViewStandInGroups`].
     pub stand_in_groups: Option<CachedTexture>,
     pub view_size: UVec2,
     not_shadow_view: bool,
+}
+
+impl MeshletViewResources {
+    /// Whether this view culls in two passes against depth pyramids (the camera, point and spot
+    /// light shadow views), or in a single pass with frustum and LOD culling only (directional
+    /// light cascades).
+    pub fn occlusion_culling(&self) -> bool {
+        self.depth_pyramid.is_some()
+    }
 }
 
 #[derive(Component)]
@@ -530,7 +555,8 @@ pub struct MeshletViewBindGroups {
     pub second_bvh_cull_pong: BindGroup,
     pub first_meshlet_cull: BindGroup,
     pub second_meshlet_cull: BindGroup,
-    pub downsample_depth: BindGroup,
+    /// `None` for views without a depth pyramid.
+    pub downsample_depth: Option<BindGroup>,
     pub visibility_buffer_raster: BindGroup,
     pub resolve_depth: BindGroup,
     pub resolve_material_depth: Option<BindGroup>,
@@ -823,24 +849,44 @@ pub fn prepare_meshlet_per_frame_resources(
                 usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
 
-        let depth_pyramid = ViewDepthPyramid::new(
-            &render_device,
-            &mut texture_cache,
-            &resource_manager.depth_pyramid_dummy_texture,
-            view_size,
-            "meshlet_depth_pyramid",
-            "meshlet_depth_pyramid_texture_view",
-        );
+        // Directional light cascades cull in a single pass with frustum and LOD culling only: few
+        // models cast meshlet shadows, so occlusion culls little there, while the two-pass chain's
+        // pyramids, second cull and second raster cost the same for every cascade. Such a view gets
+        // no pyramid, and drops the one it kept from an earlier frame, so a view that switches back
+        // starts from its own fresh pyramid like a new view.
+        let depth_pyramid =
+            (!matches!(light_entity, Some(LightEntity::Directional { .. }))).then(|| {
+                ViewDepthPyramid::new(
+                    &render_device,
+                    &mut texture_cache,
+                    &resource_manager.depth_pyramid_dummy_texture,
+                    view_size,
+                    "meshlet_depth_pyramid",
+                    "meshlet_depth_pyramid_texture_view",
+                )
+            });
 
-        // A pyramid of another size (the resolution changed) does not match this frame's pixels.
-        let previous_depth_pyramid =
-            match resource_manager.previous_depth_pyramids.get(&view_entity) {
-                Some((size, texture_view)) if *size == view_size => texture_view.clone(),
-                _ => depth_pyramid.all_mips.clone(),
-            };
-        resource_manager
-            .previous_depth_pyramids
-            .insert(view_entity, (view_size, depth_pyramid.all_mips.clone()));
+        let previous_depth_pyramid = match &depth_pyramid {
+            Some(depth_pyramid) => {
+                // A pyramid of another size (the resolution changed) does not match this frame's
+                // pixels.
+                let previous_depth_pyramid =
+                    match resource_manager.previous_depth_pyramids.get(&view_entity) {
+                        Some((size, texture_view)) if *size == view_size => texture_view.clone(),
+                        _ => depth_pyramid.all_mips.clone(),
+                    };
+                resource_manager
+                    .previous_depth_pyramids
+                    .insert(view_entity, (view_size, depth_pyramid.all_mips.clone()));
+                previous_depth_pyramid
+            }
+            None => {
+                resource_manager
+                    .previous_depth_pyramids
+                    .remove(&view_entity);
+                resource_manager.no_occlusion_depth_pyramid.clone()
+            }
+        };
 
         // Full size: the material shading passes draw into the view's full-size targets with the main
         // pass's viewport, and this is their depth attachment.
@@ -1198,17 +1244,19 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let downsample_depth = view_resources.depth_pyramid.create_bind_group(
-            &render_device,
-            "meshlet_downsample_depth_bind_group",
-            &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
-                &resource_manager.downsample_depth_bind_group_layout
-            } else {
-                &resource_manager.downsample_depth_shadow_view_bind_group_layout
-            }),
-            &view_resources.visibility_buffer.default_view,
-            &resource_manager.depth_pyramid_sampler,
-        );
+        let downsample_depth = view_resources.depth_pyramid.as_ref().map(|depth_pyramid| {
+            depth_pyramid.create_bind_group(
+                &render_device,
+                "meshlet_downsample_depth_bind_group",
+                &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
+                    &resource_manager.downsample_depth_bind_group_layout
+                } else {
+                    &resource_manager.downsample_depth_shadow_view_bind_group_layout
+                }),
+                &view_resources.visibility_buffer.default_view,
+                &resource_manager.depth_pyramid_sampler,
+            )
+        });
 
         let visibility_buffer_raster = render_device.create_bind_group(
             "meshlet_visibility_raster_buffer_bind_group",

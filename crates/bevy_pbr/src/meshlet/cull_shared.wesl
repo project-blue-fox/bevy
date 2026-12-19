@@ -185,6 +185,15 @@ fn occlusion_cull_clip_from_local(instance_id: u32) -> mat4x4<f32> {
     return view.clip_from_world * world_from_local;
 }
 
+// Views that cull without occlusion (directional light cascades) bind no depth pyramid: nothing
+// counts as occluded, so the first pass rasterizes everything that passes the frustum and LOD tests
+// and defers nothing to a second pass, whose queues stay empty.
+@if(MESHLET_NO_OCCLUSION)
+fn should_occlusion_cull_aabb(aabb: MeshletAabb, instance_id: u32) -> bool {
+    return false;
+}
+
+@if(!MESHLET_NO_OCCLUSION)
 fn should_occlusion_cull_aabb(aabb: MeshletAabb, instance_id: u32) -> bool {
     let projection = occlusion_cull_projection();
     var near: f32;

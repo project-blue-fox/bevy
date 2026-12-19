@@ -23,6 +23,11 @@ pub struct MeshletPipelines {
     second_bvh_cull: CachedComputePipelineId,
     first_meshlet_cull: CachedComputePipelineId,
     second_meshlet_cull: CachedComputePipelineId,
+    /// [`Self::first_instance_cull`], [`Self::first_bvh_cull`] and [`Self::first_meshlet_cull`]
+    /// without occlusion culling, for views culled in a single pass (directional light cascades).
+    no_occlusion_instance_cull: CachedComputePipelineId,
+    no_occlusion_bvh_cull: CachedComputePipelineId,
+    no_occlusion_meshlet_cull: CachedComputePipelineId,
     downsample_depth_first: CachedComputePipelineId,
     downsample_depth_second: CachedComputePipelineId,
     downsample_depth_first_shadow_view: CachedComputePipelineId,
@@ -150,6 +155,21 @@ pub fn init_meshlet_pipelines(
             ..default()
         }),
 
+        no_occlusion_instance_cull: pipeline_cache.queue_compute_pipeline(
+            ComputePipelineDescriptor {
+                label: Some("meshlet_no_occlusion_instance_cull_pipeline".into()),
+                layout: vec![first_instance_cull_bind_group_layout.clone()],
+                immediate_size: 4,
+                shader: cull_instances.clone(),
+                shader_defs: vec![
+                    "MESHLET_INSTANCE_CULLING_PASS".into(),
+                    "MESHLET_FIRST_CULLING_PASS".into(),
+                    "MESHLET_NO_OCCLUSION".into(),
+                ],
+                ..default()
+            },
+        ),
+
         second_instance_cull: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("meshlet_second_instance_cull_pipeline".into()),
             layout: vec![second_instance_cull_bind_group_layout.clone()],
@@ -171,6 +191,20 @@ pub fn init_meshlet_pipelines(
             shader_defs: vec![
                 "MESHLET_BVH_CULLING_PASS".into(),
                 "MESHLET_FIRST_CULLING_PASS".into(),
+            ],
+            ..default()
+        }),
+
+        no_occlusion_bvh_cull: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("meshlet_no_occlusion_bvh_cull_pipeline".into()),
+            layout: vec![first_bvh_cull_bind_group_layout.clone()],
+            // [read_from_front, rightmost_slot, level]
+            immediate_size: 12,
+            shader: cull_bvh.clone(),
+            shader_defs: vec![
+                "MESHLET_BVH_CULLING_PASS".into(),
+                "MESHLET_FIRST_CULLING_PASS".into(),
+                "MESHLET_NO_OCCLUSION".into(),
             ],
             ..default()
         }),
@@ -199,6 +233,21 @@ pub fn init_meshlet_pipelines(
             ],
             ..default()
         }),
+
+        no_occlusion_meshlet_cull: pipeline_cache.queue_compute_pipeline(
+            ComputePipelineDescriptor {
+                label: Some("meshlet_no_occlusion_meshlet_cull_pipeline".into()),
+                layout: vec![first_meshlet_cull_bind_group_layout.clone()],
+                immediate_size: 4,
+                shader: cull_clusters.clone(),
+                shader_defs: vec![
+                    "MESHLET_CLUSTER_CULLING_PASS".into(),
+                    "MESHLET_FIRST_CULLING_PASS".into(),
+                    "MESHLET_NO_OCCLUSION".into(),
+                ],
+                ..default()
+            },
+        ),
 
         second_meshlet_cull: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("meshlet_second_meshlet_cull_pipeline".into()),
@@ -518,6 +567,19 @@ impl MeshletPipelines {
         let pipeline_cache = world.get_resource::<PipelineCache>()?;
         let pipeline = world.get_resource::<Self>()?;
         pipeline_cache.get_render_pipeline(pipeline.resolve_material_depth_stand_in_groups)
+    }
+
+    /// The instance, BVH and cluster cull pipelines without occlusion culling, once compiled.
+    pub fn no_occlusion_cull(
+        world: &World,
+    ) -> Option<(&ComputePipeline, &ComputePipeline, &ComputePipeline)> {
+        let pipeline_cache = world.get_resource::<PipelineCache>()?;
+        let pipeline = world.get_resource::<Self>()?;
+        Some((
+            pipeline_cache.get_compute_pipeline(pipeline.no_occlusion_instance_cull)?,
+            pipeline_cache.get_compute_pipeline(pipeline.no_occlusion_bvh_cull)?,
+            pipeline_cache.get_compute_pipeline(pipeline.no_occlusion_meshlet_cull)?,
+        ))
     }
 
     pub fn get(

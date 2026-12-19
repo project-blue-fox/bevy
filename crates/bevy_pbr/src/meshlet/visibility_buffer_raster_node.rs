@@ -19,7 +19,8 @@ use bevy_render::{
 ///
 /// Rasterize meshlets into a depth buffer, and optional visibility buffer + material depth buffer for shading passes.
 ///
-/// Each view takes five passes before its resolves (see [`cull_and_raster_view`]).
+/// Each view takes five passes before its resolves, a view without occlusion culling three (see
+/// [`cull_and_raster_view`]).
 pub fn meshlet_visibility_buffer_raster(
     world: &World,
     view: ViewQuery<(
@@ -92,6 +93,14 @@ pub fn meshlet_visibility_buffer_raster(
         remap_1d_to_2d_dispatch_pipeline,
         fill_counts_pipeline,
     )) = MeshletPipelines::get(world)
+    else {
+        return;
+    };
+    let Some((
+        no_occlusion_instance_cull_pipeline,
+        no_occlusion_bvh_cull_pipeline,
+        no_occlusion_meshlet_cull_pipeline,
+    )) = MeshletPipelines::no_occlusion_cull(world)
     else {
         return;
     };
@@ -191,15 +200,31 @@ pub fn meshlet_visibility_buffer_raster(
         let time_span_shadow =
             diagnostics.time_span(ctx.command_encoder(), shadow_view.pass_name.clone());
 
+        // Views without occlusion culling run only the first pass, with these pipelines.
+        let (first_instance_cull, first_bvh_cull, first_meshlet_cull) =
+            if meshlet_view_resources.occlusion_culling() {
+                (
+                    first_instance_cull_pipeline,
+                    first_bvh_cull_pipeline,
+                    first_meshlet_cull_pipeline,
+                )
+            } else {
+                (
+                    no_occlusion_instance_cull_pipeline,
+                    no_occlusion_bvh_cull_pipeline,
+                    no_occlusion_meshlet_cull_pipeline,
+                )
+            };
+
         cull_and_raster_view(
             &mut ctx,
             &ViewChainPipelines {
                 clear_visibility_buffer: clear_visibility_buffer_shadow_view_pipeline,
-                first_instance_cull: first_instance_cull_pipeline,
+                first_instance_cull,
                 second_instance_cull: second_instance_cull_pipeline,
-                first_bvh_cull: first_bvh_cull_pipeline,
+                first_bvh_cull,
                 second_bvh_cull: second_bvh_cull_pipeline,
-                first_meshlet_cull: first_meshlet_cull_pipeline,
+                first_meshlet_cull,
                 second_meshlet_cull: second_meshlet_cull_pipeline,
                 remap_1d_to_2d: remap_1d_to_2d_dispatch_pipeline,
                 software_raster: visibility_buffer_software_raster_shadow_view_pipeline,
@@ -262,6 +287,11 @@ struct ViewChainPipelines<'a> {
 /// What goes away are the encoder boundaries, which cost an idle gap each on Metal. The end
 /// pyramid now runs before the resolve passes instead of after them: both only read the
 /// visibility buffer, and the resolves do not bind the pyramid.
+///
+/// A view without occlusion culling (see [`MeshletViewResources::occlusion_culling`]) defers
+/// nothing to a second pass, so it takes only passes 1 and 2 and then a compute
+/// `meshlet_fill_counts` pass: the next view's clusters must land after this view's in the shared
+/// raster cluster buffer.
 fn cull_and_raster_view(
     ctx: &mut RenderContext,
     pipelines: &ViewChainPipelines,
@@ -314,6 +344,17 @@ fn cull_and_raster_view(
         viewport,
     );
     ctx.command_encoder().pop_debug_group();
+
+    if !meshlet_view_resources.occlusion_culling() {
+        let mut pass = ctx
+            .command_encoder()
+            .begin_compute_pass(&ComputePassDescriptor {
+                label: Some("meshlet_fill_counts"),
+                timestamp_writes: None,
+            });
+        fill_counts(&mut pass, pipelines.fill_counts, meshlet_view_bind_groups);
+        return;
+    }
 
     ctx.command_encoder()
         .push_debug_group("meshlet_second_pass");
@@ -652,16 +693,21 @@ fn downsample_depth(
     meshlet_view_bind_groups: &MeshletViewBindGroups,
     meshlet_view_resources: &MeshletViewResources,
 ) {
+    // Only views with occlusion culling get here, and they all have a pyramid.
+    let (Some(depth_pyramid), Some(downsample_depth)) = (
+        meshlet_view_resources.depth_pyramid.as_ref(),
+        meshlet_view_bind_groups.downsample_depth.as_ref(),
+    ) else {
+        return;
+    };
     pass.push_debug_group("downsample_depth");
-    meshlet_view_resources
-        .depth_pyramid
-        .downsample_depth_in_pass(
-            pass,
-            meshlet_view_resources.view_size,
-            &meshlet_view_bind_groups.downsample_depth,
-            pipelines.downsample_depth_first,
-            pipelines.downsample_depth_second,
-        );
+    depth_pyramid.downsample_depth_in_pass(
+        pass,
+        meshlet_view_resources.view_size,
+        downsample_depth,
+        pipelines.downsample_depth_first,
+        pipelines.downsample_depth_second,
+    );
     pass.pop_debug_group();
 }
 
