@@ -5,7 +5,10 @@ import package::render::{
         VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE
     },
     mesh_bindings::{mesh, metadata},
-    mesh_types::{MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT},
+    mesh_types::{
+        MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT,
+        MESH_FLAGS_AABB_BASED_VISIBILITY_RANGE_BIT
+    },
     view_transformations::position_world_to_clip,
 };
 import bevy_render::maths::{affine3_to_square, mat2x4_f32_to_mat3x3_unpack};
@@ -127,7 +130,9 @@ fn mesh_tangent_local_to_world(world_from_local: mat4x4<f32>, vertex_tangent: ve
 /// Returns an appropriate dither level for the current mesh instance.
 ///
 /// This looks up the LOD range in the `visibility_ranges` table and compares the
-/// camera distance to determine the dithering level.
+/// camera distance to determine the dithering level. The distance is measured from
+/// `world_position`, or, for a range with `use_aabb`, from the center of the mesh's AABB (as the
+/// CPU and GPU range culling measure it).
 @if(VISIBILITY_RANGE_DITHER)
 fn get_visibility_range_dither_level(instance_index: u32, world_position: vec4<f32>) -> i32 {
 @if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_6)
@@ -143,7 +148,12 @@ fn get_visibility_range_dither_level(instance_index: u32, world_position: vec4<f
     }
 
     let lod_range = visibility_ranges[visibility_buffer_index];
-    let camera_distance = length(view.lod_view_world_position.xyz - world_position.xyz);
+    var range_position = world_position.xyz;
+    if ((mesh[instance_index].flags & MESH_FLAGS_AABB_BASED_VISIBILITY_RANGE_BIT) != 0u) {
+        let world_from_local = affine3_to_square(mesh[instance_index].world_from_local);
+        range_position = (world_from_local * vec4(mesh[instance_index].visibility_range_center, 1.0)).xyz;
+    }
+    let camera_distance = length(view.lod_view_world_position.xyz - range_position);
 
     // This encodes the following mapping:
     //

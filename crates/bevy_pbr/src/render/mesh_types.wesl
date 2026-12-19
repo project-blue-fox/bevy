@@ -24,6 +24,9 @@ struct Mesh {
     morph_descriptor_index: u32,
     /// The index of the mesh metadata buffer.
     metadata_index: u32,
+    /// The point the visibility range dither measures the camera distance from, in model space:
+    /// the center of the mesh's AABB with `VisibilityRange::use_aabb`, else the origin.
+    visibility_range_center: vec3<f32>,
 };
 
 @if(SKINNED)

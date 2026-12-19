@@ -142,6 +142,7 @@ impl InstanceManager {
             world_from_local: transform.into(),
             previous_world_from_local: previous_transform.into(),
             flags: flags.bits(),
+            visibility_range_center: bevy_math::Vec3::ZERO,
         };
 
         let mesh_material = mesh_material_ids.mesh_material(instance);

@@ -537,6 +537,9 @@ pub struct MeshTransforms {
     pub world_from_local: Affine3,
     pub previous_world_from_local: Affine3,
     pub flags: u32,
+    /// The point a [`VisibilityRange`] measures from, in model space: the center of the mesh's
+    /// [`Aabb`] when the range has `use_aabb`, else the origin.
+    pub visibility_range_center: Vec3,
 }
 
 #[derive(ShaderType, Clone)]
@@ -583,6 +586,9 @@ pub struct MeshUniform {
     pub morph_descriptor_index: u32,
     /// The index of the mesh metadata buffer.
     pub metadata_index: u32,
+    /// The point the visibility range dither measures the camera distance from, in model space:
+    /// the center of the mesh's [`Aabb`] with [`VisibilityRange::use_aabb`], else the origin.
+    pub visibility_range_center: Vec3,
 }
 
 /// Information that has to be transferred from CPU to GPU in order to produce
@@ -653,9 +659,9 @@ pub struct MeshInputUniform {
     /// If the mesh has no morph targets, this is `u32::MAX`.
     pub morph_descriptor_index: u32,
     pub metadata_index: u32,
-    pub pad1: u32,
-    pub pad2: u32,
-    pub pad3: u32,
+    /// The point a visibility range measures from, in model space (see
+    /// [`MeshUniform::visibility_range_center`]). Three scalars, so that the struct keeps its size.
+    pub visibility_range_center: [f32; 3],
 }
 
 /// Per-mesh-instance data that we retain from the previous frame.
@@ -741,6 +747,7 @@ impl MeshUniform {
                 None => u32::MAX,
             },
             metadata_index: metadata_index.unwrap_or(0),
+            visibility_range_center: mesh_transforms.visibility_range_center,
         }
     }
 }
@@ -1095,6 +1102,9 @@ pub struct RenderMeshInstanceGpuBuilder {
     pub render_layers: Option<RenderLayers>,
     /// Various flags.
     pub mesh_flags: MeshFlags,
+    /// The point a visibility range measures from, in model space (see
+    /// [`MeshUniform::visibility_range_center`]).
+    pub visibility_range_center: Vec3,
 }
 
 /// The per-thread queues used during [`extract_meshes_for_gpu_building`].
@@ -1577,7 +1587,7 @@ impl RenderMeshInstanceGpuBuilder {
             tag: self.shared.tag,
             morph_descriptor_index,
             metadata_index,
-            ..Default::default()
+            visibility_range_center: self.visibility_range_center.to_array(),
         };
 
         Some(RenderMeshInstanceGpuPrepared {
@@ -1678,6 +1688,19 @@ fn remove_mesh_input_uniform(
         .current_uniform_index();
     current_input_buffer.remove(removed_uniform_index);
     Some(removed_uniform_index)
+}
+
+/// The model-space point a [`VisibilityRange`] measures the camera distance from: the [`Aabb`]'s
+/// center with [`VisibilityRange::use_aabb`] (as `check_visibility_ranges` and the GPU culling use),
+/// else the origin.
+pub fn visibility_range_center(
+    visibility_range: Option<&VisibilityRange>,
+    aabb: Option<&Aabb>,
+) -> Vec3 {
+    match (visibility_range, aabb) {
+        (Some(range), Some(aabb)) if range.use_aabb => aabb.center.into(),
+        _ => Vec3::ZERO,
+    }
 }
 
 impl MeshCullingData {
@@ -1861,6 +1884,7 @@ pub fn extract_meshes_for_cpu_building(
             Has<NoAutomaticBatching>,
             Option<&VisibilityRange>,
             Option<&RenderLayers>,
+            Option<&Aabb>,
         )>,
     >,
 ) {
@@ -1881,6 +1905,7 @@ pub fn extract_meshes_for_cpu_building(
             no_automatic_batching,
             visibility_range,
             render_layers,
+            aabb,
         )| {
             if !view_visibility.get() {
                 return;
@@ -1929,6 +1954,7 @@ pub fn extract_meshes_for_cpu_building(
                         world_from_local: world_from_local.into(),
                         previous_world_from_local: previous_world_from_local.into(),
                         flags: mesh_flags.bits(),
+                        visibility_range_center: visibility_range_center(visibility_range, aabb),
                     },
                     shared: (&shared).into(),
                     render_layers: render_layers.cloned(),
@@ -2275,6 +2301,7 @@ fn extract_mesh_for_gpu_building(
         mesh_flags,
         previous_input_index,
         render_layers: render_layers.cloned(),
+        visibility_range_center: visibility_range_center(visibility_range, aabb),
     };
 
     // Push that data onto the queue.
@@ -4941,6 +4968,52 @@ mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{AtomicU64ZeroBitIter, MeshPipelineKey};
+
+    /// A visibility range with `use_aabb` measures from the AABB's center: the CPU check and the GPU
+    /// culling already do, and the shader dither reads it from `MeshUniform::visibility_range_center`.
+    #[test]
+    fn visibility_ranges_with_use_aabb_measure_from_the_aabb_center() {
+        use super::{visibility_range_center, MeshInputUniform, MeshTransforms, MeshUniform};
+        use bevy_camera::{primitives::Aabb, visibility::VisibilityRange};
+        use bevy_math::{Affine3, Vec3};
+        use bevy_render::render_resource::ShaderType;
+
+        let aabb = Aabb::from_min_max(Vec3::new(10.0, 0.0, -4.0), Vec3::new(14.0, 2.0, 0.0));
+        let mut range = VisibilityRange::abrupt(0.0, 50.0);
+        assert_eq!(
+            visibility_range_center(Some(&range), Some(&aabb)),
+            Vec3::ZERO
+        );
+        range.use_aabb = true;
+        let center = visibility_range_center(Some(&range), Some(&aabb));
+        assert_eq!(center, Vec3::new(12.0, 1.0, -2.0));
+        assert_eq!(visibility_range_center(Some(&range), None), Vec3::ZERO);
+        assert_eq!(visibility_range_center(None, Some(&aabb)), Vec3::ZERO);
+
+        let transforms = MeshTransforms {
+            world_from_local: Affine3::IDENTITY,
+            previous_world_from_local: Affine3::IDENTITY,
+            flags: 0,
+            visibility_range_center: center,
+        };
+        let uniform = MeshUniform::new(
+            &transforms,
+            0,
+            Default::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(uniform.visibility_range_center, center);
+
+        // The WGSL structs: `MeshInput` keeps its size (the center took its padding), `Mesh` grows
+        // by one `vec3<f32>` row (176 to 192 bytes).
+        assert_eq!(size_of::<MeshInputUniform>(), 112);
+        assert_eq!(u64::from(MeshInputUniform::min_size()), 112);
+        assert_eq!(u64::from(MeshUniform::min_size()), 192);
+    }
 
     #[test]
     fn mesh_key_msaa_samples() {

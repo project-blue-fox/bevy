@@ -847,4 +847,6 @@ fn write_output(
     output[mesh_output_index].tag = current_input[input_index].tag;
     output[mesh_output_index].morph_descriptor_index = current_input[input_index].morph_descriptor_index;
     output[mesh_output_index].metadata_index = current_input[input_index].metadata_index;
+    let center = current_input[input_index].visibility_range_center;
+    output[mesh_output_index].visibility_range_center = vec3(center[0], center[1], center[2]);
 }
