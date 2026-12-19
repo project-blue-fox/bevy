@@ -272,6 +272,21 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
+    /// Returns this material's [`crate::meshlet::MeshletMesh`] mask shader: the fragment stage of the
+    /// hardware raster pipeline of the material's masked raster bin, which tests the material's alpha
+    /// before it writes the visibility buffer (see `meshlet/standard_material_mask.wesl`). With
+    /// [`ShaderRef::Default`] (no mask shader) the meshlet passes draw only the type's
+    /// [`AlphaMode::Opaque`] materials.
+    ///
+    /// The shader imports `bevy_pbr::meshlet::hardware_raster_io` for its input and the visibility
+    /// buffer write; the material's bind group is bound at `MATERIAL_BIND_GROUP` as in the other passes.
+    ///
+    /// This is part of an experimental feature, and is unnecessary to implement unless you are using `MeshletMesh`'s.
+    #[cfg(feature = "meshlet")]
+    fn meshlet_mesh_mask_shader() -> ShaderRef {
+        ShaderRef::Default
+    }
+
     /// Customizes the default [`RenderPipelineDescriptor`] for a specific entity using the entity's
     /// [`MaterialPipelineKey`] and [`MeshVertexBufferLayoutRef`] as input.
     #[expect(
@@ -357,6 +372,7 @@ fn initialize_material_shaders<M: Material>(
             MeshletDeferredFragmentShader.intern(),
             M::meshlet_mesh_deferred_fragment_shader(),
         );
+        add_shader(MeshletMaskShader.intern(), M::meshlet_mesh_mask_shader());
     }
 
     shaders
@@ -1514,6 +1530,10 @@ pub struct MeshletPrepassFragmentShader;
 
 #[derive(ShaderLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct MeshletDeferredFragmentShader;
+
+/// The [`Material::meshlet_mesh_mask_shader`] of a material type, if it has one.
+#[derive(ShaderLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
+pub struct MeshletMaskShader;
 
 #[derive(DrawFunctionLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct MainPassOpaqueDrawFunction;

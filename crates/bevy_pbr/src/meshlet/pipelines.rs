@@ -48,6 +48,10 @@ pub struct MeshletPipelines {
     allocate_material_tiles: CachedComputePipelineId,
     write_material_tiles: CachedComputePipelineId,
     pub(crate) meshlet_mesh_material: Handle<Shader>,
+    /// The hardware raster's shader, also the vertex stage of the masked raster bins' pipelines.
+    pub(crate) visibility_buffer_hardware_raster_shader: Handle<Shader>,
+    reserve_raster_bins: CachedComputePipelineId,
+    scatter_raster_bins: CachedComputePipelineId,
 }
 
 pub fn init_meshlet_pipelines(
@@ -124,6 +128,13 @@ pub fn init_meshlet_pipelines(
     let remap_1d_to_2d_dispatch =
         load_embedded_asset!(asset_server.as_ref(), "remap_1d_to_2d_dispatch.wesl");
     let fill_counts = load_embedded_asset!(asset_server.as_ref(), "fill_counts.wesl");
+    let raster_bins = load_embedded_asset!(asset_server.as_ref(), "raster_bins.wesl");
+    let reserve_raster_bins_layout = resource_manager
+        .reserve_raster_bins_bind_group_layout
+        .clone();
+    let scatter_raster_bins_layout = resource_manager
+        .scatter_raster_bins_bind_group_layout
+        .clone();
     let material_tiles = load_embedded_asset!(asset_server.as_ref(), "material_tiles.wesl");
     let meshlet_mesh_material =
         load_embedded_asset!(asset_server.as_ref(), "meshlet_mesh_material.wesl");
@@ -230,7 +241,8 @@ pub fn init_meshlet_pipelines(
         first_meshlet_cull: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("meshlet_first_meshlet_cull_pipeline".into()),
             layout: vec![first_meshlet_cull_bind_group_layout.clone()],
-            immediate_size: 4,
+            // [rightmost_slot, masked_staging_slots]
+            immediate_size: 8,
             shader: cull_clusters.clone(),
             shader_defs: vec![
                 "MESHLET_CLUSTER_CULLING_PASS".into(),
@@ -243,7 +255,8 @@ pub fn init_meshlet_pipelines(
             ComputePipelineDescriptor {
                 label: Some("meshlet_no_occlusion_meshlet_cull_pipeline".into()),
                 layout: vec![first_meshlet_cull_bind_group_layout.clone()],
-                immediate_size: 4,
+                // [rightmost_slot, masked_staging_slots]
+                immediate_size: 8,
                 shader: cull_clusters.clone(),
                 shader_defs: vec![
                     "MESHLET_CLUSTER_CULLING_PASS".into(),
@@ -257,7 +270,8 @@ pub fn init_meshlet_pipelines(
         second_meshlet_cull: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("meshlet_second_meshlet_cull_pipeline".into()),
             layout: vec![second_meshlet_cull_bind_group_layout.clone()],
-            immediate_size: 4,
+            // [rightmost_slot, masked_staging_slots]
+            immediate_size: 8,
             shader: cull_clusters,
             shader_defs: vec![
                 "MESHLET_CLUSTER_CULLING_PASS".into(),
@@ -435,7 +449,7 @@ pub fn init_meshlet_pipelines(
                     ..default()
                 },
                 fragment: Some(FragmentState {
-                    shader: visibility_buffer_hardware_raster,
+                    shader: visibility_buffer_hardware_raster.clone(),
                     shader_defs: vec!["MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into()],
                     targets: vec![Some(ColorTargetState {
                         format: TextureFormat::R8Uint,
@@ -586,11 +600,44 @@ pub fn init_meshlet_pipelines(
             ..default()
         }),
 
+        reserve_raster_bins: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("meshlet_reserve_raster_bins_pipeline".into()),
+            layout: vec![reserve_raster_bins_layout],
+            // [bin_count, max_workgroups_per_dimension]
+            immediate_size: 8,
+            shader: raster_bins.clone(),
+            shader_defs: vec!["MESHLET_RESERVE_RASTER_BINS".into()],
+            entry_point: Some("reserve_raster_bins".into()),
+            ..default()
+        }),
+
+        scatter_raster_bins: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("meshlet_scatter_raster_bins_pipeline".into()),
+            layout: vec![scatter_raster_bins_layout],
+            // [rightmost_slot]
+            immediate_size: 4,
+            shader: raster_bins,
+            shader_defs: vec!["MESHLET_SCATTER_RASTER_BINS".into()],
+            entry_point: Some("scatter_raster_bins".into()),
+            ..default()
+        }),
+
         meshlet_mesh_material,
+        visibility_buffer_hardware_raster_shader: visibility_buffer_hardware_raster,
     });
 }
 
 impl MeshletPipelines {
+    /// The reserve and scatter pipelines of the masked raster bins, once compiled.
+    pub fn raster_bins(world: &World) -> Option<(&ComputePipeline, &ComputePipeline)> {
+        let pipeline_cache = world.get_resource::<PipelineCache>()?;
+        let pipeline = world.get_resource::<Self>()?;
+        Some((
+            pipeline_cache.get_compute_pipeline(pipeline.reserve_raster_bins)?,
+            pipeline_cache.get_compute_pipeline(pipeline.scatter_raster_bins)?,
+        ))
+    }
+
     /// The material depth resolve that also writes the stand-in groups, once compiled.
     pub fn resolve_material_depth_stand_in_groups(world: &World) -> Option<&RenderPipeline> {
         let pipeline_cache = world.get_resource::<PipelineCache>()?;

@@ -1,5 +1,6 @@
 use super::{
-    instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager, NoMeshletRendering,
+    instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager,
+    raster_bins::MeshletRasterBins, NoMeshletRendering,
 };
 use crate::{
     CachedShadowView, LightEntity, RequestStandInGroups, ShadowView, ViewLightEntities,
@@ -46,6 +47,11 @@ pub struct ResourceManager {
 
     /// Second pass instance candidates
     second_pass_candidates: Option<Buffer>,
+    /// The masked clusters of a culling pass waiting for their raster bin (`raster_bins.wesl`),
+    /// [`Self::cull_queue_rightmost_slot`] + 1 slots; made when the scene first has masked bins.
+    masked_staging: Option<Buffer>,
+    /// Bound in place of [`Self::masked_staging`] while there is none.
+    masked_staging_dummy: Buffer,
     /// How much of each culling queue was needed, written by the culling shaders
     pub(crate) capacity: super::capacity::CapacityStats,
     /// Sampler for a depth pyramid
@@ -79,12 +85,23 @@ pub struct ResourceManager {
     pub material_tiles_bind_group_layout: BindGroupLayoutDescriptor,
     pub fill_counts_bind_group_layout: BindGroupLayoutDescriptor,
     pub remap_1d_to_2d_dispatch_bind_group_layout: Option<BindGroupLayoutDescriptor>,
+    /// Group 0 of the masked raster bins' hardware raster pipelines (main view).
+    pub visibility_buffer_masked_raster_bind_group_layout: BindGroupLayoutDescriptor,
+    pub reserve_raster_bins_bind_group_layout: BindGroupLayoutDescriptor,
+    pub scatter_raster_bins_bind_group_layout: BindGroupLayoutDescriptor,
 }
 
 impl ResourceManager {
     /// Rightmost slot index of the cluster queues (their capacity minus one).
     pub(crate) fn cull_queue_rightmost_slot(&self) -> u32 {
         self.cull_queue_rightmost_slot
+    }
+
+    /// Slots of the masked cluster staging queue, 0 while there is none.
+    pub(crate) fn masked_staging_slots(&self) -> u32 {
+        self.masked_staging
+            .as_ref()
+            .map_or(0, |b| (b.size() / (2 * size_of::<u32>()) as u64) as u32)
     }
 
     /// Slots of the second-pass instance candidate queue.
@@ -144,6 +161,13 @@ impl ResourceManager {
             cull_queue_rightmost_slot: cluster_buffer_slots - 1,
 
             second_pass_candidates: None,
+            masked_staging: None,
+            masked_staging_dummy: render_device.create_buffer(&BufferDescriptor {
+                label: Some("meshlet_masked_staging_dummy"),
+                size: 2 * size_of::<u32>() as u64,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             capacity: super::capacity::CapacityStats::new(render_device),
             depth_pyramid_sampler: render_device.create_sampler(&SamplerDescriptor {
                 label: Some("meshlet_depth_pyramid_sampler"),
@@ -300,6 +324,10 @@ impl ResourceManager {
                         storage_buffer_sized(false, None),
                         // Capacity statistics (`capacity.rs`)
                         storage_buffer_sized(false, None),
+                        // Raster bins: per-instance bin, the view's bins, masked staging
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        storage_buffer_sized(false, None),
                     ),
                 ),
             ),
@@ -320,6 +348,10 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
+                        // Raster bins: per-instance bin, the view's bins, masked staging
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                     ),
                 ),
@@ -482,6 +514,8 @@ impl ResourceManager {
                             storage_buffer_sized(false, None),
                             storage_buffer_sized(false, None),
                             storage_buffer_sized(false, None),
+                            // The raster bins (masked clusters of the pass)
+                            storage_buffer_sized(false, None),
                             storage_buffer_sized(false, None),
                         ),
                     ),
@@ -495,10 +529,59 @@ impl ResourceManager {
                             storage_buffer_sized(false, None),
                             storage_buffer_sized(false, None),
                             storage_buffer_sized(false, None),
+                            // The raster bins (masked clusters of the pass)
+                            storage_buffer_sized(false, None),
                         ),
                     ),
                 )
             },
+            visibility_buffer_masked_raster_bind_group_layout: BindGroupLayoutDescriptor::new(
+                "meshlet_visibility_buffer_masked_raster_bind_group_layout",
+                &BindGroupLayoutEntries::sequential(
+                    ShaderStages::FRAGMENT | ShaderStages::VERTEX,
+                    (
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        texture_storage_2d(TextureFormat::R64Uint, StorageTextureAccess::Atomic),
+                        uniform_buffer::<ViewUniform>(true),
+                        // UV0 and the raster bins
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                    ),
+                ),
+            ),
+            reserve_raster_bins_bind_group_layout: BindGroupLayoutDescriptor::new(
+                "meshlet_reserve_raster_bins_bind_group_layout",
+                &BindGroupLayoutEntries::sequential(
+                    ShaderStages::COMPUTE,
+                    (
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        storage_buffer_sized(false, None),
+                    ),
+                ),
+            ),
+            scatter_raster_bins_bind_group_layout: BindGroupLayoutDescriptor::new(
+                "meshlet_scatter_raster_bins_bind_group_layout",
+                &BindGroupLayoutEntries::sequential(
+                    ShaderStages::COMPUTE,
+                    (
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        storage_buffer_sized(false, None),
+                        // Capacity statistics (`capacity.rs`)
+                        storage_buffer_sized(false, None),
+                    ),
+                ),
+            ),
             remap_1d_to_2d_dispatch_bind_group_layout: needs_dispatch_remap.then(|| {
                 BindGroupLayoutDescriptor::new(
                     "meshlet_remap_1d_to_2d_dispatch_bind_group_layout",
@@ -545,6 +628,16 @@ pub struct MeshletViewResources {
     pub meshlet_cull_queue: Buffer,
     pub visibility_buffer_software_raster_indirect_args: Buffer,
     pub visibility_buffer_hardware_raster_indirect_args: Buffer,
+    /// The view's raster bins (`MeshletRasterBins` in `bindings.wesl`), zeroed.
+    pub raster_bins: Buffer,
+    /// Bins including the opaque bin 0; the masked ones draw only in views that are not shadow views.
+    pub raster_bin_count: u32,
+    /// One [`DrawIndirectArgs`] per bin (bin 0's unused), written by `reserve_raster_bins`.
+    pub masked_raster_indirect_args: Buffer,
+    /// The dispatch of `scatter_raster_bins`, written by `reserve_raster_bins`.
+    pub scatter_raster_bins_dispatch: Buffer,
+    /// Slots of the masked staging queue bound to this view's cluster culls.
+    pub masked_staging_slots: u32,
     /// `None` for views that cull without occlusion, see [`Self::occlusion_culling`].
     pub depth_pyramid: Option<ViewDepthPyramid>,
     previous_depth_pyramid: TextureView,
@@ -589,6 +682,12 @@ const MATERIAL_TILE_SIZE: u32 = 64;
 const MATERIAL_TILE_LIST_MATERIALS_PER_TILE: u32 = 64;
 
 impl MeshletViewResources {
+    /// Whether the view draws masked raster bins: not a shadow view (masked instances cast no
+    /// meshlet shadow yet), and the scene has masked bins.
+    pub fn draws_masked_bins(&self) -> bool {
+        self.not_shadow_view && self.raster_bin_count > 1
+    }
+
     /// Whether this view culls in two passes against depth pyramids (the camera, point and spot
     /// light shadow views), or in a single pass with frustum and LOD culling only (directional
     /// light cascades).
@@ -617,6 +716,10 @@ pub struct MeshletViewBindGroups {
     pub material_tiles: Option<BindGroup>,
     pub remap_1d_to_2d_dispatch: Option<BindGroup>,
     pub fill_counts: BindGroup,
+    /// Group 0 of the masked raster bins, for views that draw them.
+    pub visibility_buffer_masked_raster: Option<BindGroup>,
+    pub reserve_raster_bins: BindGroup,
+    pub scatter_raster_bins: BindGroup,
 }
 
 /// One bit per instance, set when the instance is hidden in a view: its render layers do not
@@ -658,6 +761,7 @@ pub fn prepare_meshlet_per_frame_resources(
         Without<NoMeshletRendering>,
     >,
     meshlet_camera_lights: Query<&ViewLightEntities, (With<Camera3d>, Without<NoMeshletRendering>)>,
+    raster_bins: Res<MeshletRasterBins>,
     mut texture_cache: ResMut<TextureCache>,
     render_queue: Res<RenderQueue>,
     render_device: Res<RenderDevice>,
@@ -685,6 +789,24 @@ pub fn prepare_meshlet_per_frame_resources(
     instance_manager
         .instance_bvh_root_nodes
         .write_buffer(&render_device, &render_queue);
+    instance_manager
+        .instance_raster_bins
+        .write_buffer(&render_device, &render_queue);
+
+    // The masked staging queue, once the scene has masked bins: as many slots as the raster
+    // cluster queue, so it holds every masked cluster that queue could take.
+    if raster_bins.has_masked_bins() && resource_manager.masked_staging.is_none() {
+        resource_manager.masked_staging = Some(render_device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_masked_staging"),
+            size: 2
+                * size_of::<u32>() as u64
+                * (resource_manager.cull_queue_rightmost_slot as u64 + 1),
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        }));
+    }
+    let raster_bin_count = raster_bins.bin_count();
+    let masked_staging_slots = resource_manager.masked_staging_slots();
 
     let needed_buffer_size = 4 * instance_manager.scene_instance_count as u64;
     let second_pass_candidates = match &mut resource_manager.second_pass_candidates {
@@ -903,6 +1025,26 @@ pub fn prepare_meshlet_per_frame_resources(
                 usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
             });
 
+        // A 16-byte head (staging count, masked total) and 16 bytes per bin, zeroed.
+        let raster_bins = render_device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_raster_bins"),
+            size: 16 * (1 + raster_bin_count as u64),
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let masked_raster_indirect_args = render_device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_masked_raster_indirect_args"),
+            size: size_of::<DrawIndirectArgs>() as u64 * raster_bin_count as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
+            mapped_at_creation: false,
+        });
+        let scatter_raster_bins_dispatch =
+            render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("meshlet_scatter_raster_bins_dispatch"),
+                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
+            });
+
         // Directional light cascades cull in a single pass with frustum and LOD culling only: few
         // models cast meshlet shadows, so occlusion culls little there, while the two-pass chain's
         // pyramids, second cull and second raster cost the same for every cascade. Such a view gets
@@ -1050,6 +1192,11 @@ pub fn prepare_meshlet_per_frame_resources(
             meshlet_cull_queue: resource_manager.cluster_cull_candidate_queue.clone(),
             visibility_buffer_software_raster_indirect_args,
             visibility_buffer_hardware_raster_indirect_args,
+            raster_bins,
+            raster_bin_count,
+            masked_raster_indirect_args,
+            scatter_raster_bins_dispatch,
+            masked_staging_slots,
             depth_pyramid,
             previous_depth_pyramid,
             material_depth: not_shadow_view
@@ -1079,6 +1226,12 @@ pub fn prepare_meshlet_view_bind_groups(
     ) else {
         return;
     };
+
+    // Bound to the cluster culls; views without masked bins never write it.
+    let masked_staging = resource_manager
+        .masked_staging
+        .as_ref()
+        .unwrap_or(&resource_manager.masked_staging_dummy);
 
     // TODO: Some of these bind groups can be reused across multiple views
     for (view_entity, view_resources) in &views {
@@ -1314,6 +1467,9 @@ pub fn prepare_meshlet_view_bind_groups(
                     .as_entire_binding(),
                 view_resources.meshlet_cull_queue.as_entire_binding(),
                 resource_manager.capacity.stats.as_entire_binding(),
+                instance_manager.instance_raster_bins.binding().unwrap(),
+                view_resources.raster_bins.as_entire_binding(),
+                masked_staging.as_entire_binding(),
             )),
         );
 
@@ -1342,6 +1498,9 @@ pub fn prepare_meshlet_view_bind_groups(
                 view_resources.back_meshlet_cull_count.as_entire_binding(),
                 view_resources.meshlet_cull_queue.as_entire_binding(),
                 resource_manager.capacity.stats.as_entire_binding(),
+                instance_manager.instance_raster_bins.binding().unwrap(),
+                view_resources.raster_bins.as_entire_binding(),
+                masked_staging.as_entire_binding(),
             )),
         );
 
@@ -1493,6 +1652,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     resource_manager
                         .visibility_buffer_raster_cluster_prev_counts
                         .as_entire_binding(),
+                    view_resources.raster_bins.as_entire_binding(),
                     resource_manager
                         .software_raster_cluster_count
                         .as_entire_binding(),
@@ -1513,9 +1673,74 @@ pub fn prepare_meshlet_view_bind_groups(
                     resource_manager
                         .visibility_buffer_raster_cluster_prev_counts
                         .as_entire_binding(),
+                    view_resources.raster_bins.as_entire_binding(),
                 )),
             )
         };
+
+        let visibility_buffer_masked_raster = view_resources.draws_masked_bins().then(|| {
+            render_device.create_bind_group(
+                "meshlet_visibility_buffer_masked_raster_bind_group",
+                &pipeline_cache.get_bind_group_layout(
+                    &resource_manager.visibility_buffer_masked_raster_bind_group_layout,
+                ),
+                &BindGroupEntries::sequential((
+                    resource_manager
+                        .visibility_buffer_raster_clusters
+                        .as_entire_binding(),
+                    meshlet_mesh_manager.meshlets.binding(),
+                    meshlet_mesh_manager.indices.binding(),
+                    meshlet_mesh_manager.vertex_positions.binding(),
+                    instance_manager.instance_uniforms.binding().unwrap(),
+                    resource_manager
+                        .visibility_buffer_raster_cluster_prev_counts
+                        .as_entire_binding(),
+                    resource_manager
+                        .software_raster_cluster_count
+                        .as_entire_binding(),
+                    &view_resources.visibility_buffer.default_view,
+                    view_uniforms.clone(),
+                    meshlet_mesh_manager.vertex_uvs.binding(),
+                    view_resources.raster_bins.as_entire_binding(),
+                )),
+            )
+        });
+
+        let reserve_raster_bins = render_device.create_bind_group(
+            "meshlet_reserve_raster_bins_bind_group",
+            &pipeline_cache
+                .get_bind_group_layout(&resource_manager.reserve_raster_bins_bind_group_layout),
+            &BindGroupEntries::sequential((
+                view_resources
+                    .visibility_buffer_hardware_raster_indirect_args
+                    .as_entire_binding(),
+                resource_manager
+                    .visibility_buffer_raster_cluster_prev_counts
+                    .as_entire_binding(),
+                view_resources.raster_bins.as_entire_binding(),
+                view_resources
+                    .masked_raster_indirect_args
+                    .as_entire_binding(),
+                view_resources
+                    .scatter_raster_bins_dispatch
+                    .as_entire_binding(),
+            )),
+        );
+
+        let scatter_raster_bins = render_device.create_bind_group(
+            "meshlet_scatter_raster_bins_bind_group",
+            &pipeline_cache
+                .get_bind_group_layout(&resource_manager.scatter_raster_bins_bind_group_layout),
+            &BindGroupEntries::sequential((
+                masked_staging.as_entire_binding(),
+                instance_manager.instance_raster_bins.binding().unwrap(),
+                view_resources.raster_bins.as_entire_binding(),
+                resource_manager
+                    .visibility_buffer_raster_clusters
+                    .as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
+            )),
+        );
 
         commands.entity(view_entity).insert(MeshletViewBindGroups {
             clear_visibility_buffer,
@@ -1535,6 +1760,9 @@ pub fn prepare_meshlet_view_bind_groups(
             material_tiles,
             remap_1d_to_2d_dispatch,
             fill_counts,
+            visibility_buffer_masked_raster,
+            reserve_raster_bins,
+            scatter_raster_bins,
         });
     }
 }

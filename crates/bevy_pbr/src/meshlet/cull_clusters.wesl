@@ -14,10 +14,14 @@ import package::meshlet::bindings::{
     meshlet_meshlet_cull_count_write,
     meshlet_meshlet_cull_dispatch,
     meshlet_meshlet_cull_queue,
+    meshlet_instance_raster_bins,
+    meshlet_raster_bins,
+    meshlet_masked_staging,
     queue_write_fits,
     CAPACITY_CLUSTER_CULL_BACK,
     CAPACITY_RASTER_FRONT,
     CAPACITY_RASTER_BACK,
+    CAPACITY_MASKED_STAGING,
 };
 import package::meshlet::cull_shared::{
     ScreenAabb,
@@ -68,6 +72,19 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
     }
 
     // If we pass, rasterize the meshlet
+    // A cluster of a masked material (raster bin 1 and up) always goes to the hardware raster, to its
+    // bin's pipeline: queued here and counted per bin, it gets its slot in `meshlet_raster_clusters`
+    // once the counts of the pass are known (`raster_bins.wesl`). Bin 0 (opaque) goes on below.
+    let raster_bin = meshlet_instance_raster_bins[instance_id];
+    if raster_bin != 0u {
+        let staging_slot = atomicAdd(&meshlet_raster_bins.staging_count, 1u);
+        if queue_write_fits(staging_slot < constants.masked_staging_slots, CAPACITY_MASKED_STAGING, staging_slot + 1u) {
+            meshlet_masked_staging[staging_slot] = InstancedOffset(instance_id, instanced_offset.offset);
+            atomicAdd(&meshlet_raster_bins.bins[raster_bin].count, 1u);
+        }
+        return;
+    }
+
     // Check how big the cluster is in screen space
     let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
     let clip_from_local  = view.clip_from_world * world_from_local;

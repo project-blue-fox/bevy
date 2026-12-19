@@ -1,5 +1,6 @@
 use super::{
     pipelines::MeshletPipelines,
+    raster_bins::MeshletRasterBins,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
 };
 use crate::{CachedShadowView, LightEntity, ShadowView, ViewLightEntities};
@@ -67,7 +68,8 @@ pub fn meshlet_visibility_buffer_raster(
     } else {
         camera.viewport.clone()
     };
-    let depth_viewport = Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
+    let depth_viewport =
+        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
 
     let Some((
         clear_visibility_buffer_pipeline,
@@ -110,6 +112,32 @@ pub fn meshlet_visibility_buffer_raster(
         .limits()
         .max_compute_workgroups_per_dimension;
 
+    // The masked raster bins, drawn in the camera view only (masked instances cast no meshlet
+    // shadow yet). A bin whose pipeline is missing draws nothing this frame.
+    let masked_bins = match (
+        meshlet_view_resources.draws_masked_bins(),
+        MeshletPipelines::raster_bins(world),
+        meshlet_view_bind_groups
+            .visibility_buffer_masked_raster
+            .as_ref(),
+        world.get_resource::<MeshletRasterBins>(),
+        world.get_resource::<PipelineCache>(),
+    ) {
+        (true, Some((reserve, scatter)), Some(raster_bind_group), Some(bins), Some(cache)) => {
+            Some(MaskedBins {
+                reserve,
+                scatter,
+                raster_bind_group,
+                bins: bins
+                    .bins
+                    .iter()
+                    .map(|bin| (cache.get_render_pipeline(bin.pipeline), &bin.bind_group))
+                    .collect(),
+            })
+        }
+        _ => None,
+    };
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -140,6 +168,7 @@ pub fn meshlet_visibility_buffer_raster(
             fill_counts: fill_counts_pipeline,
             downsample_depth_first: downsample_depth_first_pipeline,
             downsample_depth_second: downsample_depth_second_pipeline,
+            masked_bins: masked_bins.as_ref(),
         },
         meshlet_view_bind_groups,
         meshlet_view_resources,
@@ -248,6 +277,7 @@ pub fn meshlet_visibility_buffer_raster(
                 fill_counts: fill_counts_pipeline,
                 downsample_depth_first: downsample_depth_first_shadow_view_pipeline,
                 downsample_depth_second: downsample_depth_second_shadow_view_pipeline,
+                masked_bins: None,
             },
             meshlet_view_bind_groups,
             meshlet_view_resources,
@@ -286,6 +316,18 @@ struct ViewChainPipelines<'a> {
     fill_counts: &'a ComputePipeline,
     downsample_depth_first: &'a ComputePipeline,
     downsample_depth_second: &'a ComputePipeline,
+    /// The masked raster bins, for views that draw them.
+    masked_bins: Option<&'a MaskedBins<'a>>,
+}
+
+/// What a view needs to draw its masked raster bins (`raster_bins.rs`).
+struct MaskedBins<'a> {
+    reserve: &'a ComputePipeline,
+    scatter: &'a ComputePipeline,
+    /// Group 0 of the bins' hardware raster pipelines.
+    raster_bind_group: &'a BindGroup,
+    /// Bin 1 and up: the pipeline (if compiled) and the material bind group.
+    bins: Vec<(Option<&'a RenderPipeline>, &'a BindGroup)>,
 }
 
 /// Records one view's chain up to (not including) the resolve passes in five passes:
@@ -344,6 +386,13 @@ fn cull_and_raster_view(
             previous_view_offset,
             max_compute_workgroups_per_dimension,
         );
+        reserve_and_scatter_raster_bins(
+            &mut pass,
+            pipelines.masked_bins,
+            meshlet_view_bind_groups,
+            meshlet_view_resources,
+            max_compute_workgroups_per_dimension,
+        );
         software_raster(
             &mut pass,
             "raster_software_first",
@@ -357,6 +406,7 @@ fn cull_and_raster_view(
         ctx,
         "raster_hardware_first",
         pipelines.hardware_raster,
+        pipelines.masked_bins,
         meshlet_view_bind_groups,
         meshlet_view_resources,
         view_offset,
@@ -400,6 +450,13 @@ fn cull_and_raster_view(
             previous_view_offset,
             max_compute_workgroups_per_dimension,
         );
+        reserve_and_scatter_raster_bins(
+            &mut pass,
+            pipelines.masked_bins,
+            meshlet_view_bind_groups,
+            meshlet_view_resources,
+            max_compute_workgroups_per_dimension,
+        );
         software_raster(
             &mut pass,
             "raster_software_second",
@@ -413,6 +470,7 @@ fn cull_and_raster_view(
         ctx,
         "raster_hardware_second",
         pipelines.hardware_raster,
+        pipelines.masked_bins,
         meshlet_view_bind_groups,
         meshlet_view_resources,
         view_offset,
@@ -512,7 +570,10 @@ fn first_cull(
         view_offset,
         previous_view_offset,
         pipelines.first_meshlet_cull,
-        &[meshlet_view_resources.rightmost_slot],
+        &[
+            meshlet_view_resources.rightmost_slot,
+            meshlet_view_resources.masked_staging_slots,
+        ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.front_meshlet_cull_dispatch, 0);
     remap_1d_to_2d(
@@ -581,7 +642,10 @@ fn second_cull(
         view_offset,
         previous_view_offset,
         pipelines.second_meshlet_cull,
-        &[meshlet_view_resources.rightmost_slot],
+        &[
+            meshlet_view_resources.rightmost_slot,
+            meshlet_view_resources.masked_staging_slots,
+        ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.back_meshlet_cull_dispatch, 0);
     remap_1d_to_2d(
@@ -656,6 +720,7 @@ fn hardware_raster(
     ctx: &mut RenderContext,
     label: &'static str,
     pipeline: &RenderPipeline,
+    masked_bins: Option<&MaskedBins>,
     meshlet_view_bind_groups: &MeshletViewBindGroups,
     meshlet_view_resources: &MeshletViewResources,
     view_offset: &ViewUniformOffset,
@@ -691,6 +756,58 @@ fn hardware_raster(
         &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
         0,
     );
+
+    // The masked bins after the opaque clusters, each with its pipeline (the material's mask shader)
+    // and material bind group; the same `textureAtomicMax`, so the order does not change the result.
+    let Some(masked_bins) = masked_bins else {
+        return;
+    };
+    for (bin, (bin_pipeline, material_bind_group)) in (1u32..).zip(&masked_bins.bins) {
+        let Some(bin_pipeline) = bin_pipeline else {
+            continue;
+        };
+        hardware_pass.set_render_pipeline(bin_pipeline);
+        hardware_pass.set_immediates(
+            0,
+            bytemuck::cast_slice(&[meshlet_view_resources.rightmost_slot, bin]),
+        );
+        hardware_pass.set_bind_group(0, masked_bins.raster_bind_group, &[view_offset.offset]);
+        hardware_pass.set_bind_group(1, material_bind_group, &[]);
+        hardware_pass.draw_indirect(
+            &meshlet_view_resources.masked_raster_indirect_args,
+            bin as u64 * size_of::<DrawIndirectArgs>() as u64,
+        );
+    }
+}
+
+/// Gives the masked bins their ranges of the raster cluster list and moves the pass's masked clusters
+/// there (`raster_bins.wesl`), after the cluster cull of a pass and before its rasters.
+fn reserve_and_scatter_raster_bins(
+    pass: &mut ComputePass,
+    masked_bins: Option<&MaskedBins>,
+    meshlet_view_bind_groups: &MeshletViewBindGroups,
+    meshlet_view_resources: &MeshletViewResources,
+    max_compute_workgroups_per_dimension: u32,
+) {
+    let Some(masked_bins) = masked_bins else {
+        return;
+    };
+    pass.push_debug_group("raster_bins");
+    pass.set_pipeline(masked_bins.reserve);
+    pass.set_bind_group(0, &meshlet_view_bind_groups.reserve_raster_bins, &[]);
+    pass.set_immediates(
+        0,
+        bytemuck::cast_slice(&[
+            meshlet_view_resources.raster_bin_count,
+            max_compute_workgroups_per_dimension,
+        ]),
+    );
+    pass.dispatch_workgroups(1, 1, 1);
+    pass.set_pipeline(masked_bins.scatter);
+    pass.set_bind_group(0, &meshlet_view_bind_groups.scatter_raster_bins, &[]);
+    pass.set_immediates(0, &meshlet_view_resources.rightmost_slot.to_le_bytes());
+    pass.dispatch_workgroups_indirect(&meshlet_view_resources.scatter_raster_bins_dispatch, 0);
+    pass.pop_debug_group();
 }
 
 /// Adds this view's raster cluster counts to the running totals and resets the raster arguments.

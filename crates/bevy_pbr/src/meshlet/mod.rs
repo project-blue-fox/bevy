@@ -11,6 +11,7 @@ mod meshlet_mesh_manager;
 mod persistent_buffer;
 mod persistent_buffer_impls;
 mod pipelines;
+mod raster_bins;
 mod resource_manager;
 mod shadow_changes;
 mod virtual_shadow;
@@ -31,6 +32,7 @@ pub use self::capacity::{MeshletCapacity, MeshletCapacityReport};
 pub use self::from_mesh::{
     MeshToMeshletMeshConversionError, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
 };
+pub use self::raster_bins::MeshletRasterBins;
 use self::{
     instance_manager::extract_meshlet_mesh_entities,
     material_pipeline_prepare::{
@@ -153,6 +155,7 @@ impl Plugin for MeshletPlugin {
         load_shader_library!(app, "bindings.wesl");
         load_shader_library!(app, "visibility_buffer_resolve.wesl");
         load_shader_library!(app, "cull_shared.wesl");
+        load_shader_library!(app, "hardware_raster_io.wesl");
         embedded_asset!(app, "clear_visibility_buffer.wesl");
         embedded_asset!(app, "virtual_shadow_cull.wesl");
         embedded_asset!(app, "virtual_shadow_raster.wesl");
@@ -165,6 +168,7 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "resolve_render_targets.wesl");
         embedded_asset!(app, "remap_1d_to_2d_dispatch.wesl");
         embedded_asset!(app, "fill_counts.wesl");
+        embedded_asset!(app, "raster_bins.wesl");
         embedded_asset!(app, "material_tiles.wesl");
 
         let capacity_report = MeshletCapacityReport::default();
@@ -200,6 +204,7 @@ impl Plugin for MeshletPlugin {
 
         render_app
             .insert_resource(InstanceManager::new())
+            .init_resource::<MeshletRasterBins>()
             .insert_resource(capacity_report)
             .add_systems(
                 RenderGraph,
@@ -245,6 +250,9 @@ impl Plugin for MeshletPlugin {
                         .in_set(RenderSystems::PrepareResources)
                         .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
+                    raster_bins::prepare_meshlet_raster_bins
+                        .in_set(RenderSystems::QueueMeshes)
+                        .before(queue_material_meshlet_meshes),
                     prepare_material_meshlet_meshes_main_opaque_pass
                         .in_set(RenderSystems::QueueMeshes)
                         .before(queue_material_meshlet_meshes),

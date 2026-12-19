@@ -1,4 +1,7 @@
-use super::{meshlet_mesh_manager::MeshletMeshManager, MeshletMesh, MeshletMesh3d};
+use super::{
+    meshlet_mesh_manager::MeshletMeshManager, raster_bins::MeshletRasterBins, MeshletMesh,
+    MeshletMesh3d,
+};
 use crate::{
     meshlet::asset::MeshletAabb, MeshFlags, MeshTransforms, MeshUniform, PreviousGlobalTransform,
     RenderMaterialInstances, StandInGroup,
@@ -40,6 +43,8 @@ pub struct InstanceManager {
     pub instance_aabbs: StorageBuffer<Vec<MeshletAabb>>,
     /// Per-instance material ID.
     pub instance_material_ids: StorageBuffer<Vec<u32>>,
+    /// Per-instance raster bin (0: opaque, see `raster_bins.rs`).
+    pub instance_raster_bins: StorageBuffer<Vec<u32>>,
     /// Per-instance [`StandInGroup`](crate::StandInGroup) (0 for none), resolved per pixel for views
     /// with [`RequestStandInGroups`](crate::RequestStandInGroups).
     pub instance_stand_in_groups: StorageBuffer<Vec<u32>>,
@@ -82,6 +87,11 @@ impl InstanceManager {
             instance_material_ids: {
                 let mut buffer = StorageBuffer::default();
                 buffer.set_label(Some("meshlet_instance_material_ids"));
+                buffer
+            },
+            instance_raster_bins: {
+                let mut buffer = StorageBuffer::default();
+                buffer.set_label(Some("meshlet_instance_raster_bins"));
                 buffer
             },
             instance_stand_in_groups: {
@@ -175,6 +185,7 @@ impl InstanceManager {
         self.instance_uniforms.get_mut().push(mesh_uniform);
         self.instance_aabbs.get_mut().push(aabb);
         self.instance_material_ids.get_mut().push(0);
+        self.instance_raster_bins.get_mut().push(0);
         self.instance_stand_in_groups
             .get_mut()
             .push(StandInGroup::gpu_value(stand_in_group));
@@ -198,7 +209,11 @@ impl InstanceManager {
     /// Records the cull mode of a material's specialized pipeline, so the meshlet raster passes
     /// keep the faces the standard path keeps. Called every frame by the material prepare systems,
     /// before [`queue_material_meshlet_meshes`]; [`Self::reset`] forgets it.
-    pub fn set_material_cull_mode(&mut self, material_asset_id: UntypedAssetId, cull_mode: Option<Face>) {
+    pub fn set_material_cull_mode(
+        &mut self,
+        material_asset_id: UntypedAssetId,
+        cull_mode: Option<Face>,
+    ) {
         let flags = match cull_mode {
             None => MeshFlags::MESHLET_TWO_SIDED,
             Some(Face::Front) => MeshFlags::MESHLET_CULL_FRONT,
@@ -224,6 +239,7 @@ impl InstanceManager {
         self.instance_uniforms.get_mut().clear();
         self.instance_aabbs.get_mut().clear();
         self.instance_material_ids.get_mut().clear();
+        self.instance_raster_bins.get_mut().clear();
         self.instance_stand_in_groups.get_mut().clear();
         self.instance_bvh_root_nodes.get_mut().clear();
         self.instance_world_boxes.clear();
@@ -336,6 +352,23 @@ pub fn extract_meshlet_mesh_entities(
     }
 }
 
+/// The raster bin of an instance whose material has a masked bin (`None` while it is not ready),
+/// and its visibility: no meshlet shadow, and no render layer while the bin is not ready.
+fn masked_instance_state(
+    bin: Option<u32>,
+    layers: &mut RenderLayers,
+    not_shadow_caster: &mut bool,
+) -> u32 {
+    *not_shadow_caster = true;
+    match bin {
+        Some(bin) => bin,
+        None => {
+            *layers = RenderLayers::none();
+            0
+        }
+    }
+}
+
 /// For each entity in the scene, record what material ID its material was assigned in the `prepare_material_meshlet_meshes` systems,
 /// and note that the material is used by at least one entity in the scene.
 ///
@@ -348,13 +381,23 @@ pub fn queue_material_meshlet_meshes(
     mut instance_manager: ResMut<InstanceManager>,
     render_material_instances: Res<RenderMaterialInstances>,
     render_material_bindings: Res<RenderMaterialBindings>,
+    raster_bins: Res<MeshletRasterBins>,
 ) {
     let instance_manager = instance_manager.deref_mut();
 
-    for (i, (instance, _, _)) in instance_manager.instances.iter().enumerate() {
+    for (i, (instance, layers, not_shadow_caster)) in
+        instance_manager.instances.iter_mut().enumerate()
+    {
         let Some(material_instance) = render_material_instances.instances.get(instance) else {
             continue;
         };
+        // Masked materials rasterize through their bin (`raster_bins.rs`), in the main view only
+        // for now: they cast no meshlet shadow. One whose bin is not ready is not drawn at all
+        // (no render layer), rather than drawn without its mask.
+        if let Some(bin) = raster_bins.material_bins.get(&material_instance.asset_id) {
+            let raster_bin = masked_instance_state(*bin, layers, not_shadow_caster);
+            instance_manager.instance_raster_bins.get_mut()[i] = raster_bin;
+        }
         let uniform = &mut instance_manager.instance_uniforms.get_mut()[i];
         if let Some(binding) = render_material_bindings.get(&material_instance.asset_id) {
             uniform.material_and_lightmap_bind_group_slot =
@@ -378,5 +421,51 @@ pub fn queue_material_meshlet_meshes(
                 .insert(*material_id);
             instance_manager.instance_material_ids.get_mut()[i] = *material_id;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meshlet::resource_manager::instance_visibility_words;
+
+    fn visible(words: &[u32], index: usize) -> bool {
+        words[index / 32] & (1 << (index % 32)) == 0
+    }
+
+    #[test]
+    fn a_masked_instance_draws_in_the_camera_but_casts_no_meshlet_shadow() {
+        let mut layers = RenderLayers::default();
+        let mut not_shadow_caster = false;
+        assert_eq!(
+            masked_instance_state(Some(2), &mut layers, &mut not_shadow_caster),
+            2
+        );
+        let instances = [(
+            MainEntity::from(Entity::PLACEHOLDER),
+            layers,
+            not_shadow_caster,
+        )];
+        let camera = instance_visibility_words(&instances, &RenderLayers::default(), false);
+        let shadow = instance_visibility_words(&instances, &RenderLayers::default(), true);
+        assert!(visible(&camera, 0));
+        assert!(!visible(&shadow, 0));
+    }
+
+    #[test]
+    fn a_masked_instance_whose_bin_is_not_ready_is_not_drawn() {
+        let mut layers = RenderLayers::default();
+        let mut not_shadow_caster = false;
+        assert_eq!(
+            masked_instance_state(None, &mut layers, &mut not_shadow_caster),
+            0
+        );
+        let instances = [(
+            MainEntity::from(Entity::PLACEHOLDER),
+            layers,
+            not_shadow_caster,
+        )];
+        let camera = instance_visibility_words(&instances, &RenderLayers::default(), false);
+        assert!(!visible(&camera, 0), "drawn without its mask");
     }
 }

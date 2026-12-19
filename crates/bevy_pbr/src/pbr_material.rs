@@ -1471,6 +1471,13 @@ impl Material for StandardMaterial {
         Self::deferred_fragment_shader()
     }
 
+    #[cfg(feature = "meshlet")]
+    fn meshlet_mesh_mask_shader() -> ShaderRef {
+        shader_ref(bevy_asset::embedded_path!(
+            "meshlet/standard_material_mask.wesl"
+        ))
+    }
+
     fn specialize(
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
