@@ -382,7 +382,7 @@ fn add_depth_prepass_for_virtual_shadows(
     // A tracing map is projected into a screen-space mask from the prepass depth and normals.
     let traces = lights
         .iter()
-        .any(|map| matches!(map.filter, VirtualShadowFilter::RayTraced { .. }));
+        .any(|map| !matches!(map.filter, VirtualShadowFilter::Hard));
     for (camera, depth, normal) in &cameras {
         if !depth {
             info_once!(
@@ -459,7 +459,7 @@ fn extract_virtual_shadow_views(
                 let settings = settings.sanitized();
                 // The lighting reads a projected mask when the map traces and the camera has the
                 // prepass normals, without multisampling.
-                let traces = matches!(settings.filter, VirtualShadowFilter::RayTraced { .. });
+                let traces = !matches!(settings.filter, VirtualShadowFilter::Hard);
                 let single_sample = msaa.is_none_or(|msaa| msaa.samples() == 1);
                 let projected = traces && normal_prepass && single_sample;
                 entity.insert(ViewVirtualShadowMap {
@@ -1015,6 +1015,8 @@ fn prepare_virtual_shadow_maps(
         let (rays, samples) = match settings.filter {
             VirtualShadowFilter::Hard => (0, 0),
             VirtualShadowFilter::RayTraced { rays, samples } => (rays, samples),
+            // No rays and some samples: percentage-closer soft shadows (`sample.wesl`).
+            VirtualShadowFilter::Soft { samples } => (0, samples.max(1)),
         };
         state.gpu.uniform.set(VirtualShadowUniform {
             light_from_world: view.light_from_world,

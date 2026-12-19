@@ -158,6 +158,15 @@ impl Default for VirtualShadowMap {
 pub enum VirtualShadowFilter {
     /// One bilinear 2×2 depth comparison: hard shadows.
     Hard,
+    /// Stochastic percentage-closer soft shadows (Unreal's SPCSS, its directional method below
+    /// High): a blocker search around the receiver, then `samples` depth comparisons over a
+    /// penumbra as wide as the light's disk seen from the receiver over the blockers' distance.
+    /// Softer the farther the occluder, much cheaper than [`Self::RayTraced`]; noisy per frame, a
+    /// temporal anti-aliasing pass resolves it.
+    Soft {
+        /// Depth comparisons per pixel (the blocker search takes half as many).
+        samples: u32,
+    },
     /// Shadow map ray tracing (Unreal's SMRT): `rays` short rays from the receiver towards random
     /// points on the light's disk, `samples` steps each. Penumbras widen with the distance to the
     /// occluder. Noisy per frame; a temporal anti-aliasing pass resolves it.

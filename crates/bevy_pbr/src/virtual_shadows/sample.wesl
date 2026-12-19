@@ -130,6 +130,93 @@ fn ray_traced_visibility(
     return f32(lit) / f32(max(rays, 1u));
 }
 
+/// The light-space height of the occluder above light-space position `xy`: the stored depth of the
+/// finest level at or above `level_index` whose page there is mapped, back in light space. A cleared
+/// texel lies at the bottom of its level's range; no mapped level gives -inf (nothing above).
+fn occluder_height(level_index: u32, xy: vec2<f32>) -> f32 {
+    let vsm = &view_bindings::virtual_shadow;
+    for (var i = level_index; i < (*vsm).level_count; i += 1u) {
+        let level = (*vsm).levels[i];
+        let texel = vec2<i32>(floor((xy - level.origin) / level.texel_size));
+        let entry = texel_entry(i, level, texel);
+        if (entry & ENTRY_MAPPED) == 0u { continue; }
+        let depth = texel_depth(entry, texel);
+        return level.depth_anchor + (depth - 0.5) * 2.0 * level.depth_half_range;
+    }
+    return -1e30;
+}
+
+/// The finest level from `level_index` up whose texels are at least an eighth of `reach`: samples
+/// far from the receiver read coarser levels (as the ray probes do).
+fn level_for_reach(level_index: u32, reach: f32) -> u32 {
+    let vsm = &view_bindings::virtual_shadow;
+    var level = level_index;
+    while level + 1u < (*vsm).level_count && (*vsm).levels[level].texel_size * 8.0 < reach {
+        level += 1u;
+    }
+    return level;
+}
+
+/// Point `k` of `n` of a Vogel disk of radius 1, rotated by `angle`.
+fn vogel_disk(k: u32, n: u32, angle: f32) -> vec2<f32> {
+    let r = sqrt((f32(k) + 0.5) / f32(n));
+    let a = f32(k) * 2.39996323 + angle;
+    return r * vec2(cos(a), sin(a));
+}
+
+/// Stochastic percentage-closer soft shadows (Unreal's SPCSS) from light-space receiver position
+/// `receiver`, read at `level_index` and coarser: a blocker search over the largest penumbra (the
+/// light's disk seen over the ray length) finds the occluders' mean height above the receiver; the
+/// penumbra is the disk seen over that height (at least a texel); `filter_samples` depth comparisons
+/// over it give the visibility. The receiver's plane rises by its slope over each offset. Noise per
+/// pixel and frame; the temporal anti-aliasing resolves it.
+fn soft_visibility(
+    level_index: u32,
+    receiver: vec3<f32>,
+    light_normal: vec3<f32>,
+    frag_coord_xy: vec2<f32>,
+) -> f32 {
+    let vsm = &view_bindings::virtual_shadow;
+    let samples = max((*vsm).filter_samples, 1u);
+    let tan_radius = (*vsm).tan_source_radius;
+    let search = tan_radius * (*vsm).ray_length;
+    let slope = min(length(light_normal.xy) / max(abs(light_normal.z), 1e-3), 8.0);
+    let noise = interleaved_gradient_noise(frag_coord_xy, (*vsm).frame);
+    let angle = PI_2 * noise;
+    // The occluders above the receiver's plane, within the largest penumbra.
+    let search_samples = max(samples / 2u, 2u) + 1u;
+    var blockers = 0u;
+    var height = 0.0;
+    for (var k = 0u; k < search_samples; k += 1u) {
+        // The first sample is the receiver's own texel: a small occluder right above it (grass)
+        // casts a small shadow that sparse samples over the whole disk would miss.
+        let offset = select(vogel_disk(max(k, 1u) - 1u, search_samples - 1u, angle) * search, vec2(0.0), k == 0u);
+        let reach = length(offset);
+        let above = occluder_height(level_for_reach(level_index, reach), receiver.xy + offset)
+            - (receiver.z + slope * reach);
+        if above > 0.0 {
+            blockers += 1u;
+            height += above;
+        }
+    }
+    // Most pixels are fully lit or fully shadowed: no occluder over the largest penumbra, or one
+    // under every search sample. Only the others filter.
+    if blockers == 0u { return 1.0; }
+    if blockers == search_samples { return 0.0; }
+    let texel = (*vsm).levels[level_index].texel_size;
+    let penumbra = clamp(height / f32(blockers) * tan_radius, texel, search);
+    // Percentage-closer filtering over the penumbra, with another rotation of the disk.
+    var lit = 0u;
+    let filter_angle = PI_2 * fract(noise * 7.0 + 0.5);
+    for (var m = 0u; m < samples; m += 1u) {
+        let offset = vogel_disk(m, samples, filter_angle) * penumbra;
+        let reach = length(offset);
+        let occluder = occluder_height(level_for_reach(level_index, reach), receiver.xy + offset);
+        lit += select(0u, 1u, occluder <= receiver.z + slope * reach);
+    }
+    return f32(lit) / f32(samples);
+}
+
 /// The visibility of the light at a world position, 0 (shadowed) to 1 (lit), from the view's virtual
 /// shadow map. Biases are those of the light, scaled to the texel size of the level read.
 fn fetch_virtual_shadow(
@@ -166,6 +253,13 @@ fn fetch_virtual_shadow(
             if (texel_entry(i, level, vec2<i32>(floor(position))) & ENTRY_MAPPED) == 0u { continue; }
             let light_normal = ((*vsm).light_from_world * vec4(surface_normal, 0.0)).xyz;
             return ray_traced_visibility(i, p, light_normal, frag_coord_xy);
+        }
+        @if(!VIRTUAL_SHADOW_MASK)
+        if (*vsm).filter_rays == 0u && (*vsm).filter_samples > 0u
+                && (*vsm).tan_source_radius * (*vsm).ray_length >= 2.0 * level.texel_size {
+            if (texel_entry(i, level, vec2<i32>(floor(position))) & ENTRY_MAPPED) == 0u { continue; }
+            let light_normal = ((*vsm).light_from_world * vec4(surface_normal, 0.0)).xyz;
+            return soft_visibility(i, p, light_normal, frag_coord_xy);
         }
         let receiver = level_depth(level.depth_anchor, level.depth_half_range, p.z);
         let visibility = sample_level_hard(i, level, position, receiver);
