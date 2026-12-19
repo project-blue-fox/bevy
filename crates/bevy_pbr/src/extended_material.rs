@@ -112,6 +112,15 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
+    /// Returns this extension's [`crate::meshlet::MeshletMesh`] mask shader (see
+    /// [`Material::meshlet_mesh_mask_shader`]). Unlike the other meshlet shaders, [`ShaderRef::Default`]
+    /// does not fall back to the base's: the extension may change the alpha, so without its own mask
+    /// shader the extended material has none.
+    #[cfg(feature = "meshlet")]
+    fn meshlet_mesh_mask_shader() -> ShaderRef {
+        ShaderRef::Default
+    }
+
     /// Customizes the default [`RenderPipelineDescriptor`] for a specific entity using the entity's
     /// [`MaterialPipelineKey`] and [`MeshVertexBufferLayoutRef`] as input.
     /// Specialization for the base material is applied before this function is called.
@@ -320,6 +329,11 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
             ShaderRef::Default => B::meshlet_mesh_deferred_fragment_shader(),
             specified => specified,
         }
+    }
+
+    #[cfg(feature = "meshlet")]
+    fn meshlet_mesh_mask_shader() -> ShaderRef {
+        E::meshlet_mesh_mask_shader()
     }
 
     fn specialize(

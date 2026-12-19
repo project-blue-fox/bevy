@@ -106,6 +106,13 @@ fn alpha_discard(material_flags: u32, alpha_cutoff: f32, output_color: vec4<f32>
     }
 
     else {
+        // Meshlets: the masked raster bin tested the mask already, every fragment shaded here is
+        // covered (the material pass's analytic derivatives may sample a slightly different alpha,
+        // a discard here would punch holes).
+        @if(MESHLET_MESH_MATERIAL_PASS)
+        if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK {
+            color.a = 1.0;
+        }
         // NOTE: `MAY_DISCARD` is only defined in the alpha to coverage case if MSAA
         // was off. This special situation causes alpha to coverage to fall back to
         // alpha mask.

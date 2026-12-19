@@ -101,6 +101,8 @@ pub mod prelude {
 use crate::gpu::GpuClusteringPlugin;
 use crate::{deferred::DeferredPbrLightingPlugin, gpu::extract_clusters_for_gpu_clustering};
 use bevy_app::prelude::*;
+#[cfg(feature = "meshlet")]
+use bevy_asset::embedded_asset;
 use bevy_asset::{AssetApp, AssetPath, Assets, Handle, RenderAssetUsages};
 use bevy_core_pipeline::mip_generation::experimental::depth::early_downsample_depth;
 use bevy_core_pipeline::schedule::{Core3d, Core3dSystems};
@@ -206,6 +208,10 @@ impl Plugin for PbrPlugin {
         load_shader_library!(app, "render/pbr_prepass.wesl");
         load_shader_library!(app, "render/parallax_mapping.wesl");
         load_shader_library!(app, "render/view_transformations.wesl");
+        // `StandardMaterial`'s mask shader for the meshlet raster bins: registered with the material,
+        // which loads it at once, not with `MeshletPlugin`, which may be added later.
+        #[cfg(feature = "meshlet")]
+        embedded_asset!(app, "meshlet/standard_material_mask.wesl");
 
         app.register_asset_reflect::<StandardMaterial>()
             .init_resource::<DefaultOpaqueRendererMethod>()

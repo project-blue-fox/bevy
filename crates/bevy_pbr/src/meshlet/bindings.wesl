@@ -82,6 +82,47 @@ struct InstancedOffset {
     offset: u32,
 }
 
+/// A raster bin (Nanite's programmable raster bins): the clusters of the instances whose material
+/// has a mask shader and one bind group. Bin 0 is the opaque path and does not use its entry; the
+/// masked bins' clusters are counted by the cluster cull, given a range of `meshlet_raster_clusters`
+/// by `reserve_raster_bins` and written there by `scatter_raster_bins` (`raster_bins.wesl`).
+struct MeshletRasterBin {
+    /// Clusters of the bin culled in this pass so far (cluster cull), reset by the reserve.
+    count: atomic<u32>,
+    /// First slot of the bin's range in this pass, counted from the back of `meshlet_raster_clusters`.
+    offset: u32,
+    /// Next slot the scatter writes.
+    cursor: atomic<u32>,
+    _padding: u32,
+}
+
+/// The raster bins of a view: the masked clusters of a pass first go to `meshlet_masked_staging`
+/// (`staging_count`), then to their bins.
+struct MeshletRasterBins {
+    staging_count: atomic<u32>,
+    /// Masked clusters of this pass, written by the reserve; the scatter's thread count and what
+    /// `fill_counts` adds to the hardware raster's running total.
+    masked_total: u32,
+    _padding: vec2<u32>,
+    bins: array<MeshletRasterBin>,
+}
+
+/// [`MeshletRasterBin`] for the passes that only read it.
+struct MeshletRasterBinRead {
+    count: u32,
+    offset: u32,
+    cursor: u32,
+    _padding: u32,
+}
+
+/// [`MeshletRasterBins`] for the passes that only read it.
+struct MeshletRasterBinsRead {
+    staging_count: u32,
+    masked_total: u32,
+    _padding: vec2<u32>,
+    bins: array<MeshletRasterBinRead>,
+}
+
 const CENTIMETERS_PER_METER = 100.0;
 
 /// Edge length in pixels of the screen tiles the material passes draw, see `material_tiles.wesl`.
@@ -124,17 +165,17 @@ var<immediate> constants: Constants;
 
 // Capacity statistics of the culling queues, see `MeshletCapacity` (the last binding of each culling pass).
 @if(MESHLET_INSTANCE_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
 @if(MESHLET_INSTANCE_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
 @if(MESHLET_BVH_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
 @if(MESHLET_BVH_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
 @if(MESHLET_CLUSTER_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
 @if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(11) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 8>;
+@group(0) @binding(11) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 9>;
 
 // Indices into `meshlet_capacity_stats` (keep in step with `MeshletCapacity::from_stats`).
 const CAPACITY_REFUSED_WRITES = 0u;
@@ -145,6 +186,7 @@ const CAPACITY_CLUSTER_CULL_FRONT = 4u;
 const CAPACITY_CLUSTER_CULL_BACK = 5u;
 const CAPACITY_RASTER_FRONT = 6u;
 const CAPACITY_RASTER_BACK = 7u;
+const CAPACITY_MASKED_STAGING = 8u;
 
 // Whether a queue write at a slot fits: `needed` slots of the queue in use from `stat`'s end. A write
 // that does not fit is counted and must be skipped; Bevy's shaders run without bounds checks, so it
@@ -196,7 +238,7 @@ var<immediate> constants: Constants;
 }
 
 @if(MESHLET_CLUSTER_CULLING_PASS)
-struct Constants { rightmost_slot: u32 }
+struct Constants { rightmost_slot: u32, masked_staging_slots: u32 }
 @if(MESHLET_CLUSTER_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -230,6 +272,20 @@ var<immediate> constants: Constants;
 @if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
 @group(0) @binding(10) var<storage, read> meshlet_meshlet_cull_queue: array<InstancedOffset>;
 
+// Raster bins (after the capacity statistics): the per-instance bin, the view's bins and the masked
+// clusters waiting for their bin. A view without masked bins binds its own zeroed bins and an empty
+// staging queue (`masked_staging_slots` 0); its instances are all in bin 0.
+@if(MESHLET_CLUSTER_CULLING_PASS && MESHLET_FIRST_CULLING_PASS) {
+@group(0) @binding(14) var<storage, read> meshlet_instance_raster_bins: array<u32>;
+@group(0) @binding(15) var<storage, read_write> meshlet_raster_bins: MeshletRasterBins;
+@group(0) @binding(16) var<storage, read_write> meshlet_masked_staging: array<InstancedOffset>;
+}
+@if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS) {
+@group(0) @binding(12) var<storage, read> meshlet_instance_raster_bins: array<u32>;
+@group(0) @binding(13) var<storage, read_write> meshlet_raster_bins: MeshletRasterBins;
+@group(0) @binding(14) var<storage, read_write> meshlet_masked_staging: array<InstancedOffset>;
+}
+
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS) {
 @group(0) @binding(0) var<storage, read> meshlet_raster_clusters: array<InstancedOffset>; // Per cluster
 @group(0) @binding(1) var<storage, read> meshlets: array<Meshlet>; // Per meshlet
@@ -245,6 +301,12 @@ var<immediate> constants: Constants;
 @group(0) @binding(7) var meshlet_visibility_buffer: texture_storage_2d<r32uint, atomic>;
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS)
 @group(0) @binding(8) var<uniform> view: View;
+// The masked hardware raster (a bin's pipeline, `MESHLET_MASKED_RASTER`) also reads UV0 and its bin's
+// range of `meshlet_raster_clusters`.
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER) {
+@group(0) @binding(9) var<storage, read> meshlet_vertex_uvs: array<vec2<f32>>; // Many per meshlet
+@group(0) @binding(10) var<storage, read> meshlet_raster_bins: MeshletRasterBinsRead;
+}
 
 // TODO: Load only twice, instead of 3x in cases where you load 3 indices per thread?
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS)
@@ -252,6 +314,11 @@ fn get_meshlet_vertex_id(index_id: u32) -> u32 {
     let packed_index = meshlet_indices[index_id / 4u];
     let bit_offset = (index_id % 4u) * 8u;
     return extractBits(packed_index, bit_offset, 8u);
+}
+
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER)
+fn get_meshlet_vertex_uv(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec2<f32> {
+    return meshlet_vertex_uvs[(*meshlet).start_vertex_attribute_id + vertex_id];
 }
 
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS)

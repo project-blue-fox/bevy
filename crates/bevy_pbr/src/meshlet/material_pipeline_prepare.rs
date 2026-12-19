@@ -1,6 +1,6 @@
 use super::{
     instance_manager::InstanceManager, pipelines::MeshletPipelines,
-    resource_manager::ResourceManager,
+    raster_bins::meshlet_material_alpha_drawn, resource_manager::ResourceManager,
 };
 use crate::*;
 use bevy_camera::{Camera3d, Projection};
@@ -181,8 +181,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             };
 
             if material.properties.render_method != OpaqueRendererMethod::Forward
-                || material.properties.alpha_mode != AlphaMode::Opaque
-                || material.properties.reads_view_transmission_texture
+                || !meshlet_material_alpha_drawn(&material.properties)
             {
                 continue;
             }
@@ -359,9 +358,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 continue;
             };
 
-            if material.properties.alpha_mode != AlphaMode::Opaque
-                || material.properties.reads_view_transmission_texture
-            {
+            if !meshlet_material_alpha_drawn(&material.properties) {
                 continue;
             }
 
@@ -493,7 +490,9 @@ pub fn prepare_material_meshlet_meshes_prepass(
 }
 
 // Meshlet materials don't use a traditional vertex buffer, but the material specialization requires one.
-fn fake_vertex_buffer_layout(layouts: &mut MeshVertexBufferLayouts) -> MeshVertexBufferLayoutRef {
+pub(super) fn fake_vertex_buffer_layout(
+    layouts: &mut MeshVertexBufferLayouts,
+) -> MeshVertexBufferLayoutRef {
     layouts.insert(MeshVertexBufferLayout::new(
         vec![
             Mesh::ATTRIBUTE_POSITION.id,

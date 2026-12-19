@@ -1,41 +1,53 @@
 //! Vertex/fragment shader for rasterizing large clusters into a visibility buffer.
+//!
+//! With `MESHLET_MASKED_RASTER` the vertex shader draws one masked raster bin (its range of
+//! `meshlet_raster_clusters`, see `raster_bins.wesl`) and passes UV0 on; the bin's fragment shader
+//! is the material's mask shader (`Material::meshlet_mesh_mask_shader`), which tests the alpha
+//! before it writes the visibility buffer.
 
 import package::{
-    meshlet::bindings::{
-        meshlet_cluster_meshlet_ids,
-        meshlets,
-        meshlet_cluster_instance_ids,
-        meshlet_instance_uniforms,
-        meshlet_raster_clusters,
-        meshlet_previous_raster_counts,
-        meshlet_visibility_buffer,
-        view,
-        get_meshlet_triangle_count,
-        get_meshlet_vertex_id,
-        get_meshlet_vertex_position,
+    meshlet::{
+        bindings::{
+            meshlets,
+            meshlet_instance_uniforms,
+            meshlet_raster_clusters,
+            meshlet_previous_raster_counts,
+            view,
+            get_meshlet_triangle_count,
+            get_meshlet_vertex_id,
+            get_meshlet_vertex_position,
+        },
+        hardware_raster_io::{VertexOutput, keeps_face, write_visibility},
     },
     render::{
         mesh_functions::mesh_position_local_to_world,
         mesh_types::{MESH_FLAGS_MESHLET_CULL_FRONT_BIT, MESH_FLAGS_MESHLET_TWO_SIDED_BIT},
     },
 };
+@if(MESHLET_MASKED_RASTER)
+import package::meshlet::bindings::{meshlet_raster_bins, get_meshlet_vertex_uv};
 import bevy_render::maths::affine3_to_square;
-var<immediate> meshlet_raster_cluster_rightmost_slot: u32;
 
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
-    @location(0) @interpolate(flat) packed_ids: u32,
-    // The instance's `MESH_FLAGS_MESHLET_*` face bits: which faces `fragment` drops.
-    @location(1) @interpolate(flat) face_flags: u32,
-}
+@if(MESHLET_MASKED_RASTER)
+struct MaskedRasterImmediates { rightmost_slot: u32, raster_bin: u32 }
+@if(MESHLET_MASKED_RASTER)
+var<immediate> masked_raster: MaskedRasterImmediates;
+@if(!MESHLET_MASKED_RASTER)
+var<immediate> meshlet_raster_cluster_rightmost_slot: u32;
 
 @vertex
 fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    @if(MESHLET_MASKED_RASTER)
+    let rightmost_slot = masked_raster.rightmost_slot;
+    @if(MESHLET_MASKED_RASTER)
+    let cluster_in_draw = meshlet_raster_bins.bins[masked_raster.raster_bin].offset + instance_index;
+    @if(!MESHLET_MASKED_RASTER)
+    let rightmost_slot = meshlet_raster_cluster_rightmost_slot;
+    @if(!MESHLET_MASKED_RASTER)
     let cluster_in_draw = meshlet_previous_raster_counts[1] + instance_index;
     // Clusters past the buffer's capacity were not written (`queue_write_fits`).
-    if cluster_in_draw > meshlet_raster_cluster_rightmost_slot { return dummy_vertex(); }
-    let cluster_id = meshlet_raster_cluster_rightmost_slot - cluster_in_draw;
+    if cluster_in_draw > rightmost_slot { return dummy_vertex(); }
+    let cluster_id = rightmost_slot - cluster_in_draw;
     let instanced_offset = meshlet_raster_clusters[cluster_id];
     var meshlet = meshlets[instanced_offset.offset];
 
@@ -52,51 +64,37 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     let clip_position = view.clip_from_world * vec4(world_position.xyz, 1.0);
 
     let face_flags = instance_uniform.flags & (MESH_FLAGS_MESHLET_TWO_SIDED_BIT | MESH_FLAGS_MESHLET_CULL_FRONT_BIT);
+    var out: VertexOutput;
+    out.position = clip_position;
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
-    return VertexOutput(
-        clip_position,
-        (cluster_id << 7u) | triangle_id,
-        face_flags,
-    );
-    @else
-    return VertexOutput(
-        clip_position,
-        face_flags,
-    );
+    out.packed_ids = (cluster_id << 7u) | triangle_id;
+    out.face_flags = face_flags;
+    @if(MESHLET_MASKED_RASTER)
+    out.uv = get_meshlet_vertex_uv(&meshlet, vertex_id);
+    @if(MESHLET_MASKED_RASTER)
+    out.material_slot = instance_uniform.material_and_lightmap_bind_group_slot & 0xffffu;
+    return out;
 }
 
 @fragment
 fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) {
-    // Face culling as the material's pipeline would cull on the standard path (the pipeline
-    // itself culls nothing: one draw holds clusters of every material). Back faces are dropped,
-    // front faces for `Face::Front` materials, none for two-sided ones.
-    if (vertex_output.face_flags & MESH_FLAGS_MESHLET_TWO_SIDED_BIT) == 0u
-        && is_front == ((vertex_output.face_flags & MESH_FLAGS_MESHLET_CULL_FRONT_BIT) != 0u) {
+    if !keeps_face(vertex_output.face_flags, is_front) {
         return;
     }
-    // Unclipped (directional shadow) views also rasterize beyond the far plane: a negative depth
-    // would win `textureAtomicMax` as a huge u32, so it is clamped to 0 (empty), as the depth
-    // attachment would clamp it. Depths above 1 (in front of the near plane) stay and sort right.
-    let depth = bitcast<u32>(max(vertex_output.position.z, 0.0));
-    @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
-    let visibility = (u64(depth) << 32u) | u64(vertex_output.packed_ids);
-    @else
-    let visibility = depth;
-    textureAtomicMax(meshlet_visibility_buffer, vec2<u32>(vertex_output.position.xy), visibility);
+    write_visibility(vertex_output);
 }
 
 fn dummy_vertex() -> VertexOutput {
+    var out: VertexOutput;
+    out.position = vec4(divide(0.0, 0.0)); // NaN vertex position
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
-    return VertexOutput(
-        vec4(divide(0.0, 0.0)), // NaN vertex position
-        0u,
-        0u,
-    );
-    @else
-    return VertexOutput(
-        vec4(divide(0.0, 0.0)),
-        0u,
-    );
+    out.packed_ids = 0u;
+    out.face_flags = 0u;
+    @if(MESHLET_MASKED_RASTER)
+    out.uv = vec2(0.0);
+    @if(MESHLET_MASKED_RASTER)
+    out.material_slot = 0u;
+    return out;
 }
 
 /// Naga doesn't allow divide by zero literals, but this lets us work around it
