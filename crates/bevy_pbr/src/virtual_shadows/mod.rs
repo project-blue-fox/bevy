@@ -1230,28 +1230,29 @@ pub fn virtual_shadow_page_management(
         scatter_pool,
         [pool_groups, 1, 1],
     ));
-    let mut pass: Option<(&'static str, ComputePass)> = None;
-    for (label, pipeline, groups) in steps {
-        let pass_label = if timers.is_some() {
-            label
+    // Runs of steps with one label share a pass; without timers, all of them do.
+    let runs: Vec<&[(&'static str, &ComputePipeline, [u32; 3])]> = if timers.is_some() {
+        steps.chunk_by(|a, b| a.0 == b.0).collect()
+    } else {
+        vec![&steps[..]]
+    };
+    for run in runs {
+        let label = if timers.is_some() {
+            run[0].0
         } else {
             "virtual_shadow_page_management"
         };
-        if pass.as_ref().is_none_or(|(open, _)| *open != pass_label) {
-            pass = None;
-            let mut new_pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some(pass_label),
-                timestamp_writes: timed_compute_pass(timers, pass_label),
-            });
-            new_pass.set_bind_group(0, &bind_groups.management, &[]);
-            new_pass.set_bind_group(1, &bind_groups.mark, &[view_offset.offset]);
-            pass = Some((pass_label, new_pass));
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: timed_compute_pass(timers, label),
+        });
+        pass.set_bind_group(0, &bind_groups.management, &[]);
+        pass.set_bind_group(1, &bind_groups.mark, &[view_offset.offset]);
+        for (_, pipeline, groups) in run {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
         }
-        let (_, pass) = pass.as_mut().unwrap();
-        pass.set_pipeline(pipeline);
-        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
     }
-    drop(pass);
     // The indirect arguments `prefix` wrote, into a buffer that no bind group writes.
     encoder.copy_buffer_to_buffer(&gpu.alloc, ALLOC_DISPATCH_OFFSET, &gpu.indirect, 0, 12);
     {
