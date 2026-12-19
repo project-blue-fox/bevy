@@ -158,8 +158,10 @@ fn fetch_virtual_shadow(
             + shadow_depth_bias * direction_to_light;
         let p = ((*vsm).light_from_world * vec4(frag_position.xyz + offset, 1.0)).xyz;
         let position = (p.xy - level.origin) / level.texel_size;
+        // A penumbra narrower than the level's texels needs no rays (far receivers read coarse levels).
         @if(!VIRTUAL_SHADOW_MASK)
-        if (*vsm).filter_rays > 0u {
+        if (*vsm).filter_rays > 0u
+                && (*vsm).tan_source_radius * (*vsm).ray_length >= 2.0 * level.texel_size {
             // The receiver's own page decides the level; the rays fall back per probe.
             if (texel_entry(i, level, vec2<i32>(floor(position))) & ENTRY_MAPPED) == 0u { continue; }
             let light_normal = ((*vsm).light_from_world * vec4(surface_normal, 0.0)).xyz;

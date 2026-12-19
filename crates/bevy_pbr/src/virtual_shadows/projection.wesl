@@ -30,6 +30,11 @@ fn project(@builtin(global_invocation_id) id: vec3<u32>) {
         let world = clip.xyz / clip.w;
         // The normal prepass stores the world normal in 0..1.
         let normal = normalize(textureLoad(normals, pixel, 0).xyz * 2.0 - 1.0);
+        // A surface facing away from the sun gets no direct light: nothing to trace.
+        if dot(normal, virtual_shadow.direction_to_light) <= 0.0 {
+            textureStore(mask, pixel, vec4(0.0));
+            return;
+        }
         lit = fetch_virtual_shadow(
             vec4(world, 1.0),
             normal,
