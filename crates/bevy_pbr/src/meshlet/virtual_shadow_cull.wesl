@@ -129,50 +129,187 @@ fn rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
     return false;
 }
 
+/// Cells per side of the grid `render_rects` searches (bounds span at most 16 cells of a render mask
+/// mip, plus one for alignment).
+const RECT_GRID: u32 = 17u;
+
+/// Up to two rectangles of region-relative pages (`min.xy`, `max.xy` inclusive; `max < min`: none).
+struct RenderRects {
+    a: vec4<u32>,
+    b: vec4<u32>,
+}
+
+/// The box (cells: `x0, y0, x1, y1`) of the set cells of rows `r0..=r1`, `max < min` without any.
+fn rows_box(rows: ptr<function, array<u32, RECT_GRID>>, r0: u32, r1: u32) -> vec4<u32> {
+    var mask = 0u;
+    var y0 = 0xffffffffu;
+    var y1 = 0u;
+    for (var y = r0; y <= r1; y += 1u) {
+        let row = (*rows)[y];
+        if row != 0u {
+            mask |= row;
+            y0 = min(y0, y);
+            y1 = max(y1, y);
+        }
+    }
+    if mask == 0u {
+        return vec4(1u, 1u, 0u, 0u);
+    }
+    return vec4(firstTrailingBit(mask), y0, firstLeadingBit(mask), y1);
+}
+
+fn box_area(box: vec4<u32>) -> u32 {
+    if any(box.zw < box.xy) {
+        return 0u;
+    }
+    let size = box.zw - box.xy + 1u;
+    return size.x * size.y;
+}
+
+/// The split of the set cells of `rows` (`height` rows) along a row with the least total area: the
+/// two boxes in `out`, the area returned (`u32::MAX` without a split).
+fn best_split(
+    rows: ptr<function, array<u32, RECT_GRID>>,
+    height: u32,
+    out: ptr<function, RenderRects>,
+) -> u32 {
+    var best = 0xffffffffu;
+    for (var k = 1u; k < height; k += 1u) {
+        let top = rows_box(rows, 0u, k - 1u);
+        let bottom = rows_box(rows, k, height - 1u);
+        let area_top = box_area(top);
+        let area_bottom = box_area(bottom);
+        if area_top == 0u || area_bottom == 0u {
+            continue;
+        }
+        if area_top + area_bottom < best {
+            best = area_top + area_bottom;
+            (*out).a = top;
+            (*out).b = bottom;
+        }
+    }
+    return best;
+}
+
+/// Whether a page of `level_index` in the region-relative page rectangle `rect` renders its static
+/// casters this frame (mip 0).
+fn pages_render(level_index: u32, rect: vec4<u32>) -> bool {
+    let n = vsm.pages_per_side;
+    let base = level_index * mask_level_size(n);
+    for (var y = rect.y; y <= rect.w; y += 1u) {
+        for (var x = rect.x; x <= rect.z; x += 1u) {
+            if (render_mask[base + y * n + x] & MASK_STATIC_RENDER) != 0u {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// `rect` shrunk along its edges to the pages that render (`pages_render`).
+fn tighten(level_index: u32, rect: vec4<u32>) -> vec4<u32> {
+    var r = rect;
+    while r.y < r.w && !pages_render(level_index, vec4(r.x, r.y, r.z, r.y)) {
+        r.y += 1u;
+    }
+    while r.w > r.y && !pages_render(level_index, vec4(r.x, r.w, r.z, r.w)) {
+        r.w -= 1u;
+    }
+    while r.x < r.z && !pages_render(level_index, vec4(r.x, r.y, r.x, r.w)) {
+        r.x += 1u;
+    }
+    while r.z > r.x && !pages_render(level_index, vec4(r.z, r.y, r.z, r.w)) {
+        r.z -= 1u;
+    }
+    return r;
+}
+
 /// The pages of `level_index` whose static casters render this frame under the light-space bounds
-/// `bounds` (`light_bounds`): their bounding rectangle (region-relative pages, `min.xy`, `max.xy`
-/// inclusive), found on the coarsest render mask mip where the bounds span at most 8 cells. A large
-/// cluster's draw is clipped to it: without, its triangles rasterize over the level wherever they reach
-/// (a floor of Sponza or a street of the Bistro over millions of texels), although only a few pages
-/// under it render. `max < min` when no page renders.
-fn render_rect(level_index: u32, bounds: vec4<f32>) -> vec4<u32> {
+/// `bounds` (`light_bounds`), for the clip distances of a hardware-rasterized cluster: without, its
+/// triangles rasterize over the level wherever they reach (a floor of Sponza or a street of the Bistro
+/// over millions of texels), although only a few pages under it render. As the standard meshes'
+/// `vsm_footprint_render_rects` in `mesh_preprocess.wesl` (keep the two alike): the set cells on the
+/// coarsest render mask mip where the bounds span at most 16 cells, one bounding box or two boxes along
+/// a row or column when they cover at most half of it (the pages a moving camera renders are strips
+/// along the region's edges), their edges tightened to the pages. `a.zw < a.xy` when no page renders
+/// (the cluster is culled: the coarse mask tests of the BVH let it through).
+fn render_rects(level_index: u32, bounds: vec4<f32>) -> RenderRects {
     let none = vec4(1u, 1u, 0u, 0u);
+    var out = RenderRects(none, none);
     let level = vsm.levels[level_index];
     let page_size = level.texel_size * f32(PAGE_SIZE);
     let first = vec2<i32>(floor(bounds.xy / page_size)) - level.origin_page;
     let last_page = vec2<i32>(floor(bounds.zw / page_size)) - level.origin_page;
     let last = i32(vsm.pages_per_side) - 1;
     if any(last_page < vec2(0)) || any(first > vec2(last)) {
-        return none;
+        return out;
     }
     let lo = vec2<u32>(clamp(first, vec2(0), vec2(last)));
     let hi = vec2<u32>(clamp(last_page, vec2(0), vec2(last)));
     let n = vsm.pages_per_side;
     var mip = 0u;
-    while any(((hi - lo) >> vec2(mip)) > vec2(7u)) {
+    while any(((hi - lo) >> vec2(mip)) > vec2(RECT_GRID - 2u)) {
         mip += 1u;
     }
     let a = lo >> vec2(mip);
     let b = hi >> vec2(mip);
     let size = n >> mip;
     let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
-    var cells_min = vec2(0xffffffffu);
-    var cells_max = vec2(0u);
-    for (var y = a.y; y <= b.y; y += 1u) {
-        for (var x = a.x; x <= b.x; x += 1u) {
-            if (render_mask[base + y * size + x] & MASK_STATIC_RENDER) != 0u {
-                cells_min = min(cells_min, vec2(x, y));
-                cells_max = max(cells_max, vec2(x, y));
+    let grid = b - a + 1u;
+    var rows: array<u32, RECT_GRID>;
+    var cols: array<u32, RECT_GRID>;
+    for (var y = 0u; y < grid.y; y += 1u) {
+        for (var x = 0u; x < grid.x; x += 1u) {
+            if (render_mask[base + (a.y + y) * size + a.x + x] & MASK_STATIC_RENDER) != 0u {
+                rows[y] |= 1u << x;
+                cols[x] |= 1u << y;
             }
         }
     }
-    if any(cells_min > cells_max) {
-        return none;
+    let box = rows_box(&rows, 0u, grid.y - 1u);
+    if any(box.zw < box.xy) {
+        return out;
     }
-    return vec4(max(cells_min << vec2(mip), lo), min(((cells_max + 1u) << vec2(mip)) - 1u, hi));
+    var cells = RenderRects(box, none);
+    var by_rows = RenderRects(none, none);
+    var by_cols = RenderRects(none, none);
+    let area_rows = best_split(&rows, grid.y, &by_rows);
+    let area_cols = best_split(&cols, grid.x, &by_cols);
+    if min(area_rows, area_cols) * 2u <= box_area(box) {
+        if area_rows <= area_cols {
+            cells = by_rows;
+        } else {
+            cells = RenderRects(by_cols.a.yxwz, by_cols.b.yxwz);
+        }
+    }
+    out.a = vec4(
+        max((cells.a.xy + a) << vec2(mip), lo),
+        min(((cells.a.zw + a + 1u) << vec2(mip)) - 1u, hi),
+    );
+    if mip > 0u {
+        out.a = tighten(level_index, out.a);
+    }
+    if all(cells.b.zw >= cells.b.xy) {
+        out.b = vec4(
+            max((cells.b.xy + a) << vec2(mip), lo),
+            min(((cells.b.zw + a + 1u) << vec2(mip)) - 1u, hi),
+        );
+        if mip > 0u {
+            out.b = tighten(level_index, out.b);
+        }
+    }
+    // The mask mips are coarser than pages: a box over a rendered cell may hold no rendered page.
+    if !pages_render(level_index, out.b) {
+        out.b = none;
+    }
+    if !pages_render(level_index, out.a) {
+        out.a = out.b;
+        out.b = none;
+    }
+    return out;
 }
 
-/// A rectangle of `render_rect` in a slot of `raster_rects` (`virtual_shadow_raster.wesl` unpacks it).
+/// A rectangle of `render_rects` in a slot of `raster_rects` (`virtual_shadow_raster.wesl` unpacks it).
 fn pack_rect(rect: vec4<u32>) -> vec2<u32> {
     return vec2(rect.x | (rect.y << 16u), rect.z | (rect.w << 16u));
 }
@@ -327,14 +464,27 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
             return;
         }
     } else {
-        let hw = atomicAdd(&state.hw_draw.instance_count, 1u);
-        if hw > constants.rightmost_slot {
+        // Clipped to the pages it covers: one draw, or two for pages in two strips.
+        let rects = render_rects(level, bounds);
+        if any(rects.a.zw < rects.a.xy) {
+            return;
+        }
+        let split = all(rects.b.zw >= rects.b.xy);
+        let draws = select(1u, 2u, split);
+        let hw = atomicAdd(&state.hw_draw.instance_count, draws);
+        if hw + draws - 1u > constants.rightmost_slot {
             atomicAdd(&state.dropped, 1u);
             return;
         }
         slot = constants.rightmost_slot - hw;
         if hw < arrayLength(&raster_rects) {
-            raster_rects[hw] = pack_rect(render_rect(level, bounds));
+            raster_rects[hw] = pack_rect(rects.a);
+        }
+        if split {
+            raster_clusters[slot - 1u] = entry;
+            if hw + 1u < arrayLength(&raster_rects) {
+                raster_rects[hw + 1u] = pack_rect(rects.b);
+            }
         }
     }
     raster_clusters[slot] = entry;
