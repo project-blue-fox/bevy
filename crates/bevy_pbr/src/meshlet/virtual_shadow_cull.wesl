@@ -21,7 +21,8 @@ const INSTANCE_MASK: u32 = 0x0FFFFFFFu;
 
 struct Dispatch {
     x: atomic<u32>,
-    y: u32,
+    /// Rows past the workgroup limit per dimension, see `dispatch_x`.
+    y: atomic<u32>,
     z: u32,
 }
 
@@ -54,6 +55,8 @@ struct Constants {
     /// 1 when this BVH pass reads queue A (and writes B), 0 for the other way round.
     read_from_a: u32,
     lod_threshold_texels: f32,
+    /// The device's `max_compute_workgroups_per_dimension`: the row width of the 2D dispatches.
+    dispatch_width: u32,
 }
 var<immediate> constants: Constants;
 
@@ -84,16 +87,16 @@ fn cull_begin() {
     for (var i = 0u; i < 2u; i += 1u) {
         atomicStore(&state.bvh_count[i], 0u);
         atomicStore(&state.bvh_dispatch[i].x, 0u);
-        state.bvh_dispatch[i].y = 1u;
+        atomicStore(&state.bvh_dispatch[i].y, 1u);
         state.bvh_dispatch[i].z = 1u;
     }
     atomicStore(&state.cluster_count, 0u);
     atomicStore(&state.dropped, 0u);
     atomicStore(&state.cluster_dispatch.x, 0u);
-    state.cluster_dispatch.y = 1u;
+    atomicStore(&state.cluster_dispatch.y, 1u);
     state.cluster_dispatch.z = 1u;
     atomicStore(&state.sw_dispatch.x, 0u);
-    state.sw_dispatch.y = 1u;
+    atomicStore(&state.sw_dispatch.y, 1u);
     state.sw_dispatch.z = 1u;
     // 128 triangles of 3 vertices per hardware-rasterized cluster.
     state.hw_draw.vertex_count = 128u * 3u;
@@ -348,6 +351,21 @@ fn error_is_imperceptible(simplification_error: f32, world_from_local: mat4x4<f3
     return simplification_error * world_scale < constants.lod_threshold_texels * vsm.levels[level_index].texel_size;
 }
 
+// The indirect dispatches of the chain go 2D past the device's workgroup limit per dimension, as
+// the main chain's (`cull_shared.wesl`, #643): `(min(n, width), ceil(n / width), 1)`.
+fn dispatch_x(workgroups: u32) -> u32 {
+    return min(workgroups, constants.dispatch_width);
+}
+
+fn dispatch_rows(workgroups: u32) -> u32 {
+    return (workgroups + constants.dispatch_width - 1u) / constants.dispatch_width;
+}
+
+/// The 1D index of the calling thread in a dispatch of 128-thread workgroups made as above.
+fn dispatch_index(workgroup_id: vec3<u32>, num_workgroups: vec3<u32>, local_invocation_index: u32) -> u32 {
+    return (workgroup_id.y * num_workgroups.x + workgroup_id.x) * 128u + local_invocation_index;
+}
+
 fn world_from_local(instance_id: u32) -> mat4x4<f32> {
     return affine3_to_square(instance_uniforms[instance_id].world_from_local);
 }
@@ -366,14 +384,21 @@ fn push_bvh_node(write_to_a: bool, value: InstancedOffset) {
     }
     // 16 nodes per workgroup of `cull_bvh`.
     if (id & 15u) == 0u {
-        atomicAdd(&state.bvh_dispatch[slot].x, 1u);
+        // Always both: between BVH passes the CPU clears x and y of the slot this pass writes.
+        let workgroups = (id >> 4u) + 1u;
+        atomicMax(&state.bvh_dispatch[slot].x, dispatch_x(workgroups));
+        atomicMax(&state.bvh_dispatch[slot].y, dispatch_rows(workgroups));
     }
 }
 
 @compute
 @workgroup_size(128, 1, 1)
-fn cull_instances(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    let instance_id = global_invocation_id.x;
+fn cull_instances(
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
+    @builtin(local_invocation_index) local_invocation_index: u32,
+) {
+    let instance_id = dispatch_index(workgroup_id, num_workgroups, local_invocation_index);
     if instance_id >= constants.instance_count { return; }
     // A set bit hides the instance from this view (render layers, `NotShadowCaster`).
     if extractBits(instance_visibility[instance_id >> 5u], instance_id & 31u, 1u) != 0u { return; }
@@ -390,9 +415,14 @@ fn cull_instances(@builtin(global_invocation_id) global_invocation_id: vec3<u32>
 
 @compute
 @workgroup_size(128, 1, 1) // 8 threads per node, 16 nodes per workgroup
-fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    let node = global_invocation_id.x >> 3u;
-    let subnode = global_invocation_id.x & 7u;
+fn cull_bvh(
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
+    @builtin(local_invocation_index) local_invocation_index: u32,
+) {
+    let dispatch_id = dispatch_index(workgroup_id, num_workgroups, local_invocation_index);
+    let node = dispatch_id >> 3u;
+    let subnode = dispatch_id & 7u;
     let read_from_a = constants.read_from_a != 0u;
     let count = atomicLoad(&state.bvh_count[select(1u, 0u, read_from_a)]);
     if node >= count || node > constants.rightmost_slot { return; }
@@ -433,13 +463,21 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     for (var k = 0u; k < child_count; k += 1u) {
         cluster_queue[base + k] = InstancedOffset(entry.instance_id, child_offset + k);
     }
-    atomicMax(&state.cluster_dispatch.x, (end + 127u) >> 7u);
+    let workgroups = (end + 127u) >> 7u;
+    atomicMax(&state.cluster_dispatch.x, dispatch_x(workgroups));
+    if workgroups > constants.dispatch_width {
+        atomicMax(&state.cluster_dispatch.y, dispatch_rows(workgroups));
+    }
 }
 
 @compute
 @workgroup_size(128, 1, 1) // 1 cluster per thread
-fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    let i = global_invocation_id.x;
+fn cull_clusters(
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
+    @builtin(local_invocation_index) local_invocation_index: u32,
+) {
+    let i = dispatch_index(workgroup_id, num_workgroups, local_invocation_index);
     if i >= atomicLoad(&state.cluster_count) || i > constants.rightmost_slot { return; }
     let entry = cluster_queue[i];
     let instance_id = entry.instance_id & INSTANCE_MASK;
@@ -491,7 +529,7 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
     atomicAdd(&state.clusters, 1u);
 }
 
-/// The software raster's dispatch: one workgroup per cluster, in two dimensions past 65535.
+/// The software raster's dispatch: one workgroup per cluster, in two dimensions past the limit.
 @compute
 @workgroup_size(1, 1, 1)
 fn prepare_raster() {
@@ -502,7 +540,6 @@ fn prepare_raster() {
     let hw_kept = min(hw, rightmost + 1u - total);
     atomicStore(&state.hw_draw.instance_count, hw_kept);
     atomicStore(&sw_count, total);
-    let x = min(total, 65535u);
-    atomicStore(&state.sw_dispatch.x, x);
-    state.sw_dispatch.y = select(1u, (total + 65534u) / 65535u, total > 0u);
+    atomicStore(&state.sw_dispatch.x, dispatch_x(total));
+    atomicStore(&state.sw_dispatch.y, max(dispatch_rows(total), 1u));
 }

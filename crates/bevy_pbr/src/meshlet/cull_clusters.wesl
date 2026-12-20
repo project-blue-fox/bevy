@@ -26,6 +26,9 @@ import package::meshlet::bindings::{
 };
 import package::meshlet::cull_shared::{
     ScreenAabb,
+    dispatch_x,
+    dispatch_rows,
+    linear_workgroup,
     project_aabb,
     lod_error_is_imperceptible,
     aabb_in_frustum,
@@ -35,15 +38,21 @@ import bevy_render::maths::affine3_to_square;
 
 @compute
 @workgroup_size(128, 1, 1) // 1 cluster per thread
-fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    if global_invocation_id.x >= meshlet_meshlet_cull_count_read { return; }
+fn cull_clusters(
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
+    @builtin(local_invocation_index) local_invocation_index: u32,
+) {
+    // 2D past the workgroup limit, see cull_shared.wesl
+    let dispatch_id = linear_workgroup(workgroup_id, num_workgroups) * 128u + local_invocation_index;
+    if dispatch_id >= meshlet_meshlet_cull_count_read { return; }
     // A count past the queue's capacity (its writes were refused) reads nothing.
-    if global_invocation_id.x > constants.rightmost_slot { return; }
+    if dispatch_id > constants.rightmost_slot { return; }
 
     @if(MESHLET_FIRST_CULLING_PASS)
-    let meshlet_id = global_invocation_id.x;
+    let meshlet_id = dispatch_id;
     @else
-    let meshlet_id = constants.rightmost_slot - global_invocation_id.x;
+    let meshlet_id = constants.rightmost_slot - dispatch_id;
     let instanced_offset = meshlet_meshlet_cull_queue[meshlet_id];
     let instance_id = instanced_offset.instance_id;
     let cull_data = &meshlet_cull_data[instanced_offset.offset];
@@ -66,7 +75,11 @@ fn cull_clusters(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
             meshlet_meshlet_cull_queue[constants.rightmost_slot - id] = value;
         }
         if ((id & 127u) == 0) {
-            atomicAdd(&meshlet_meshlet_cull_dispatch.x, 1u);
+            let workgroups = (id >> 7u) + 1u;
+            atomicMax(&meshlet_meshlet_cull_dispatch.x, dispatch_x(workgroups, constants.dispatch_width));
+            if workgroups > constants.dispatch_width {
+                atomicMax(&meshlet_meshlet_cull_dispatch.y, dispatch_rows(workgroups, constants.dispatch_width));
+            }
         }
 }
         return;

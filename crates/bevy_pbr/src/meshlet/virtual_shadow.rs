@@ -99,7 +99,8 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(format!("meshlet_virtual_shadow_{entry}").into()),
             layout: vec![cull_layout.clone()],
-            immediate_size: 16,
+            // [instance_count, rightmost_slot, read_from_a, lod_threshold_texels, dispatch_width]
+            immediate_size: 20,
             shader: cull.clone(),
             entry_point: Some(entry.into()),
             ..default()
@@ -471,12 +472,18 @@ pub fn meshlet_virtual_shadow_raster(
         return;
     };
     let rightmost_slot = resource_manager.cull_queue_rightmost_slot();
+    // The row width of the chain's 2D dispatches (irtual_shadow_cull.wesl, #643).
+    let dispatch_width = ctx
+        .render_device()
+        .limits()
+        .max_compute_workgroups_per_dimension;
     let constants = |read_from_a: bool| {
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0u8; 20];
         bytes[0..4].copy_from_slice(&instance_manager.scene_instance_count.to_le_bytes());
         bytes[4..8].copy_from_slice(&rightmost_slot.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::from(read_from_a).to_le_bytes());
         bytes[12..16].copy_from_slice(&LOD_THRESHOLD_TEXELS.to_le_bytes());
+        bytes[16..20].copy_from_slice(&dispatch_width.to_le_bytes());
         bytes
     };
 
@@ -492,7 +499,12 @@ pub fn meshlet_virtual_shadow_raster(
         pass.set_immediates(0, &constants(true));
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(cull_instances);
-        pass.dispatch_workgroups(instance_manager.scene_instance_count.div_ceil(128), 1, 1);
+        let workgroups = instance_manager.scene_instance_count.div_ceil(128);
+        pass.dispatch_workgroups(
+            workgroups.min(dispatch_width),
+            workgroups.div_ceil(dispatch_width),
+            1,
+        );
     }
     for depth in 0..instance_manager.max_bvh_depth {
         let read = (depth % 2) as usize;
@@ -500,7 +512,8 @@ pub fn meshlet_virtual_shadow_raster(
         if depth > 0 {
             // The queue this pass writes was read by the pass before.
             encoder.clear_buffer(&resources.state, BVH_COUNT[write], Some(4));
-            encoder.clear_buffer(&resources.state, BVH_DISPATCH[write], Some(4));
+            // x and y: the 2D dispatch's writers set both (push_bvh_node).
+            encoder.clear_buffer(&resources.state, BVH_DISPATCH[write], Some(8));
         }
         encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {

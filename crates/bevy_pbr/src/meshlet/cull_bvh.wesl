@@ -25,15 +25,22 @@ import package::meshlet::bindings::{
 };
 import package::meshlet::cull_shared::{
     lod_error_is_imperceptible,
+    dispatch_x,
+    dispatch_rows,
+    linear_workgroup,
     aabb_in_frustum,
     should_occlusion_cull_aabb,
 };
 
 @compute
 @workgroup_size(128, 1, 1) // 8 threads per node, 16 nodes per workgroup
-fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    // Calculate the queue ID for this thread
-    let dispatch_id = global_invocation_id.x;
+fn cull_bvh(
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
+    @builtin(local_invocation_index) local_invocation_index: u32,
+) {
+    // Calculate the queue ID for this thread (2D past the workgroup limit, see cull_shared.wesl)
+    let dispatch_id = linear_workgroup(workgroup_id, num_workgroups) * 128u + local_invocation_index;
     var node = dispatch_id >> 3u;
     let subnode = dispatch_id & 7u;
     if node >= meshlet_bvh_cull_count_read[constants.level] { return; }
@@ -72,7 +79,11 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                 meshlet_second_pass_bvh_queue[id] = value;
             }
             if ((id & 15u) == 0u) {
-                atomicAdd(&meshlet_second_pass_bvh_dispatch.x, 1u);
+                let workgroups = (id >> 4u) + 1u;
+                atomicMax(&meshlet_second_pass_bvh_dispatch.x, dispatch_x(workgroups, constants.dispatch_width));
+                if workgroups > constants.dispatch_width {
+                    atomicMax(&meshlet_second_pass_bvh_dispatch.y, dispatch_rows(workgroups, constants.dispatch_width));
+                }
             }
         } else {
             let base = atomicAdd(&meshlet_meshlet_cull_count_late, child_count);
@@ -85,8 +96,11 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                     value.offset += 1u;
                 }
             }
-            let req = (base + child_count + 127u) >> 7u;
-            atomicMax(&meshlet_meshlet_cull_dispatch_late.x, req);
+            let workgroups = (base + child_count + 127u) >> 7u;
+            atomicMax(&meshlet_meshlet_cull_dispatch_late.x, dispatch_x(workgroups, constants.dispatch_width));
+            if workgroups > constants.dispatch_width {
+                atomicMax(&meshlet_meshlet_cull_dispatch_late.y, dispatch_rows(workgroups, constants.dispatch_width));
+            }
         }
         return;
     }
@@ -100,7 +114,11 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             meshlet_bvh_cull_queue[index] = value;
         }
         if ((id & 15u) == 0u) {
-            atomicAdd(&meshlet_bvh_cull_dispatch[constants.level + 1u].x, 1u);
+            let workgroups = (id >> 4u) + 1u;
+            atomicMax(&meshlet_bvh_cull_dispatch[constants.level + 1u].x, dispatch_x(workgroups, constants.dispatch_width));
+            if workgroups > constants.dispatch_width {
+                atomicMax(&meshlet_bvh_cull_dispatch[constants.level + 1u].y, dispatch_rows(workgroups, constants.dispatch_width));
+            }
         }
     } else {
 @if(MESHLET_FIRST_CULLING_PASS) {
@@ -112,8 +130,11 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                 value.offset += 1u;
             }
         }
-        let req = (end + 127u) >> 7u;
-        atomicMax(&meshlet_meshlet_cull_dispatch_early.x, req);
+        let workgroups = (end + 127u) >> 7u;
+        atomicMax(&meshlet_meshlet_cull_dispatch_early.x, dispatch_x(workgroups, constants.dispatch_width));
+        if workgroups > constants.dispatch_width {
+            atomicMax(&meshlet_meshlet_cull_dispatch_early.y, dispatch_rows(workgroups, constants.dispatch_width));
+        }
 } @else {
         let base = atomicAdd(&meshlet_meshlet_cull_count_late, child_count);
         if queue_write_fits(base + child_count <= constants.rightmost_slot + 1u, CAPACITY_CLUSTER_CULL_BACK, base + child_count) {
@@ -124,8 +145,11 @@ fn cull_bvh(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                 value.offset += 1u;
             }
         }
-        let req = (base + child_count + 127u) >> 7u;
-        atomicMax(&meshlet_meshlet_cull_dispatch_late.x, req);
+        let workgroups = (base + child_count + 127u) >> 7u;
+        atomicMax(&meshlet_meshlet_cull_dispatch_late.x, dispatch_x(workgroups, constants.dispatch_width));
+        if workgroups > constants.dispatch_width {
+            atomicMax(&meshlet_meshlet_cull_dispatch_late.y, dispatch_rows(workgroups, constants.dispatch_width));
+        }
 }
     }
 }

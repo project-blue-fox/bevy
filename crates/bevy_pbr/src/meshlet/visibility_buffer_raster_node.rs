@@ -547,13 +547,16 @@ fn first_cull(
         view_offset,
         previous_view_offset,
         pipelines.first_instance_cull,
-        &[meshlet_view_resources.scene_instance_count],
+        &[
+            meshlet_view_resources.scene_instance_count,
+            max_compute_workgroups_per_dimension,
+        ],
     );
-    pass.dispatch_workgroups(
+    let (x, y) = cull_dispatch_2d(
         meshlet_view_resources.scene_instance_count.div_ceil(128),
-        1,
-        1,
+        max_compute_workgroups_per_dimension,
     );
+    pass.dispatch_workgroups(x, y, 1);
     pass.pop_debug_group();
 
     pass.push_debug_group("meshlet_first_bvh_cull");
@@ -572,7 +575,12 @@ fn first_cull(
             view_offset,
             previous_view_offset,
             pipelines.first_bvh_cull,
-            &[ping as u32, meshlet_view_resources.rightmost_slot, level],
+            &[
+                ping as u32,
+                meshlet_view_resources.rightmost_slot,
+                level,
+                max_compute_workgroups_per_dimension,
+            ],
         );
         pass.dispatch_workgroups_indirect(
             if ping {
@@ -596,6 +604,7 @@ fn first_cull(
         &[
             meshlet_view_resources.rightmost_slot,
             meshlet_view_resources.masked_staging_slots,
+            max_compute_workgroups_per_dimension,
         ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.front_meshlet_cull_dispatch, 0);
@@ -624,7 +633,10 @@ fn second_cull(
         view_offset,
         previous_view_offset,
         pipelines.second_instance_cull,
-        &[meshlet_view_resources.scene_instance_count],
+        &[
+            meshlet_view_resources.scene_instance_count,
+            max_compute_workgroups_per_dimension,
+        ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.second_pass_dispatch, 0);
     pass.pop_debug_group();
@@ -644,7 +656,12 @@ fn second_cull(
             view_offset,
             previous_view_offset,
             pipelines.second_bvh_cull,
-            &[ping as u32, meshlet_view_resources.rightmost_slot, level],
+            &[
+                ping as u32,
+                meshlet_view_resources.rightmost_slot,
+                level,
+                max_compute_workgroups_per_dimension,
+            ],
         );
         pass.dispatch_workgroups_indirect(
             if ping {
@@ -668,6 +685,7 @@ fn second_cull(
         &[
             meshlet_view_resources.rightmost_slot,
             meshlet_view_resources.masked_staging_slots,
+            max_compute_workgroups_per_dimension,
         ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.back_meshlet_cull_dispatch, 0);
@@ -678,6 +696,13 @@ fn second_cull(
         max_compute_workgroups_per_dimension,
     );
     pass.pop_debug_group();
+}
+
+/// The workgroups of a cull dispatch of `workgroups` workgroups: rows of `width` (the device's
+/// `max_compute_workgroups_per_dimension`) past the limit, as the cull shaders write their indirect
+/// arguments (`cull_shared.wesl`).
+fn cull_dispatch_2d(workgroups: u32, width: u32) -> (u32, u32) {
+    (workgroups.min(width), workgroups.div_ceil(width))
 }
 
 /// Sets a cull pipeline, its bind group and its immediates. Every step of a merged pass sets its

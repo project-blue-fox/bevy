@@ -61,7 +61,8 @@ fn get_aabb_child_offset(aabb: ptr<function, MeshletAabbErrorOffset>) -> u32 {
 
 struct DispatchIndirectArgs {
     x: atomic<u32>,
-    y: u32,
+    /// Rows of a cull dispatch past the workgroup limit per dimension, see `cull_shared.wesl`.
+    y: atomic<u32>,
     z: u32,
 }
 
@@ -156,7 +157,7 @@ const MESHLET_MATERIAL_TILE_SIZE = 64u;
 const MESHLET_MATERIAL_TILES_ALL = 0xffffffffu;
 
 @if(MESHLET_INSTANCE_CULLING_PASS)
-struct Constants { scene_instance_count: u32 }
+struct Constants { scene_instance_count: u32, dispatch_width: u32 }
 @if(MESHLET_INSTANCE_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -228,7 +229,7 @@ fn queue_write_fits(fits: bool, stat: u32, needed: u32) -> bool {
 }
 
 @if(MESHLET_BVH_CULLING_PASS)
-struct Constants { read_from_front: u32, rightmost_slot: u32, level: u32 }
+struct Constants { read_from_front: u32, rightmost_slot: u32, level: u32, dispatch_width: u32 }
 @if(MESHLET_BVH_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -265,7 +266,7 @@ var<immediate> constants: Constants;
 }
 
 @if(MESHLET_CLUSTER_CULLING_PASS)
-struct Constants { rightmost_slot: u32, masked_staging_slots: u32 }
+struct Constants { rightmost_slot: u32, masked_staging_slots: u32, dispatch_width: u32 }
 @if(MESHLET_CLUSTER_CULLING_PASS) {
 var<immediate> constants: Constants;
 

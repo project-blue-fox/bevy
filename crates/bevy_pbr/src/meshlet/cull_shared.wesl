@@ -9,6 +9,28 @@ import package::meshlet::bindings::{
 };
 import bevy_render::maths::affine3_to_square;
 
+// The cull chain's indirect dispatches (instance, BVH and cluster cull) go 2D once they need more
+// workgroups than the device allows in one dimension (65,535 on Metal and on AMD's Vulkan driver):
+// rows of `width` workgroups, `(min(n, width), ceil(n / width), 1)`. Below the limit the arguments
+// stay `(n, 1, 1)`. `width` is the device's `max_compute_workgroups_per_dimension`, passed as the
+// last immediate of each cull pass. A 1D dispatch past the limit is dropped whole (wgpu's indirect
+// validation) or undefined (without it), which lost the whole frame in a big view (#643).
+
+/// The x of a cull dispatch of `workgroups` workgroups.
+fn dispatch_x(workgroups: u32, width: u32) -> u32 {
+    return min(workgroups, width);
+}
+
+/// The rows (y) of a cull dispatch of `workgroups` workgroups.
+fn dispatch_rows(workgroups: u32, width: u32) -> u32 {
+    return (workgroups + width - 1u) / width;
+}
+
+/// The 1D index of a workgroup of a cull dispatch: rows of `num_workgroups.x` workgroups.
+fn linear_workgroup(workgroup_id: vec3<u32>, num_workgroups: vec3<u32>) -> u32 {
+    return workgroup_id.y * num_workgroups.x + workgroup_id.x;
+}
+
 /// https://github.com/zeux/meshoptimizer/blob/1e48e96c7e8059321de492865165e9ef071bffba/demo/nanite.cpp#L115
 fn lod_error_is_imperceptible(lod_sphere: vec4<f32>, simplification_error: f32, instance_id: u32) -> bool {
     let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
