@@ -1,6 +1,6 @@
 //! Copies the counts of meshlets in the hardware and software buckets, resetting the counters in the process.
-//! The masked hardware raster bins of the pass (`raster_bins.wesl`) lie behind the opaque hardware
-//! clusters and are added to the hardware count too.
+//! The masked raster bins of the pass (`raster_bins.wesl`) lie behind the opaque clusters of each
+//! raster and are added to its count too.
 
 struct DispatchIndirectArgs {
     x: u32,
@@ -19,6 +19,7 @@ struct DrawIndirectArgs {
 struct MeshletRasterBinsHead {
     staging_count: u32,
     masked_total: u32,
+    masked_software_total: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> meshlet_software_raster_indirect_args: DispatchIndirectArgs;
@@ -32,9 +33,11 @@ struct MeshletRasterBinsHead {
 @workgroup_size(1, 1, 1)
 fn fill_counts() {
     @if(MESHLET_2D_DISPATCH)
-    meshlet_previous_raster_counts[0] += meshlet_software_raster_cluster_count;
+    meshlet_previous_raster_counts[0] += meshlet_software_raster_cluster_count
+        + meshlet_raster_bins.masked_software_total;
     @else
-    meshlet_previous_raster_counts[0] += meshlet_software_raster_indirect_args.x;
+    meshlet_previous_raster_counts[0] += meshlet_software_raster_indirect_args.x
+        + meshlet_raster_bins.masked_software_total;
     meshlet_software_raster_indirect_args.x = 0;
     // A remapped first pass set y; the second pass may not be remapped and must start 1D again.
     meshlet_software_raster_indirect_args.y = 1;
@@ -43,4 +46,5 @@ fn fill_counts() {
         + meshlet_raster_bins.masked_total;
     meshlet_hardware_raster_indirect_args.instance_count = 0;
     meshlet_raster_bins.masked_total = 0;
+    meshlet_raster_bins.masked_software_total = 0;
 }

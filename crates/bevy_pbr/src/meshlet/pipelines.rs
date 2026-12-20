@@ -101,6 +101,10 @@ pub fn init_meshlet_pipelines(
     let resolve_material_depth_layout = resource_manager
         .resolve_material_depth_bind_group_layout
         .clone();
+    // Whether the software raster dispatches go 2D (`remap_1d_to_2d_dispatch.wesl`).
+    let needs_dispatch_remap = resource_manager
+        .remap_1d_to_2d_dispatch_bind_group_layout
+        .is_some();
     let remap_1d_to_2d_dispatch_layout = resource_manager
         .remap_1d_to_2d_dispatch_bind_group_layout
         .clone();
@@ -606,7 +610,15 @@ pub fn init_meshlet_pipelines(
             // [bin_count, max_workgroups_per_dimension]
             immediate_size: 8,
             shader: raster_bins.clone(),
-            shader_defs: vec!["MESHLET_RESERVE_RASTER_BINS".into()],
+            shader_defs: vec![
+                "MESHLET_RESERVE_RASTER_BINS".into(),
+                if needs_dispatch_remap {
+                    "MESHLET_2D_DISPATCH"
+                } else {
+                    ""
+                }
+                .into(),
+            ],
             entry_point: Some("reserve_raster_bins".into()),
             ..default()
         }),

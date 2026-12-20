@@ -24,7 +24,7 @@ use tracing::warn;
 use super::resource_manager::ResourceManager;
 
 /// Number of statistics the shaders write (see the `CAPACITY_*` constants in `bindings.wesl`).
-const STATS: usize = 9;
+const STATS: usize = 10;
 const STATS_SIZE: u64 = (STATS * size_of::<u32>()) as u64;
 
 /// How much of each meshlet culling queue the busiest view of a frame needed, against its capacity.
@@ -52,6 +52,9 @@ pub struct MeshletCapacity {
     pub masked_slots: u32,
     /// Masked clusters queued for their raster bins at once (one culling pass of one view).
     pub masked_clusters: u32,
+    /// Masked clusters drawn by their bins' software rasters in the frame (all passes and views
+    /// summed; not a queue, the rest are in the hardware rasters).
+    pub masked_software_clusters: u32,
     /// Queue writes skipped because they did not fit.
     pub refused_writes: u32,
 }
@@ -68,6 +71,7 @@ impl MeshletCapacity {
             instance_candidate_slots,
             masked_slots,
             masked_clusters: stats[8],
+            masked_software_clusters: stats[9],
             instance_candidates: stats[1],
             bvh_nodes: stats[2].saturating_add(stats[3]),
             cluster_candidates: stats[4].saturating_add(stats[5]),
@@ -228,25 +232,28 @@ mod tests {
 
     #[test]
     fn both_ends_of_a_queue_add_up() {
-        let stats = [0, 10, 300, 200, 700, 400, 50, 60, 0];
+        let stats = [0, 10, 300, 200, 700, 400, 50, 60, 0, 0];
         let numbers = MeshletCapacity::from_stats(&stats, 1024, 64, 0);
         assert_eq!(numbers.bvh_nodes, 500);
         assert_eq!(numbers.cluster_candidates, 1100);
         assert_eq!(numbers.raster_clusters, 110);
         assert!(numbers.exceeded(), "the cluster cull queue's ends met");
-        let fine = MeshletCapacity::from_stats(&[0, 10, 1, 1, 1, 1, 1, 1, 0], 1024, 64, 0);
+        let fine = MeshletCapacity::from_stats(&[0, 10, 1, 1, 1, 1, 1, 1, 0, 0], 1024, 64, 0);
         assert!(!fine.exceeded());
-        let refused = MeshletCapacity::from_stats(&[3, 0, 0, 0, 0, 0, 0, 0, 0], 1024, 64, 0);
+        let refused = MeshletCapacity::from_stats(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1024, 64, 0);
         assert!(refused.exceeded());
     }
 
     #[test]
     fn masked_clusters_count_against_their_own_queue() {
-        let stats = [0, 0, 1, 1, 1, 1, 1, 1, 300];
+        let stats = [0, 0, 1, 1, 1, 1, 1, 1, 300, 0];
         let fits = MeshletCapacity::from_stats(&stats, 1024, 64, 512);
         assert_eq!(fits.masked_clusters, 300);
         assert!(!fits.exceeded());
         let over = MeshletCapacity::from_stats(&stats, 1024, 64, 256);
         assert!(over.exceeded(), "more masked clusters than staging slots");
+        let software = MeshletCapacity::from_stats(&[0, 0, 1, 1, 1, 1, 1, 1, 300, 5000], 1024, 64, 512);
+        assert_eq!(software.masked_software_clusters, 5000);
+        assert!(!software.exceeded(), "a frame's sum, not a queue");
     }
 }
