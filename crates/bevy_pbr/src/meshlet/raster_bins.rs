@@ -10,9 +10,12 @@
 //! gives every bin a range of the raster cluster list per raster, and the raster passes draw each
 //! bin with its pipelines and bind group after the opaque clusters.
 //!
-//! Masked clusters are drawn in the main view only: masked instances cast no meshlet shadow yet, and
-//! an instance whose bin is not ready (a pipeline still compiling, bind group not prepared) is not
-//! drawn at all, rather than drawn without its mask.
+//! Shadow views draw the bins too (P5a.3): every bin also has depth-only rasters for the shadow
+//! views' `R32Uint` visibility buffer, a hardware raster in a clipped (point and spot lights) and an
+//! unclipped variant (directional cascades, `unclipped_depth`, bluefox-engine#519) and a software
+//! raster. The mask's gradients then come from the shadow view's projection, so its mip follows the
+//! shadow texel size. A bin is ready when all five pipelines and its bind group are; an instance
+//! whose bin is not ready is not drawn at all (in no view), rather than drawn without its mask.
 
 use super::{pipelines::MeshletPipelines, resource_manager::ResourceManager, InstanceManager};
 use crate::*;
@@ -45,11 +48,40 @@ pub struct MeshletRasterBins {
 
 /// One masked raster bin: its pipelines and the material bind group it draws with.
 pub(crate) struct MeshletRasterBin {
-    /// The hardware raster (the mask shader's fragment stage).
-    pub(crate) pipeline: CachedRenderPipelineId,
-    /// The software raster (the mask shader's `rasterize_masked_cluster`).
-    pub(crate) software_pipeline: CachedComputePipelineId,
+    pub(crate) pipelines: MaskedRasterPipelines,
     pub(crate) bind_group: BindGroup,
+}
+
+/// The rasters of a masked bin for every kind of view.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskedRasterPipelines {
+    /// The hardware raster (the mask shader's fragment stage), camera views.
+    pub(crate) hardware: CachedRenderPipelineId,
+    /// The software raster (the mask shader's `rasterize_masked_cluster`), camera views.
+    pub(crate) software: CachedComputePipelineId,
+    /// Depth-only hardware raster of point and spot light shadow views.
+    pub(crate) shadow_hardware: CachedRenderPipelineId,
+    /// Depth-only hardware raster of directional cascades (`unclipped_depth`).
+    pub(crate) shadow_hardware_unclipped: CachedRenderPipelineId,
+    /// Depth-only software raster of every shadow view.
+    pub(crate) shadow_software: CachedComputePipelineId,
+}
+
+impl MaskedRasterPipelines {
+    /// Whether every pipeline is compiled: the cull sends a bin's clusters to either raster, in
+    /// every view.
+    fn ready(&self, cache: &PipelineCache) -> bool {
+        [
+            self.hardware,
+            self.shadow_hardware,
+            self.shadow_hardware_unclipped,
+        ]
+        .into_iter()
+        .all(|id| cache.get_render_pipeline(id).is_some())
+            && [self.software, self.shadow_software]
+                .into_iter()
+                .all(|id| cache.get_compute_pipeline(id).is_some())
+    }
 }
 
 impl MeshletRasterBins {
@@ -113,12 +145,7 @@ pub(crate) fn meshlet_material_alpha_drawn(properties: &MaterialProperties) -> b
 pub fn prepare_meshlet_raster_bins(
     mut raster_bins: ResMut<MeshletRasterBins>,
     // Keyed by the material pipeline key: materials of one type can need different shader defs.
-    mut cache: Local<
-        HashMap<
-            ErasedMaterialPipelineKey,
-            Option<(CachedRenderPipelineId, CachedComputePipelineId)>,
-        >,
-    >,
+    mut cache: Local<HashMap<ErasedMaterialPipelineKey, Option<MaskedRasterPipelines>>>,
     pipeline_cache: Res<PipelineCache>,
     material_pipeline: Res<MaterialPipeline>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -182,19 +209,13 @@ pub fn prepare_meshlet_raster_bins(
             .get(&type_id)
             .and_then(|allocator| allocator.get(material.binding.group))
             .and_then(|group| group.bind_group().map(|bind_group| (*bind_group).clone()));
-        // Both rasters must be ready: the cull sends a bin's clusters to either.
+        // Every raster must be ready: the cull sends a bin's clusters to either, in every view.
         let bin = match (pipelines, bind_group) {
-            (Some((pipeline, software_pipeline)), Some(bind_group))
-                if pipeline_cache.get_render_pipeline(pipeline).is_some()
-                    && pipeline_cache
-                        .get_compute_pipeline(software_pipeline)
-                        .is_some() =>
-            {
-                let (bin, new) = table.bin((pipeline, bind_group.id()));
+            (Some(pipelines), Some(bind_group)) if pipelines.ready(&pipeline_cache) => {
+                let (bin, new) = table.bin((pipelines.hardware, bind_group.id()));
                 if new {
                     raster_bins.bins.push(MeshletRasterBin {
-                        pipeline,
-                        software_pipeline,
+                        pipelines,
                         bind_group,
                     });
                 }
@@ -206,10 +227,12 @@ pub fn prepare_meshlet_raster_bins(
     }
 }
 
-/// Queues the raster pipelines of a masked bin, both with the material's bind group at group 1: the
+/// Queues the raster pipelines of a masked bin, all with the material's bind group at group 1: the
 /// hardware raster (the meshlet vertex stage with UV0 and the material type's mask shader as the
 /// fragment stage) and the software raster (the mask shader's `rasterize_masked_cluster` with
-/// `MESHLET_MASKED_SOFTWARE_RASTER`). `None` if the material cannot be specialized.
+/// `MESHLET_MASKED_SOFTWARE_RASTER`), each for camera views and depth-only for shadow views (without
+/// `MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT`; the hardware one clipped and unclipped). `None` if
+/// the material cannot be specialized.
 fn masked_raster_pipelines(
     material_pipeline: &MaterialPipeline,
     properties: &alloc::sync::Arc<MaterialProperties>,
@@ -218,7 +241,7 @@ fn masked_raster_pipelines(
     resource_manager: &ResourceManager,
     meshlet_pipelines: &MeshletPipelines,
     pipeline_cache: &PipelineCache,
-) -> Option<(CachedRenderPipelineId, CachedComputePipelineId)> {
+) -> Option<MaskedRasterPipelines> {
     let mask_shader = properties.get_shader(MeshletMaskShader)?.clone();
     let specializer = MaterialPipelineSpecializer {
         pipeline: material_pipeline.clone(),
@@ -227,69 +250,108 @@ fn masked_raster_pipelines(
     let descriptor = specializer
         .specialize(erased_key, fake_vertex_buffer_layout)
         .ok()?;
-    let raster_defs: [ShaderDefVal; 3] = [
-        "MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into(),
-        "MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT".into(),
-        "MESHLET_MASKED_RASTER".into(),
-    ];
     // The material's own defs, its bind group moved to group 1 (group 0 is the raster's).
-    let mut fragment_defs: Vec<ShaderDefVal> = descriptor
+    let material_defs: Vec<ShaderDefVal> = descriptor
         .fragment?
         .shader_defs
         .into_iter()
         .filter(|def| !matches!(def, ShaderDefVal::UInt(name, _) if name == "MATERIAL_BIND_GROUP"))
+        .chain([ShaderDefVal::UInt(
+            "MATERIAL_BIND_GROUP".into(),
+            MASKED_RASTER_MATERIAL_BIND_GROUP,
+        )])
         .collect();
-    fragment_defs.push(ShaderDefVal::UInt(
-        "MATERIAL_BIND_GROUP".into(),
-        MASKED_RASTER_MATERIAL_BIND_GROUP,
-    ));
-    fragment_defs.extend(raster_defs.iter().cloned());
-    let mut software_defs = fragment_defs.clone();
-    software_defs.push("MESHLET_MASKED_SOFTWARE_RASTER".into());
-    let layout = vec![
-        resource_manager
-            .visibility_buffer_masked_raster_bind_group_layout
-            .clone(),
-        properties.material_layout.as_ref()?.clone(),
-    ];
+    let material_layout = properties.material_layout.as_ref()?.clone();
 
-    let software_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-        label: Some("meshlet_visibility_buffer_masked_software_raster_pipeline".into()),
-        layout: layout.clone(),
-        // [rightmost_slot, raster_bin]
-        immediate_size: 8,
-        shader: mask_shader.clone(),
-        shader_defs: software_defs,
-        entry_point: Some("rasterize_masked_cluster".into()),
-        zero_initialize_workgroup_memory: false,
-        constants: vec![],
-    });
-
-    let pipeline = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
-        label: Some("meshlet_visibility_buffer_masked_raster_pipeline".into()),
-        layout,
-        // [rightmost_slot, raster_bin]
-        immediate_size: 8,
-        vertex: VertexState {
-            shader: meshlet_pipelines
-                .visibility_buffer_hardware_raster_shader
-                .clone(),
-            shader_defs: raster_defs.to_vec(),
+    let queue = |shadow_view: bool, unclipped: bool| {
+        let mut raster_defs: Vec<ShaderDefVal> = vec![
+            "MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into(),
+            "MESHLET_MASKED_RASTER".into(),
+        ];
+        if !shadow_view {
+            raster_defs.push("MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT".into());
+        }
+        let mut fragment_defs = material_defs.clone();
+        fragment_defs.extend(raster_defs.iter().cloned());
+        let layout = vec![
+            if shadow_view {
+                resource_manager
+                    .visibility_buffer_masked_raster_shadow_view_bind_group_layout
+                    .clone()
+            } else {
+                resource_manager
+                    .visibility_buffer_masked_raster_bind_group_layout
+                    .clone()
+            },
+            material_layout.clone(),
+        ];
+        let label = if shadow_view { "_shadow_view" } else { "" };
+        let software = (!unclipped).then(|| {
+            let mut software_defs = fragment_defs.clone();
+            software_defs.push("MESHLET_MASKED_SOFTWARE_RASTER".into());
+            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some(
+                    format!("meshlet_visibility_buffer_masked_software_raster{label}_pipeline")
+                        .into(),
+                ),
+                layout: layout.clone(),
+                // [rightmost_slot, raster_bin]
+                immediate_size: 8,
+                shader: mask_shader.clone(),
+                shader_defs: software_defs,
+                entry_point: Some("rasterize_masked_cluster".into()),
+                zero_initialize_workgroup_memory: false,
+                constants: vec![],
+            })
+        });
+        let hardware = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some(
+                format!(
+                    "meshlet_visibility_buffer_masked_raster{label}{}_pipeline",
+                    if unclipped { "_unclipped" } else { "" }
+                )
+                .into(),
+            ),
+            layout,
+            // [rightmost_slot, raster_bin]
+            immediate_size: 8,
+            vertex: VertexState {
+                shader: meshlet_pipelines
+                    .visibility_buffer_hardware_raster_shader
+                    .clone(),
+                shader_defs: raster_defs,
+                ..Default::default()
+            },
+            // Directional cascades clamp casters in front of the near plane onto it, as the opaque
+            // `visibility_buffer_hardware_raster_shadow_view_unclipped` pipeline does.
+            primitive: PrimitiveState {
+                unclipped_depth: unclipped,
+                ..Default::default()
+            },
+            fragment: Some(FragmentState {
+                shader: mask_shader.clone(),
+                shader_defs: fragment_defs,
+                targets: vec![Some(ColorTargetState {
+                    format: TextureFormat::R8Uint,
+                    blend: None,
+                    write_mask: ColorWrites::empty(),
+                })],
+                ..Default::default()
+            }),
             ..Default::default()
-        },
-        fragment: Some(FragmentState {
-            shader: mask_shader,
-            shader_defs: fragment_defs,
-            targets: vec![Some(ColorTargetState {
-                format: TextureFormat::R8Uint,
-                blend: None,
-                write_mask: ColorWrites::empty(),
-            })],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    Some((pipeline, software_pipeline))
+        });
+        (hardware, software)
+    };
+    let (hardware, software) = queue(false, false);
+    let (shadow_hardware, shadow_software) = queue(true, false);
+    let (shadow_hardware_unclipped, _) = queue(true, true);
+    Some(MaskedRasterPipelines {
+        hardware,
+        software: software?,
+        shadow_hardware,
+        shadow_hardware_unclipped,
+        shadow_software: shadow_software?,
+    })
 }
 
 /// The material bind group's index in a masked raster pipeline.

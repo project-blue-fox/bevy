@@ -4,7 +4,7 @@
 use super::{
     instance_manager::{InstanceManager, InstanceVisibilityBits},
     meshlet_mesh_manager::MeshletMeshManager,
-    resource_manager::ResourceManager,
+    resource_manager::{InstanceView, ResourceManager},
 };
 use crate::virtual_shadows::{ViewVirtualShadowMap, VirtualShadowMapState};
 use bevy_asset::{load_embedded_asset, AssetServer};
@@ -265,7 +265,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
         let instance_visibility = visibility.entry(entity).or_default().update(
             &instance_manager,
             &layers,
-            true,
+            InstanceView::VirtualShadow,
             &device,
             &queue,
         );

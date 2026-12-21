@@ -85,8 +85,10 @@ pub struct ResourceManager {
     pub material_tiles_bind_group_layout: BindGroupLayoutDescriptor,
     pub fill_counts_bind_group_layout: BindGroupLayoutDescriptor,
     pub remap_1d_to_2d_dispatch_bind_group_layout: Option<BindGroupLayoutDescriptor>,
-    /// Group 0 of the masked raster bins' hardware raster pipelines (main view).
+    /// Group 0 of the masked raster bins' raster pipelines (camera views).
     pub visibility_buffer_masked_raster_bind_group_layout: BindGroupLayoutDescriptor,
+    /// Group 0 of the masked raster bins' depth-only raster pipelines (shadow views).
+    pub visibility_buffer_masked_raster_shadow_view_bind_group_layout: BindGroupLayoutDescriptor,
     pub reserve_raster_bins_bind_group_layout: BindGroupLayoutDescriptor,
     pub scatter_raster_bins_bind_group_layout: BindGroupLayoutDescriptor,
 }
@@ -555,6 +557,30 @@ impl ResourceManager {
                     ),
                 ),
             ),
+            visibility_buffer_masked_raster_shadow_view_bind_group_layout:
+                BindGroupLayoutDescriptor::new(
+                    "meshlet_visibility_buffer_masked_raster_shadow_view_bind_group_layout",
+                    &BindGroupLayoutEntries::sequential(
+                        ShaderStages::FRAGMENT | ShaderStages::VERTEX | ShaderStages::COMPUTE,
+                        (
+                            storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
+                            texture_storage_2d(
+                                TextureFormat::R32Uint,
+                                StorageTextureAccess::Atomic,
+                            ),
+                            uniform_buffer::<ViewUniform>(true),
+                            // UV0 and the raster bins
+                            storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
+                        ),
+                    ),
+                ),
             reserve_raster_bins_bind_group_layout: BindGroupLayoutDescriptor::new(
                 "meshlet_reserve_raster_bins_bind_group_layout",
                 &BindGroupLayoutEntries::sequential(
@@ -635,7 +661,7 @@ pub struct MeshletViewResources {
     pub visibility_buffer_hardware_raster_indirect_args: Buffer,
     /// The view's raster bins (`MeshletRasterBins` in `bindings.wesl`), zeroed.
     pub raster_bins: Buffer,
-    /// Bins including the opaque bin 0; the masked ones draw only in views that are not shadow views.
+    /// Bins including the opaque bin 0; camera and shadow views draw the masked ones.
     pub raster_bin_count: u32,
     /// One [`DrawIndirectArgs`] per bin (bin 0's unused), written by `reserve_raster_bins`.
     pub masked_raster_indirect_args: Buffer,
@@ -690,10 +716,10 @@ const MATERIAL_TILE_SIZE: u32 = 64;
 const MATERIAL_TILE_LIST_MATERIALS_PER_TILE: u32 = 64;
 
 impl MeshletViewResources {
-    /// Whether the view draws masked raster bins: not a shadow view (masked instances cast no
-    /// meshlet shadow yet), and the scene has masked bins.
+    /// Whether the view draws masked raster bins: the scene has masked bins. Camera and shadow views
+    /// draw them alike (shadow views with their depth-only pipelines, P5a.3).
     pub fn draws_masked_bins(&self) -> bool {
-        self.not_shadow_view && self.raster_bin_count > 1
+        self.raster_bin_count > 1
     }
 
     /// Whether this view culls in two passes against depth pyramids (the camera, point and spot
@@ -730,21 +756,54 @@ pub struct MeshletViewBindGroups {
     pub scatter_raster_bins: BindGroup,
 }
 
+/// In which shadow views an instance casts (`InstanceManager::instances`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowCasting {
+    /// Every shadow view.
+    All,
+    /// The shadow views of the per-view chain (directional cascades, point and spot lights), not the
+    /// virtual shadow map's batched chain, which has no masked raster bins yet: masked instances.
+    NotVirtual,
+    /// No shadow view (`NotShadowCaster`, free slots, hidden instances).
+    None,
+}
+
+/// The kind of view instance visibility bits are built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceView {
+    Camera,
+    /// A shadow view of the per-view chain (cascade, point or spot light).
+    Shadow,
+    /// A virtual shadow map's batched chain (`virtual_shadow.rs`).
+    VirtualShadow,
+}
+
+impl InstanceView {
+    /// Whether an instance that casts as `casting` is drawn in this kind of view.
+    pub fn draws(self, casting: ShadowCasting) -> bool {
+        match self {
+            InstanceView::Camera => true,
+            InstanceView::Shadow => casting != ShadowCasting::None,
+            InstanceView::VirtualShadow => casting == ShadowCasting::All,
+        }
+    }
+}
+
 /// One bit per instance, set when the instance is hidden in a view: its render layers do not
-/// intersect the view's, or the view is a shadow view and the instance casts no shadow.
+/// intersect the view's, or the view is a shadow view the instance does not cast in.
 ///
 /// Every instance gets a bit, hidden or not, so the buffer always covers all instance IDs. The
 /// meshlet shaders run without bounds checks: when the words stopped at the last hidden instance
 /// (an empty vector for a camera that hides nothing), instance culling read past the end of the
 /// buffer, and the bits it found there hid random instances, the same ones frame after frame.
 pub(super) fn instance_visibility_words(
-    instances: &[(MainEntity, RenderLayers, bool)],
+    instances: &[(MainEntity, RenderLayers, ShadowCasting)],
     view_layers: &RenderLayers,
-    shadow_view: bool,
+    view: InstanceView,
 ) -> Vec<u32> {
     let mut words = vec![0u32; instances.len().div_ceil(32).max(1)];
-    for (index, (_, layers, not_shadow_caster)) in instances.iter().enumerate() {
-        if !view_layers.intersects(layers) || (shadow_view && *not_shadow_caster) {
+    for (index, (_, layers, casting)) in instances.iter().enumerate() {
+        if !view_layers.intersects(layers) || !view.draws(*casting) {
             words[index / 32] |= 1 << (index % 32);
         }
     }
@@ -858,7 +917,11 @@ pub fn prepare_meshlet_per_frame_resources(
         let instance_visibility = bits.update(
             instance_manager,
             render_layers.unwrap_or(&RenderLayers::default()),
-            shadow_view.is_some(),
+            if shadow_view.is_some() {
+                InstanceView::Shadow
+            } else {
+                InstanceView::Camera
+            },
             &render_device,
             &render_queue,
         );
@@ -1679,9 +1742,11 @@ pub fn prepare_meshlet_view_bind_groups(
         let visibility_buffer_masked_raster = view_resources.draws_masked_bins().then(|| {
             render_device.create_bind_group(
                 "meshlet_visibility_buffer_masked_raster_bind_group",
-                &pipeline_cache.get_bind_group_layout(
-                    &resource_manager.visibility_buffer_masked_raster_bind_group_layout,
-                ),
+                &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
+                    &resource_manager.visibility_buffer_masked_raster_bind_group_layout
+                } else {
+                    &resource_manager.visibility_buffer_masked_raster_shadow_view_bind_group_layout
+                }),
                 &BindGroupEntries::sequential((
                     resource_manager
                         .visibility_buffer_raster_clusters
@@ -1782,11 +1847,18 @@ mod tests {
     fn instances(
         layers: &[RenderLayers],
         not_shadow_caster: &[bool],
-    ) -> Vec<(MainEntity, RenderLayers, bool)> {
+    ) -> Vec<(MainEntity, RenderLayers, ShadowCasting)> {
         layers
             .iter()
             .zip(not_shadow_caster)
-            .map(|(l, n)| (MainEntity::from(Entity::PLACEHOLDER), l.clone(), *n))
+            .map(|(l, n)| {
+                let casting = if *n {
+                    ShadowCasting::None
+                } else {
+                    ShadowCasting::All
+                };
+                (MainEntity::from(Entity::PLACEHOLDER), l.clone(), casting)
+            })
             .collect()
     }
 
@@ -1796,11 +1868,11 @@ mod tests {
         // every instance ID, so the buffer must hold ceil(70 / 32) = 3 words, all zero.
         let all = instances(&vec![RenderLayers::default(); 70], &[false; 70]);
         assert_eq!(
-            instance_visibility_words(&all, &RenderLayers::default(), false),
+            instance_visibility_words(&all, &RenderLayers::default(), InstanceView::Camera),
             vec![0, 0, 0]
         );
         assert_eq!(
-            instance_visibility_words(&[], &RenderLayers::default(), false),
+            instance_visibility_words(&[], &RenderLayers::default(), InstanceView::Camera),
             vec![0]
         );
     }
@@ -1814,11 +1886,11 @@ mod tests {
         let all = instances(&layers, &not_caster);
         // The camera hides the instance on another layer, a shadow view also the non-caster.
         assert_eq!(
-            instance_visibility_words(&all, &RenderLayers::default(), false),
+            instance_visibility_words(&all, &RenderLayers::default(), InstanceView::Camera),
             vec![0, 1 << 1]
         );
         assert_eq!(
-            instance_visibility_words(&all, &RenderLayers::default(), true),
+            instance_visibility_words(&all, &RenderLayers::default(), InstanceView::Shadow),
             vec![1 << 2, 1 << 1]
         );
     }

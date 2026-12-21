@@ -112,35 +112,13 @@ pub fn meshlet_visibility_buffer_raster(
         .limits()
         .max_compute_workgroups_per_dimension;
 
-    // The masked raster bins, drawn in the camera view only (masked instances cast no meshlet
-    // shadow yet). A bin whose pipeline is missing draws nothing this frame.
-    let masked_bins = match (
-        meshlet_view_resources.draws_masked_bins(),
-        MeshletPipelines::raster_bins(world),
-        meshlet_view_bind_groups
-            .visibility_buffer_masked_raster
-            .as_ref(),
-        world.get_resource::<MeshletRasterBins>(),
-        world.get_resource::<PipelineCache>(),
-    ) {
-        (true, Some((reserve, scatter)), Some(raster_bind_group), Some(bins), Some(cache)) => {
-            Some(MaskedBins {
-                reserve,
-                scatter,
-                raster_bind_group,
-                bins: bins
-                    .bins
-                    .iter()
-                    .map(|bin| MaskedBin {
-                        hardware: cache.get_render_pipeline(bin.pipeline),
-                        software: cache.get_compute_pipeline(bin.software_pipeline),
-                        material_bind_group: &bin.bind_group,
-                    })
-                    .collect(),
-            })
-        }
-        _ => None,
-    };
+    // The masked raster bins. A bin whose pipeline is missing draws nothing this frame.
+    let camera_masked_bins = masked_bins(
+        world,
+        meshlet_view_resources,
+        meshlet_view_bind_groups,
+        MaskedBinView::Camera,
+    );
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -172,7 +150,7 @@ pub fn meshlet_visibility_buffer_raster(
             fill_counts: fill_counts_pipeline,
             downsample_depth_first: downsample_depth_first_pipeline,
             downsample_depth_second: downsample_depth_second_pipeline,
-            masked_bins: masked_bins.as_ref(),
+            masked_bins: camera_masked_bins.as_ref(),
         },
         meshlet_view_bind_groups,
         meshlet_view_resources,
@@ -228,12 +206,25 @@ pub fn meshlet_visibility_buffer_raster(
             continue;
         }
 
-        let shadow_visibility_buffer_hardware_raster_pipeline =
+        let (shadow_visibility_buffer_hardware_raster_pipeline, masked_bin_view) =
             if let LightEntity::Directional { .. } = light_type {
-                visibility_buffer_hardware_raster_shadow_view_unclipped_pipeline
+                (
+                    visibility_buffer_hardware_raster_shadow_view_unclipped_pipeline,
+                    MaskedBinView::ShadowUnclipped,
+                )
             } else {
-                visibility_buffer_hardware_raster_shadow_view_pipeline
+                (
+                    visibility_buffer_hardware_raster_shadow_view_pipeline,
+                    MaskedBinView::Shadow,
+                )
             };
+        // Masked casters draw through their bins' depth-only pipelines (P5a.3).
+        let shadow_masked_bins = masked_bins(
+            world,
+            meshlet_view_resources,
+            meshlet_view_bind_groups,
+            masked_bin_view,
+        );
 
         ctx.command_encoder().push_debug_group(&format!(
             "meshlet_visibility_buffer_raster: {}",
@@ -281,7 +272,7 @@ pub fn meshlet_visibility_buffer_raster(
                 fill_counts: fill_counts_pipeline,
                 downsample_depth_first: downsample_depth_first_shadow_view_pipeline,
                 downsample_depth_second: downsample_depth_second_shadow_view_pipeline,
-                masked_bins: None,
+                masked_bins: shadow_masked_bins.as_ref(),
             },
             meshlet_view_bind_groups,
             meshlet_view_resources,
@@ -332,6 +323,57 @@ struct MaskedBins<'a> {
     raster_bind_group: &'a BindGroup,
     /// Bin 1 and up.
     bins: Vec<MaskedBin<'a>>,
+}
+
+/// Which of a masked bin's rasters a view draws with.
+#[derive(Clone, Copy)]
+enum MaskedBinView {
+    Camera,
+    /// Point and spot light shadow views: depth only.
+    Shadow,
+    /// Directional cascades: depth only, `unclipped_depth`.
+    ShadowUnclipped,
+}
+
+/// What `view` needs to draw the masked raster bins, `None` if it draws none.
+fn masked_bins<'a>(
+    world: &'a World,
+    view_resources: &MeshletViewResources,
+    view_bind_groups: &'a MeshletViewBindGroups,
+    kind: MaskedBinView,
+) -> Option<MaskedBins<'a>> {
+    if !view_resources.draws_masked_bins() {
+        return None;
+    }
+    let (reserve, scatter) = MeshletPipelines::raster_bins(world)?;
+    let raster_bind_group = view_bind_groups.visibility_buffer_masked_raster.as_ref()?;
+    let bins = world.get_resource::<MeshletRasterBins>()?;
+    let cache = world.get_resource::<PipelineCache>()?;
+    Some(MaskedBins {
+        reserve,
+        scatter,
+        raster_bind_group,
+        bins: bins
+            .bins
+            .iter()
+            .map(|bin| {
+                let pipelines = &bin.pipelines;
+                let (hardware, software) = match kind {
+                    MaskedBinView::Camera => (pipelines.hardware, pipelines.software),
+                    MaskedBinView::Shadow => (pipelines.shadow_hardware, pipelines.shadow_software),
+                    MaskedBinView::ShadowUnclipped => (
+                        pipelines.shadow_hardware_unclipped,
+                        pipelines.shadow_software,
+                    ),
+                };
+                MaskedBin {
+                    hardware: cache.get_render_pipeline(hardware),
+                    software: cache.get_compute_pipeline(software),
+                    material_bind_group: &bin.bind_group,
+                }
+            })
+            .collect(),
+    })
 }
 
 /// One masked raster bin's pipelines (if compiled) and material bind group.

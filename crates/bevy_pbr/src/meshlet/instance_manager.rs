@@ -3,7 +3,7 @@ use super::{
     instance_slots::{SlotBuffer, SlotTable},
     meshlet_mesh_manager::MeshletMeshManager,
     raster_bins::MeshletRasterBins,
-    resource_manager::instance_visibility_words,
+    resource_manager::{instance_visibility_words, InstanceView, ShadowCasting},
     MeshletMesh, MeshletMesh3d,
 };
 use crate::{
@@ -53,8 +53,8 @@ pub struct InstanceManager {
     pub max_bvh_depth: u32,
 
     /// Per-slot [`MainEntity`], effective [`RenderLayers`] (none for free slots, hidden instances,
-    /// and masked ones whose bin is not ready), and whether it casts no meshlet shadow.
-    pub instances: Vec<(MainEntity, RenderLayers, bool)>,
+    /// and masked ones whose bin is not ready), and in which shadow views it casts.
+    pub instances: Vec<(MainEntity, RenderLayers, ShadowCasting)>,
     /// Per-instance [`MeshUniform`].
     pub instance_uniforms: SlotBuffer<MeshUniform>,
     /// Per-instance model-space AABB.
@@ -113,29 +113,25 @@ pub struct InstanceManager {
 #[derive(Default)]
 pub struct InstanceVisibilityBits {
     words: StorageBuffer<Vec<u32>>,
-    built_for: Option<(u64, RenderLayers, bool)>,
+    built_for: Option<(u64, RenderLayers, InstanceView)>,
 }
 
 impl InstanceVisibilityBits {
-    /// The bits for `layers` (of a shadow view when `shadow_view`), uploaded if they changed.
+    /// The bits for `layers` in a `view`, uploaded if they changed.
     pub(crate) fn update(
         &mut self,
         instance_manager: &InstanceManager,
         layers: &RenderLayers,
-        shadow_view: bool,
+        view: InstanceView,
         device: &RenderDevice,
         queue: &RenderQueue,
     ) -> Buffer {
-        let key = (
-            instance_manager.visibility_generation,
-            layers.clone(),
-            shadow_view,
-        );
+        let key = (instance_manager.visibility_generation, layers.clone(), view);
         if self.built_for.as_ref() != Some(&key) || self.words.buffer().is_none() {
             self.words
                 .set_label(Some("meshlet_view_instance_visibility"));
             *self.words.get_mut() =
-                instance_visibility_words(&instance_manager.instances, layers, shadow_view);
+                instance_visibility_words(&instance_manager.instances, layers, view);
             self.words.write_buffer(device, queue);
             instance_manager.add_upload_bytes(4 * self.words.get().len() as u64);
             self.built_for = Some(key);
@@ -237,7 +233,7 @@ impl InstanceManager {
             self.instances.push((
                 MainEntity::from(Entity::PLACEHOLDER),
                 RenderLayers::none(),
-                true,
+                ShadowCasting::None,
             ));
             self.visibility_generation += 1;
         }
@@ -330,7 +326,7 @@ impl InstanceManager {
         self.instances[slot as usize] = (
             MainEntity::from(Entity::PLACEHOLDER),
             RenderLayers::none(),
-            true,
+            ShadowCasting::None,
         );
         self.visibility_generation += 1;
         let len = self.slots.len();
@@ -565,17 +561,21 @@ impl InstanceManager {
         } else {
             state.layers.clone()
         };
-        let mut not_shadow_caster = state.not_shadow_caster;
+        let mut casting = if state.not_shadow_caster {
+            ShadowCasting::None
+        } else {
+            ShadowCasting::All
+        };
         let mut raster_bin = 0;
         let mut material_id = 0;
         let mut binding_slot = 0;
         let mut flags = state.flags;
         if let Some(material) = state.material {
-            // Masked materials rasterize through their bin (`raster_bins.rs`), in the main view
-            // only for now: they cast no meshlet shadow. One whose bin is not ready is not drawn
-            // at all (no render layer), rather than drawn without its mask.
+            // Masked materials rasterize through their bin (`raster_bins.rs`), in the camera and
+            // the per-view shadow views; not yet in a virtual shadow map. One whose bin is not
+            // ready is not drawn at all (no render layer), rather than drawn without its mask.
             if let Some(bin) = raster_bins.material_bins.get(&material) {
-                raster_bin = masked_instance_state(*bin, &mut layers, &mut not_shadow_caster);
+                raster_bin = masked_instance_state(*bin, &mut layers, &mut casting);
             }
             if let Some(binding) = render_material_bindings.get(&material) {
                 binding_slot = u32::from(binding.slot);
@@ -589,9 +589,9 @@ impl InstanceManager {
         }
 
         let effective = &mut self.instances[index];
-        if effective.1 != layers || effective.2 != not_shadow_caster {
+        if effective.1 != layers || effective.2 != casting {
             effective.1 = layers;
-            effective.2 = not_shadow_caster;
+            effective.2 = casting;
             self.visibility_generation += 1;
         }
         if *self.instance_raster_bins.get(slot) != raster_bin {
@@ -614,13 +614,17 @@ impl InstanceManager {
 }
 
 /// The raster bin of an instance whose material has a masked bin (`None` while it is not ready),
-/// and its visibility: no meshlet shadow, and no render layer while the bin is not ready.
+/// and its visibility: a caster casts in the per-view shadow views (cascades, point and spot lights,
+/// through the bins' depth-only rasters) but not in a virtual shadow map, whose batched chain has no
+/// masked bins yet; no render layer while the bin is not ready.
 fn masked_instance_state(
     bin: Option<u32>,
     layers: &mut RenderLayers,
-    not_shadow_caster: &mut bool,
+    casting: &mut ShadowCasting,
 ) -> u32 {
-    *not_shadow_caster = true;
+    if *casting == ShadowCasting::All {
+        *casting = ShadowCasting::NotVirtual;
+    }
     match bin {
         Some(bin) => bin,
         None => {
@@ -869,40 +873,61 @@ mod tests {
         words[index / 32] & (1 << (index % 32)) == 0
     }
 
+    fn words(layers: RenderLayers, casting: ShadowCasting, view: InstanceView) -> Vec<u32> {
+        let instances = [(MainEntity::from(Entity::PLACEHOLDER), layers, casting)];
+        instance_visibility_words(&instances, &RenderLayers::default(), view)
+    }
+
     #[test]
-    fn a_masked_instance_draws_in_the_camera_but_casts_no_meshlet_shadow() {
+    fn a_masked_caster_draws_in_the_camera_and_the_per_view_shadow_views_but_not_the_vsm() {
         let mut layers = RenderLayers::default();
-        let mut not_shadow_caster = false;
-        assert_eq!(
-            masked_instance_state(Some(2), &mut layers, &mut not_shadow_caster),
-            2
+        let mut casting = ShadowCasting::All;
+        assert_eq!(masked_instance_state(Some(2), &mut layers, &mut casting), 2);
+        assert_eq!(casting, ShadowCasting::NotVirtual);
+        assert!(visible(
+            &words(layers.clone(), casting, InstanceView::Camera),
+            0
+        ));
+        assert!(
+            visible(&words(layers.clone(), casting, InstanceView::Shadow), 0),
+            "cascades, point and spot lights draw it through its bin's depth-only rasters"
         );
-        let instances = [(
-            MainEntity::from(Entity::PLACEHOLDER),
-            layers,
-            not_shadow_caster,
-        )];
-        let camera = instance_visibility_words(&instances, &RenderLayers::default(), false);
-        let shadow = instance_visibility_words(&instances, &RenderLayers::default(), true);
-        assert!(visible(&camera, 0));
-        assert!(!visible(&shadow, 0));
+        assert!(
+            !visible(&words(layers, casting, InstanceView::VirtualShadow), 0),
+            "the virtual shadow map's chain has no masked bins: it would draw it without its mask"
+        );
+    }
+
+    #[test]
+    fn a_masked_instance_that_casts_no_shadow_stays_out_of_every_shadow_view() {
+        let mut layers = RenderLayers::default();
+        let mut casting = ShadowCasting::None;
+        masked_instance_state(Some(1), &mut layers, &mut casting);
+        assert_eq!(casting, ShadowCasting::None);
+        assert!(!visible(&words(layers, casting, InstanceView::Shadow), 0));
+    }
+
+    #[test]
+    fn an_opaque_caster_draws_in_every_shadow_view() {
+        for view in [InstanceView::Shadow, InstanceView::VirtualShadow] {
+            assert!(visible(
+                &words(RenderLayers::default(), ShadowCasting::All, view),
+                0
+            ));
+        }
     }
 
     #[test]
     fn a_masked_instance_whose_bin_is_not_ready_is_not_drawn() {
         let mut layers = RenderLayers::default();
-        let mut not_shadow_caster = false;
-        assert_eq!(
-            masked_instance_state(None, &mut layers, &mut not_shadow_caster),
-            0
-        );
-        let instances = [(
-            MainEntity::from(Entity::PLACEHOLDER),
-            layers,
-            not_shadow_caster,
-        )];
-        let camera = instance_visibility_words(&instances, &RenderLayers::default(), false);
-        assert!(!visible(&camera, 0), "drawn without its mask");
+        let mut casting = ShadowCasting::All;
+        assert_eq!(masked_instance_state(None, &mut layers, &mut casting), 0);
+        for view in [InstanceView::Camera, InstanceView::Shadow] {
+            assert!(
+                !visible(&words(layers.clone(), casting, view), 0),
+                "drawn without its mask"
+            );
+        }
     }
 
     fn entity(index: u32) -> MainEntity {
@@ -1009,7 +1034,7 @@ mod tests {
         assert!(manager.visibility_generation > generation);
         assert_eq!(manager.scene_instance_count, 4, "slot 3 is still in use");
         let all = RenderLayers::from_layers(&[0, 1, 2, 3]);
-        let words = instance_visibility_words(&manager.instances, &all, true);
+        let words = instance_visibility_words(&manager.instances, &all, InstanceView::Shadow);
         assert!(visible(&words, 0) && visible(&words, 3));
         assert!(!visible(&words, 1), "hidden");
         assert!(!visible(&words, 2), "freed");
@@ -1017,11 +1042,11 @@ mod tests {
         // A new instance takes the free slot; the hidden one keeps its own.
         manager.set_instance(entity(9), instance(0.0, 0.0));
         frame(&mut manager);
-        let words = instance_visibility_words(&manager.instances, &all, false);
+        let words = instance_visibility_words(&manager.instances, &all, InstanceView::Camera);
         assert!(visible(&words, 2));
         manager.set_instance(entity(1), instance(0.0, 0.0));
         frame(&mut manager);
-        let words = instance_visibility_words(&manager.instances, &all, false);
+        let words = instance_visibility_words(&manager.instances, &all, InstanceView::Camera);
         assert!(visible(&words, 1), "shown again in its old slot");
 
         // Freeing the last slots lowers the instance count.

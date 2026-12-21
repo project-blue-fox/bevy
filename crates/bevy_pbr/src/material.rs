@@ -287,6 +287,11 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
     ///
     /// The material's bind group is bound at `MATERIAL_BIND_GROUP` as in the other passes.
     ///
+    /// Both entry points are also compiled for shadow views (directional cascades, point and spot
+    /// lights) without `MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT`: the visibility buffer is then a
+    /// depth-only `R32Uint` texture, which the two imported writes handle. Virtual shadow maps do not
+    /// draw masked meshlets yet.
+    ///
     /// This is part of an experimental feature, and is unnecessary to implement unless you are using `MeshletMesh`'s.
     #[cfg(feature = "meshlet")]
     fn meshlet_mesh_mask_shader() -> ShaderRef {
