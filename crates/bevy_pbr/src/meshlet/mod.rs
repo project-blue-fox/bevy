@@ -6,6 +6,7 @@ mod capacity;
 mod from_mesh;
 mod instance_manager;
 mod instance_slots;
+mod lod_error;
 mod material_pipeline_prepare;
 mod material_shade_nodes;
 mod meshlet_mesh_manager;
@@ -36,9 +37,11 @@ pub use self::from_mesh::{
     MeshToMeshletMeshConversionError, MeshletBuildOptions,
     MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
 };
+pub use self::lod_error::MeshletLodError;
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
     instance_manager::extract_meshlet_mesh_entities,
+    lod_error::extract_meshlet_lod_error,
     material_pipeline_prepare::{
         MeshletViewMaterialsDeferredGBufferPrepass, MeshletViewMaterialsMainOpaquePass,
         MeshletViewMaterialsPrepass,
@@ -180,6 +183,7 @@ impl Plugin for MeshletPlugin {
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
             .insert_resource(capacity_report.clone())
+            .init_resource::<MeshletLodError>()
             .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
             .add_systems(
                 bevy_app::PostUpdate,
@@ -210,6 +214,7 @@ impl Plugin for MeshletPlugin {
         render_app
             .insert_resource(InstanceManager::new())
             .init_resource::<MeshletRasterBins>()
+            .init_resource::<MeshletLodError>()
             .insert_resource(capacity_report)
             .add_systems(
                 RenderGraph,
@@ -236,7 +241,10 @@ impl Plugin for MeshletPlugin {
                 )
                     .chain(),
             )
-            .add_systems(ExtractSchedule, extract_meshlet_mesh_entities)
+            .add_systems(
+                ExtractSchedule,
+                (extract_meshlet_mesh_entities, extract_meshlet_lod_error),
+            )
             .add_systems(
                 Render,
                 (

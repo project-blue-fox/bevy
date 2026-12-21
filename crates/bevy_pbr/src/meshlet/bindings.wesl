@@ -191,17 +191,17 @@ var<immediate> constants: Constants;
 
 // Capacity statistics of the culling queues, see `MeshletCapacity` (the last binding of each culling pass).
 @if(MESHLET_INSTANCE_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 @if(MESHLET_INSTANCE_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
+@group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 @if(MESHLET_BVH_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
+@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 @if(MESHLET_BVH_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
+@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 @if(MESHLET_CLUSTER_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
+@group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 @if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(11) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
+@group(0) @binding(11) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 
 // Indices into `meshlet_capacity_stats` (keep in step with `MeshletCapacity::from_stats`).
 const CAPACITY_REFUSED_WRITES = 0u;
@@ -215,6 +215,7 @@ const CAPACITY_RASTER_BACK = 7u;
 const CAPACITY_MASKED_STAGING = 8u;
 /// Not a queue: masked clusters the scatter moved to a software raster range, summed over the frame.
 const CAPACITY_MASKED_SOFTWARE = 9u;
+// Slot 10 is the frame's LOD threshold, written by the CPU and only read back (`capacity.rs`).
 
 // Whether a queue write at a slot fits: `needed` slots of the queue in use from `stat`'s end. A write
 // that does not fit is counted and must be skipped; Bevy's shaders run without bounds checks, so it
@@ -229,7 +230,7 @@ fn queue_write_fits(fits: bool, stat: u32, needed: u32) -> bool {
 }
 
 @if(MESHLET_BVH_CULLING_PASS)
-struct Constants { read_from_front: u32, rightmost_slot: u32, level: u32, dispatch_width: u32 }
+struct Constants { read_from_front: u32, rightmost_slot: u32, level: u32, dispatch_width: u32, lod_error_pixels: f32 }
 @if(MESHLET_BVH_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -266,7 +267,7 @@ var<immediate> constants: Constants;
 }
 
 @if(MESHLET_CLUSTER_CULLING_PASS)
-struct Constants { rightmost_slot: u32, masked_staging_slots: u32, dispatch_width: u32 }
+struct Constants { rightmost_slot: u32, masked_staging_slots: u32, dispatch_width: u32, lod_error_pixels: f32 }
 @if(MESHLET_CLUSTER_CULLING_PASS) {
 var<immediate> constants: Constants;
 

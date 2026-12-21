@@ -5,6 +5,7 @@ use super::{
     instance_manager::{InstanceManager, InstanceVisibilityBits},
     meshlet_mesh_manager::MeshletMeshManager,
     resource_manager::{InstanceView, ResourceManager},
+    MeshletLodError,
 };
 use crate::virtual_shadows::{ViewVirtualShadowMap, VirtualShadowMapState};
 use bevy_asset::{load_embedded_asset, AssetServer};
@@ -20,15 +21,14 @@ use bevy_render::{
 use bevy_utils::default;
 
 /// Byte offsets into `CullState` (`virtual_shadow_cull.wesl`).
-const STATE_SIZE: u64 = 96;
+const STATE_SIZE: u64 = 104;
+/// `window_dropped` and `window_needed` of the state: the numbers since the last readback.
+const STATS_WINDOW: u64 = 96;
 const BVH_COUNT: [u64; 2] = [0, 4];
 const BVH_DISPATCH: [u64; 2] = [16, 28];
 const CLUSTER_DISPATCH: u64 = 40;
 const SW_DISPATCH: u64 = 52;
 const HW_DRAW: u64 = 64;
-
-/// The LOD threshold: clusters whose simplification error is below this many texels of their level.
-const LOD_THRESHOLD_TEXELS: f32 = 1.0;
 
 #[derive(Resource)]
 pub(crate) struct MeshletVirtualShadowPipelines {
@@ -167,8 +167,13 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
     instance_manager: Res<InstanceManager>,
     mut boxes: ResMut<crate::virtual_shadows::VirtualShadowCasterBoxes>,
     mut had_views: Local<bool>,
+    mut last_texels: Local<Option<f32>>,
+    lod_error: Res<MeshletLodError>,
     views: Query<(), With<ViewVirtualShadowMap>>,
 ) {
+    if shadow_threshold_changed(&mut last_texels, lod_error.shadow_texels) {
+        boxes.invalidate_all();
+    }
     if views.is_empty() {
         *had_views = false;
         return;
@@ -185,6 +190,13 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
         }
     }
     *had_views = true;
+}
+
+/// Whether the shadow map's LOD threshold differs from the last frame's: the pages cached so far hold
+/// the old threshold's cut and must not mix with freshly rendered ones. The first frame does not count
+/// (a new map renders every page anyway).
+fn shadow_threshold_changed(last: &mut Option<f32>, now: f32) -> bool {
+    last.replace(now).is_some_and(|before| before != now)
 }
 
 /// Render world: the per-camera resources of the meshlet virtual shadow chain.
@@ -414,6 +426,7 @@ pub fn meshlet_virtual_shadow_raster(
     pipeline_cache: Res<PipelineCache>,
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
+    lod_error: Res<MeshletLodError>,
     timers: Option<Res<crate::virtual_shadows::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
@@ -457,13 +470,16 @@ pub fn meshlet_virtual_shadow_raster(
         bytes[0..4].copy_from_slice(&instance_manager.scene_instance_count.to_le_bytes());
         bytes[4..8].copy_from_slice(&rightmost_slot.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::from(read_from_a).to_le_bytes());
-        bytes[12..16].copy_from_slice(&LOD_THRESHOLD_TEXELS.to_le_bytes());
+        bytes[12..16].copy_from_slice(&lod_error.shadow_texels.to_le_bytes());
         bytes[16..20].copy_from_slice(&dispatch_width.to_le_bytes());
         bytes
     };
 
     let encoder = ctx.command_encoder();
     encoder.push_debug_group("meshlet_virtual_shadow");
+    if vsm_state.take_stats_window() {
+        encoder.clear_buffer(&resources.state, STATS_WINDOW, Some(8));
+    }
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("meshlet_virtual_shadow_cull_instances"),
@@ -553,4 +569,22 @@ pub fn meshlet_virtual_shadow_raster(
     }
     encoder.copy_buffer_to_buffer(&resources.state, 0, vsm_state.raster_stats(), 0, STATE_SIZE);
     encoder.pop_debug_group();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_pages_are_rendered_again_only_when_the_threshold_changes() {
+        let mut last = None;
+        assert!(
+            !shadow_threshold_changed(&mut last, 1.0),
+            "a new map renders all"
+        );
+        assert!(!shadow_threshold_changed(&mut last, 1.0));
+        assert!(shadow_threshold_changed(&mut last, 2.0), "coarser");
+        assert!(!shadow_threshold_changed(&mut last, 2.0));
+        assert!(shadow_threshold_changed(&mut last, 1.0), "finer again");
+    }
 }

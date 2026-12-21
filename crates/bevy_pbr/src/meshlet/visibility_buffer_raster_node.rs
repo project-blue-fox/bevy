@@ -2,6 +2,7 @@ use super::{
     pipelines::MeshletPipelines,
     raster_bins::MeshletRasterBins,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
+    MeshletLodError,
 };
 use crate::{CachedShadowView, LightEntity, ShadowView, ViewLightEntities};
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -47,6 +48,7 @@ pub fn meshlet_visibility_buffer_raster(
         Without<CachedShadowView>,
     >,
     resource_manager: Res<ResourceManager>,
+    lod_error: Res<MeshletLodError>,
     timers: Option<Res<crate::virtual_shadows::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
@@ -111,6 +113,8 @@ pub fn meshlet_visibility_buffer_raster(
         .render_device()
         .limits()
         .max_compute_workgroups_per_dimension;
+    // One threshold for every cull pass of the frame (`MeshletLodError`), as the immediates' bits.
+    let lod_error = lod_error.pixels.to_bits();
 
     // The masked raster bins. A bin whose pipeline is missing draws nothing this frame.
     let camera_masked_bins = masked_bins(
@@ -158,6 +162,7 @@ pub fn meshlet_visibility_buffer_raster(
         previous_view_offset,
         sized_viewport.as_ref(),
         max_compute_workgroups_per_dimension,
+        lod_error,
         None,
     );
 
@@ -280,6 +285,7 @@ pub fn meshlet_visibility_buffer_raster(
             previous_view_offset,
             None,
             max_compute_workgroups_per_dimension,
+            lod_error,
             timers.and_then(|t| t.span_begin_compute(cascade_span)),
         );
 
@@ -414,6 +420,7 @@ fn cull_and_raster_view(
     previous_view_offset: &PreviousViewUniformOffset,
     viewport: Option<&Viewport>,
     max_compute_workgroups_per_dimension: u32,
+    lod_error: u32,
     first_pass_timestamp_writes: Option<ComputePassTimestampWrites>,
 ) {
     ctx.command_encoder().push_debug_group("meshlet_first_pass");
@@ -438,6 +445,7 @@ fn cull_and_raster_view(
             view_offset,
             previous_view_offset,
             max_compute_workgroups_per_dimension,
+            lod_error,
         );
         reserve_and_scatter_raster_bins(
             &mut pass,
@@ -508,6 +516,7 @@ fn cull_and_raster_view(
             view_offset,
             previous_view_offset,
             max_compute_workgroups_per_dimension,
+            lod_error,
         );
         reserve_and_scatter_raster_bins(
             &mut pass,
@@ -581,6 +590,7 @@ fn first_cull(
     view_offset: &ViewUniformOffset,
     previous_view_offset: &PreviousViewUniformOffset,
     max_compute_workgroups_per_dimension: u32,
+    lod_error: u32,
 ) {
     pass.push_debug_group("meshlet_first_instance_cull");
     set_cull_state(
@@ -622,6 +632,7 @@ fn first_cull(
                 meshlet_view_resources.rightmost_slot,
                 level,
                 max_compute_workgroups_per_dimension,
+                lod_error,
             ],
         );
         pass.dispatch_workgroups_indirect(
@@ -647,6 +658,7 @@ fn first_cull(
             meshlet_view_resources.rightmost_slot,
             meshlet_view_resources.masked_staging_slots,
             max_compute_workgroups_per_dimension,
+            lod_error,
         ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.front_meshlet_cull_dispatch, 0);
@@ -667,6 +679,7 @@ fn second_cull(
     view_offset: &ViewUniformOffset,
     previous_view_offset: &PreviousViewUniformOffset,
     max_compute_workgroups_per_dimension: u32,
+    lod_error: u32,
 ) {
     pass.push_debug_group("meshlet_second_instance_cull");
     set_cull_state(
@@ -703,6 +716,7 @@ fn second_cull(
                 meshlet_view_resources.rightmost_slot,
                 level,
                 max_compute_workgroups_per_dimension,
+                lod_error,
             ],
         );
         pass.dispatch_workgroups_indirect(
@@ -728,6 +742,7 @@ fn second_cull(
             meshlet_view_resources.rightmost_slot,
             meshlet_view_resources.masked_staging_slots,
             max_compute_workgroups_per_dimension,
+            lod_error,
         ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.back_meshlet_cull_dispatch, 0);

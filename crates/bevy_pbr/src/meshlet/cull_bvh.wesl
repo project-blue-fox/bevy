@@ -58,7 +58,7 @@ fn cull_bvh(
     let parent_error = get_aabb_error(&aabb_error_offset);
     let lod_sphere = (*bvh_node).lod_bounds[subnode];
 
-    let parent_is_imperceptible = lod_error_is_imperceptible(lod_sphere, parent_error, instance_id);
+    let parent_is_imperceptible = lod_error_is_imperceptible(lod_sphere, parent_error, instance_id, constants.lod_error_pixels);
     // Error and frustum cull, in both passes
     if parent_is_imperceptible || !aabb_in_frustum(aabb, instance_id) { return; }
 
