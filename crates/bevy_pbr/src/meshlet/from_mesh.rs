@@ -33,6 +33,22 @@ pub const MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR: u8 = 4;
 
 const CENTIMETERS_PER_METER: f32 = 100.0;
 
+/// The most a card may grow in one level (linear scale), see
+/// [`MeshletBuildOptions::preserve_card_area`].
+const MAX_CARD_GROWTH: f32 = 2.0;
+
+/// Options of [`MeshletMesh::from_mesh_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshletBuildOptions {
+    /// For alpha-masked foliage made of cards (separate quads). Simplifying a group of cards can only
+    /// collapse or drop whole cards, so a coarser level covers less area and the foliage thins out
+    /// with distance. With this option, after each group is simplified the connected pieces that
+    /// survive (and touch no locked vertex) grow about their centres so the group's summed triangle
+    /// area stays what it was, at most [`MAX_CARD_GROWTH`] per level. The growth is added to the
+    /// group's error, so the coarser level is chosen only where the growth is small on screen.
+    pub preserve_card_area: bool,
+}
+
 impl MeshletMesh {
     /// Process a [`Mesh`] to generate a [`MeshletMesh`].
     ///
@@ -83,6 +99,21 @@ impl MeshletMesh {
         vertex_position_quantization_factor: u8,
         locked_vertices: &[bool],
     ) -> Result<Self, MeshToMeshletMeshConversionError> {
+        Self::from_mesh_with_options(
+            mesh,
+            vertex_position_quantization_factor,
+            locked_vertices,
+            MeshletBuildOptions::default(),
+        )
+    }
+
+    /// Like [`MeshletMesh::from_mesh_with_locks`], with [`MeshletBuildOptions`].
+    pub fn from_mesh_with_options(
+        mesh: &Mesh,
+        vertex_position_quantization_factor: u8,
+        locked_vertices: &[bool],
+        options: MeshletBuildOptions,
+    ) -> Result<Self, MeshToMeshletMeshConversionError> {
         let s = debug_span!("build meshlet mesh");
         let _e = s.enter();
 
@@ -96,22 +127,29 @@ impl MeshletMesh {
         }
 
         // Get meshlet vertices
-        let vertex_buffer = mesh.create_packed_vertex_buffer_data();
+        // Grows when cards grow (`MeshletBuildOptions::preserve_card_area`): a grown card gets new
+        // vertices, the finer levels keep the old ones.
+        let mut vertex_buffer = mesh.create_packed_vertex_buffer_data();
         let vertex_stride = mesh.get_vertex_size() as usize;
-        let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
-        let vertex_normals = bytemuck::cast_slice(&vertex_buffer[12..16]);
+        let vertex_count = vertex_buffer.len() / vertex_stride;
 
         // Generate a position-only vertex buffer for determining triangle/meshlet connectivity
-        let position_only_vertex_remap = generate_position_remap(&vertices);
+        let mut position_only_vertex_remap = generate_position_remap(
+            &VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap(),
+        );
 
         // Split the mesh into an initial list of meshlets (LOD 0)
-        let (mut meshlets, mut cull_data) =
-            compute_meshlets(&indices, &vertices, &position_only_vertex_remap, None);
+        let (mut meshlets, mut cull_data) = compute_meshlets(
+            &indices,
+            &VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap(),
+            &position_only_vertex_remap,
+            None,
+        );
 
-        let mut vertex_locks = vec![false; vertices.vertex_count];
+        let mut vertex_locks = vec![false; vertex_count];
 
         // The caller's locks, by position: a vertex shares the lock of every vertex at its position
-        let mut position_user_locks = vec![false; vertices.vertex_count];
+        let mut position_user_locks = vec![false; vertex_count];
         for (vertex_id, _) in locked_vertices
             .iter()
             .enumerate()
@@ -154,6 +192,8 @@ impl MeshletMesh {
                 &position_user_locks,
             );
 
+            let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
+            let vertex_normals = bytemuck::cast_slice(&vertex_buffer[12..16]);
             let simplified = groups.par_chunk_map(AsyncComputeTaskPool::get(), 1, |_, groups| {
                 let mut group = groups[0].clone();
 
@@ -185,16 +225,86 @@ impl MeshletMesh {
                 }
                 group.parent_error = group_error;
 
-                // Build new meshlets using the simplified group
-                let new_meshlets = compute_meshlets(
-                    &simplified_group_indices,
-                    &vertices,
-                    &position_only_vertex_remap,
-                    Some((group.lod_bounds, group.parent_error)),
-                );
+                // Build new meshlets using the simplified group (with grown cards: after they grew)
+                let new_meshlets = (!options.preserve_card_area).then(|| {
+                    compute_meshlets(
+                        &simplified_group_indices,
+                        &vertices,
+                        &position_only_vertex_remap,
+                        Some((group.lod_bounds, group.parent_error)),
+                    )
+                });
 
-                Ok((group, new_meshlets))
+                Ok((group, simplified_group_indices, new_meshlets))
             });
+
+            let simplified: Vec<_> = if options.preserve_card_area {
+                // Grow the surviving cards of each group (serial: new vertices are appended), then
+                // build the new meshlets from the grown vertices.
+                let mut grown = Vec::with_capacity(simplified.len());
+                for result in simplified {
+                    let (mut group, mut indices, _) = match result {
+                        Ok(ok) => ok,
+                        Err(group) => {
+                            grown.push(Err(group));
+                            continue;
+                        }
+                    };
+                    let original = group_indices(&group, &meshlets);
+                    if let Some(growth) = grow_cards(
+                        &original,
+                        &indices,
+                        &vertex_buffer,
+                        vertex_stride,
+                        &vertex_locks,
+                    ) {
+                        let first_new = (vertex_buffer.len() / vertex_stride) as u32;
+                        let mut new_ids = HashMap::<u32, u32>::default();
+                        let mut new_positions = HashMap::<u32, u32>::default();
+                        for (k, (source, position)) in growth.vertices.iter().enumerate() {
+                            let id = first_new + k as u32;
+                            new_ids.insert(*source, id);
+                            let start = *source as usize * vertex_stride;
+                            vertex_buffer.extend_from_within(start..start + vertex_stride);
+                            let at = id as usize * vertex_stride;
+                            vertex_buffer[at..at + 12]
+                                .copy_from_slice(bytemuck::bytes_of(position));
+                            // Vertices at one position before still share one after.
+                            let shared = *new_positions
+                                .entry(position_only_vertex_remap[*source as usize])
+                                .or_insert(id);
+                            position_only_vertex_remap.push(shared);
+                            vertex_locks.push(false);
+                            position_user_locks.push(false);
+                        }
+                        for index in &mut indices {
+                            if let Some(id) = new_ids.get(index) {
+                                *index = *id;
+                            }
+                        }
+                        group.parent_error += growth.extra_error;
+                    }
+                    grown.push(Ok((group, indices)));
+                }
+                let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
+                grown.par_chunk_map(AsyncComputeTaskPool::get(), 1, |_, grown| {
+                    let (group, indices) = grown[0].as_ref().map_err(Clone::clone)?;
+                    Ok((
+                        group.clone(),
+                        compute_meshlets(
+                            indices,
+                            &vertices,
+                            &position_only_vertex_remap,
+                            Some((group.lod_bounds, group.parent_error)),
+                        ),
+                    ))
+                })
+            } else {
+                simplified
+                    .into_iter()
+                    .map(|result| result.map(|(group, _, meshlets)| (group, meshlets.unwrap())))
+                    .collect()
+            };
 
             let first_group = all_groups.len() as u32;
             let mut passed_tris = 0;
@@ -565,16 +675,9 @@ fn lock_group_borders(
     }
 }
 
-fn simplify_meshlet_group(
-    group: &TempMeshletGroup,
-    meshlets: &Meshlets,
-    vertices: &VertexDataAdapter<'_>,
-    vertex_normals: &[f32],
-    vertex_stride: usize,
-    vertex_locks: &[bool],
-) -> Option<(Vec<u32>, f32)> {
-    // Build a new index buffer into the mesh vertex data by combining all meshlet data in the group
-    let group_indices = group
+/// A new index buffer into the mesh vertex data combining all meshlet data in the group.
+fn group_indices(group: &TempMeshletGroup, meshlets: &Meshlets) -> Vec<u32> {
+    group
         .meshlets
         .iter()
         .flat_map(|&meshlet_id| {
@@ -584,7 +687,124 @@ fn simplify_meshlet_group(
                 .iter()
                 .map(|&meshlet_index| meshlet.vertices[meshlet_index as usize])
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// What [`grow_cards`] does to a simplified group.
+struct CardGrowth {
+    /// One new vertex per vertex of a grown piece: the vertex it copies and its new position.
+    vertices: Vec<(u32, Vec3)>,
+    /// How far the farthest vertex moved, added to the group's error.
+    extra_error: f32,
+}
+
+/// [`MeshletBuildOptions::preserve_card_area`] for one group: the pieces of `simplified` (triangles
+/// connected through shared positions) that hold no locked vertex grow about their area-weighted
+/// centres by one factor, so the summed area of `simplified` matches `original` again (the growth
+/// capped at [`MAX_CARD_GROWTH`]). `None` when nothing was lost or nothing can grow.
+fn grow_cards(
+    original: &[u32],
+    simplified: &[u32],
+    vertex_buffer: &[u8],
+    vertex_stride: usize,
+    vertex_locks: &[bool],
+) -> Option<CardGrowth> {
+    let position =
+        |v: u32| *bytemuck::from_bytes::<Vec3>(&vertex_buffer[v as usize * vertex_stride..][..12]);
+    let area = |t: &[u32; 3]| {
+        let (a, b, c) = (position(t[0]), position(t[1]), position(t[2]));
+        (b - a).cross(c - a).length() * 0.5
+    };
+    let original_area: f32 = original.as_chunks::<3>().0.iter().map(area).sum();
+    let simplified_area: f32 = simplified.as_chunks::<3>().0.iter().map(area).sum();
+    if simplified_area >= original_area * 0.999 {
+        return None;
+    }
+
+    // Pieces by shared positions (quantized to the bit, like meshopt's position remap).
+    let key = |v: u32| position(v).to_array().map(f32::to_bits);
+    let mut parent: HashMap<[u32; 3], [u32; 3]> = HashMap::default();
+    fn find(parent: &mut HashMap<[u32; 3], [u32; 3]>, mut k: [u32; 3]) -> [u32; 3] {
+        while let Some(&p) = parent.get(&k) {
+            if p == k {
+                break;
+            }
+            k = p;
+        }
+        k
+    }
+    for t in simplified.as_chunks::<3>().0 {
+        let roots = t.iter().map(|&v| {
+            let k = key(v);
+            parent.entry(k).or_insert(k);
+            find(&mut parent, k)
+        });
+        let roots: SmallVec<[[u32; 3]; 3]> = roots.collect();
+        for r in &roots[1..] {
+            parent.insert(*r, roots[0]);
+        }
+    }
+
+    #[derive(Default)]
+    struct Piece {
+        area: f32,
+        weighted_centre: Vec3,
+        locked: bool,
+    }
+    let mut pieces: HashMap<[u32; 3], Piece> = HashMap::default();
+    for t in simplified.as_chunks::<3>().0 {
+        let root = find(&mut parent, key(t[0]));
+        let piece = pieces.entry(root).or_default();
+        let a = area(t);
+        piece.area += a;
+        piece.weighted_centre += a * (position(t[0]) + position(t[1]) + position(t[2])) / 3.0;
+        piece.locked |= t.iter().any(|&v| vertex_locks[v as usize]);
+    }
+    let (fixed, free) = pieces.values().fold((0.0, 0.0), |(fixed, free), p| {
+        if p.locked || p.area <= 0.0 {
+            (fixed + p.area, free)
+        } else {
+            (fixed, free + p.area)
+        }
+    });
+    if free <= 0.0 || original_area <= fixed {
+        return None;
+    }
+    let scale = ((original_area - fixed) / free).sqrt().min(MAX_CARD_GROWTH);
+    if scale <= 1.0 {
+        return None;
+    }
+
+    let mut growth = CardGrowth {
+        vertices: Vec::new(),
+        extra_error: 0.0,
+    };
+    let mut done = HashMap::<u32, ()>::default();
+    for &v in simplified {
+        if done.insert(v, ()).is_some() {
+            continue;
+        }
+        let piece = &pieces[&find(&mut parent, key(v))];
+        if piece.locked || piece.area <= 0.0 {
+            continue;
+        }
+        let centre = piece.weighted_centre / piece.area;
+        let offset = position(v) - centre;
+        growth.vertices.push((v, centre + offset * scale));
+        growth.extra_error = growth.extra_error.max(offset.length() * (scale - 1.0));
+    }
+    Some(growth)
+}
+
+fn simplify_meshlet_group(
+    group: &TempMeshletGroup,
+    meshlets: &Meshlets,
+    vertices: &VertexDataAdapter<'_>,
+    vertex_normals: &[f32],
+    vertex_stride: usize,
+    vertex_locks: &[bool],
+) -> Option<(Vec<u32>, f32)> {
+    let group_indices = group_indices(group, meshlets);
 
     // Simplify the group to ~50% triangle count
     let mut error = 0.0;
@@ -1328,6 +1548,179 @@ mod tests {
             1.0,
             "with locks every level keeps every border vertex"
         );
+    }
+
+    /// A field of `CARDS` x `CARDS` separate quads (leaf cards), each `CARD` wide, `SPACING` apart,
+    /// sharing no vertex.
+    const CARDS: usize = 40;
+    const CARD: f32 = 0.3;
+    fn card_field() -> Mesh {
+        let (mut positions, mut normals, mut uvs, mut indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for j in 0..CARDS {
+            for i in 0..CARDS {
+                let (x, z) = (i as f32 * SPACING, j as f32 * SPACING);
+                let y = bevy_math::ops::sin(x * 0.7 + z * 0.3) * 0.5;
+                let first = positions.len() as u32;
+                for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                    positions.push([x + u * CARD, y + v * 0.1, z + v * CARD]);
+                    normals.push([0.0, 1.0, 0.0]);
+                    uvs.push([u, v]);
+                }
+                indices.extend_from_slice(&[
+                    first,
+                    first + 2,
+                    first + 1,
+                    first,
+                    first + 3,
+                    first + 2,
+                ]);
+            }
+        }
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    /// The summed triangle area of the LOD cut at every error the mesh has (a meshlet is in the cut
+    /// at `t` when its own error is at most `t` and its group's parent error above `t`), coarsest
+    /// last, with the number of triangles of each cut.
+    fn cut_areas(mesh: &MeshletMesh) -> Vec<(f32, f32, usize)> {
+        // Parent error per meshlet, from the BVH leaves.
+        let mut parent = vec![-1.0; mesh.meshlets.len()];
+        for node in mesh.bvh.iter() {
+            for i in 0..8 {
+                let count = node.child_counts[i];
+                if count == 0 || count == u8::MAX {
+                    continue;
+                }
+                let first = node.aabbs[i].child_offset as usize;
+                for p in &mut parent[first..first + count as usize] {
+                    *p = node.aabbs[i].error;
+                }
+            }
+        }
+        let triangles = triangles_by_meshlet(mesh);
+        let own: Vec<f32> = mesh
+            .meshlet_cull_data
+            .iter()
+            .map(|c| c.aabb.error)
+            .collect();
+        let mut errors: Vec<f32> = own.clone();
+        errors.sort_by(f32::total_cmp);
+        errors.dedup();
+        errors
+            .into_iter()
+            .map(|t| {
+                let (mut area, mut count) = (0.0, 0);
+                for (m, tris) in triangles.iter().enumerate() {
+                    if own[m] <= t && parent[m] > t {
+                        count += tris.len();
+                        area += tris
+                            .iter()
+                            .map(|[a, b, c]| {
+                                (b - a).as_vec3().cross((c - a).as_vec3()).length() * 0.5
+                            })
+                            .sum::<f32>();
+                    }
+                }
+                (t, area, count)
+            })
+            .collect()
+    }
+
+    /// The triangles of every meshlet as quantized positions.
+    fn triangles_by_meshlet(mesh: &MeshletMesh) -> Vec<Vec<[IVec3; 3]>> {
+        let bits = BitVec::<u32, Lsb0>::from_slice(&mesh.vertex_positions);
+        mesh.meshlets
+            .iter()
+            .map(|meshlet| {
+                let widths = [
+                    meshlet.bits_per_vertex_position_channel_x as usize,
+                    meshlet.bits_per_vertex_position_channel_y as usize,
+                    meshlet.bits_per_vertex_position_channel_z as usize,
+                ];
+                let min = IVec3::new(
+                    meshlet.min_vertex_position_channel_x as i32,
+                    meshlet.min_vertex_position_channel_y as i32,
+                    meshlet.min_vertex_position_channel_z as i32,
+                );
+                let mut at = meshlet.start_vertex_position_bit as usize;
+                let mut read = |width: usize| {
+                    let value = if width == 0 {
+                        0
+                    } else {
+                        bits[at..at + width].load_le::<u32>()
+                    };
+                    at += width;
+                    value as i32
+                };
+                let vertices: Vec<IVec3> = (0..meshlet.vertex_count_minus_one as usize + 1)
+                    .map(|_| min + IVec3::new(read(widths[0]), read(widths[1]), read(widths[2])))
+                    .collect();
+                (0..meshlet.triangle_count as usize)
+                    .map(|t| {
+                        let index = |c: usize| {
+                            vertices
+                                [mesh.indices[meshlet.start_index_id as usize + t * 3 + c] as usize]
+                        };
+                        [index(0), index(1), index(2)]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn card_simplification_keeps_the_covered_area() {
+        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        let mesh = card_field();
+        let build = |cards| {
+            MeshletMesh::from_mesh_with_options(
+                &mesh,
+                MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+                &[],
+                MeshletBuildOptions {
+                    preserve_card_area: cards,
+                },
+            )
+            .unwrap()
+        };
+        let (plain, cards) = (build(false), build(true));
+        let plain_cuts = cut_areas(&plain);
+        let cuts = cut_areas(&cards);
+        let level_0 = cuts[0];
+        assert_eq!(level_0.2, CARDS * CARDS * 2, "the finest cut is the input");
+        assert!(
+            cuts.len() >= 3 && cuts.last().unwrap().2 * 4 <= level_0.2,
+            "the cards simplify at least two levels: {cuts:?}"
+        );
+        let lost = |cuts: &[(f32, f32, usize)]| {
+            cuts.iter()
+                .map(|c| 1.0 - c.1 / cuts[0].1)
+                .fold(0.0f32, |a, b| a.max(b.abs()))
+        };
+        assert!(
+            lost(&plain_cuts) > 0.2,
+            "plain simplification thins the cards: {plain_cuts:?}"
+        );
+        assert!(
+            lost(&cuts) < 0.05,
+            "card simplification keeps the area of every cut within 5 %: {cuts:?}"
+        );
+        // The cards grew, so the levels that grew them report more error than the plain build.
+        let max_error = |m: &MeshletMesh| {
+            m.meshlet_cull_data
+                .iter()
+                .map(|c| c.aabb.error)
+                .fold(0.0f32, f32::max)
+        };
+        assert!(max_error(&cards) > max_error(&plain));
     }
 
     /// `mesh` with every position scaled by `scale` and moved by `offset`.
