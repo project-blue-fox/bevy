@@ -52,8 +52,8 @@ pub struct StandardMaterial {
     /// tint the texture red.
     ///
     /// [`base_color`]: StandardMaterial::base_color
-    #[texture(1)]
-    #[sampler(2)]
+    #[texture(1, visibility(vertex, fragment, compute))]
+    #[sampler(2, visibility(vertex, fragment, compute))]
     #[dependency]
     pub base_color_texture: Option<Handle<Image>>,
 

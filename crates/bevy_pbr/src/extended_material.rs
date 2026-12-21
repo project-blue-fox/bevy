@@ -121,6 +121,15 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
+    /// Whether the extension leaves the alpha to the base material. If so and
+    /// [`Self::meshlet_mesh_mask_shader`] is [`ShaderRef::Default`], the extended material uses the
+    /// base's mask shader (`StandardMaterial`'s reads the base colour and `alpha_cutoff` through the
+    /// material's slot, which an extended material's bind group keeps).
+    #[cfg(feature = "meshlet")]
+    fn meshlet_mesh_mask_from_base() -> bool {
+        false
+    }
+
     /// Customizes the default [`RenderPipelineDescriptor`] for a specific entity using the entity's
     /// [`MaterialPipelineKey`] and [`MeshVertexBufferLayoutRef`] as input.
     /// Specialization for the base material is applied before this function is called.
@@ -333,7 +342,10 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
 
     #[cfg(feature = "meshlet")]
     fn meshlet_mesh_mask_shader() -> ShaderRef {
-        E::meshlet_mesh_mask_shader()
+        match E::meshlet_mesh_mask_shader() {
+            ShaderRef::Default if E::meshlet_mesh_mask_from_base() => B::meshlet_mesh_mask_shader(),
+            specified => specified,
+        }
     }
 
     fn specialize(
