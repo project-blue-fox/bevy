@@ -21,10 +21,12 @@ use bevy_render::{
 use core::sync::atomic::{AtomicU8, Ordering};
 use tracing::warn;
 
-use super::resource_manager::ResourceManager;
+use super::{resource_manager::ResourceManager, MeshletLodError};
 
 /// Number of statistics the shaders write (see the `CAPACITY_*` constants in `bindings.wesl`).
-const STATS: usize = 10;
+const STATS: usize = 11;
+/// The slot of the frame's [`MeshletLodError::pixels`](super::MeshletLodError), written by the CPU.
+const STAT_LOD_ERROR: usize = 10;
 const STATS_SIZE: u64 = (STATS * size_of::<u32>()) as u64;
 
 /// How much of each meshlet culling queue the busiest view of a frame needed, against its capacity.
@@ -33,7 +35,7 @@ const STATS_SIZE: u64 = (STATS * size_of::<u32>()) as u64;
 /// slots each and are filled from both ends; a sum over that capacity means the two ends met. When
 /// [`Self::refused_writes`] is not zero, some clusters or instances were not drawn that frame: raise
 /// `cluster_buffer_slots`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
 pub struct MeshletCapacity {
     /// Slots of each cluster queue (`MeshletPlugin::cluster_buffer_slots`).
     pub cluster_slots: u32,
@@ -57,6 +59,10 @@ pub struct MeshletCapacity {
     pub masked_software_clusters: u32,
     /// Queue writes skipped because they did not fit.
     pub refused_writes: u32,
+    /// [`MeshletLodError::pixels`](super::MeshletLodError) of the frame the numbers are from.
+    pub lod_error_pixels: f32,
+    /// Counts up with every frame read back, so a reader can tell new numbers from old ones.
+    pub readback: u64,
 }
 
 impl MeshletCapacity {
@@ -77,6 +83,8 @@ impl MeshletCapacity {
             cluster_candidates: stats[4].saturating_add(stats[5]),
             raster_clusters: stats[6].saturating_add(stats[7]),
             refused_writes: stats[0],
+            lod_error_pixels: f32::from_bits(stats[STAT_LOD_ERROR]),
+            readback: 0,
         }
     }
 
@@ -123,8 +131,10 @@ impl MeshletCapacityReport {
         *self.capacity.lock().unwrap()
     }
 
-    fn set(&self, capacity: MeshletCapacity) {
-        *self.capacity.lock().unwrap() = Some(capacity);
+    fn set(&self, mut capacity: MeshletCapacity) {
+        let mut published = self.capacity.lock().unwrap();
+        capacity.readback = published.map_or(0, |p| p.readback) + 1;
+        *published = Some(capacity);
     }
 
     /// The instance slots and uploads of the last finished frame.
@@ -169,11 +179,13 @@ impl CapacityStats {
     }
 }
 
-/// Publishes a finished readback and zeroes the statistics for this frame's culling passes.
+/// Publishes a finished readback and, for this frame's culling passes, zeroes the statistics and
+/// notes the LOD threshold they run with, so the numbers come back together with it.
 pub(crate) fn prepare_meshlet_capacity_stats(
     mut resource_manager: ResMut<ResourceManager>,
     report: Res<MeshletCapacityReport>,
     render_queue: Res<RenderQueue>,
+    lod_error: Res<MeshletLodError>,
 ) {
     let cluster_slots = resource_manager.cull_queue_rightmost_slot() + 1;
     let instance_candidate_slots = resource_manager.second_pass_candidate_slots();
@@ -188,18 +200,18 @@ pub(crate) fn prepare_meshlet_capacity_stats(
             .map(|view| bytemuck::pod_read_unaligned(&view[..STATS_SIZE as usize]));
         capacity.readback.unmap();
         capacity.state.store(IDLE, Ordering::Release);
-        let Some(stats) = stats else {
-            render_queue.write_buffer(&capacity.stats, 0, &[0; STATS_SIZE as usize]);
-            return;
-        };
-        report.set(MeshletCapacity::from_stats(
-            &stats,
-            cluster_slots,
-            instance_candidate_slots,
-            masked_slots,
-        ));
+        if let Some(stats) = stats {
+            report.set(MeshletCapacity::from_stats(
+                &stats,
+                cluster_slots,
+                instance_candidate_slots,
+                masked_slots,
+            ));
+        }
     }
-    render_queue.write_buffer(&capacity.stats, 0, &[0; STATS_SIZE as usize]);
+    let mut zeroed = [0_u32; STATS];
+    zeroed[STAT_LOD_ERROR] = lod_error.pixels.to_bits();
+    render_queue.write_buffer(&capacity.stats, 0, bytemuck::cast_slice(&zeroed));
 }
 
 /// After this frame's passes: copies the statistics to the readback buffer, unless it is still busy.
@@ -258,29 +270,46 @@ mod tests {
 
     #[test]
     fn both_ends_of_a_queue_add_up() {
-        let stats = [0, 10, 300, 200, 700, 400, 50, 60, 0, 0];
+        let stats = [0, 10, 300, 200, 700, 400, 50, 60, 0, 0, 0];
         let numbers = MeshletCapacity::from_stats(&stats, 1024, 64, 0);
         assert_eq!(numbers.bvh_nodes, 500);
         assert_eq!(numbers.cluster_candidates, 1100);
         assert_eq!(numbers.raster_clusters, 110);
         assert!(numbers.exceeded(), "the cluster cull queue's ends met");
-        let fine = MeshletCapacity::from_stats(&[0, 10, 1, 1, 1, 1, 1, 1, 0, 0], 1024, 64, 0);
+        let fine = MeshletCapacity::from_stats(&[0, 10, 1, 1, 1, 1, 1, 1, 0, 0, 0], 1024, 64, 0);
         assert!(!fine.exceeded());
-        let refused = MeshletCapacity::from_stats(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1024, 64, 0);
+        let refused = MeshletCapacity::from_stats(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1024, 64, 0);
         assert!(refused.exceeded());
     }
 
     #[test]
     fn masked_clusters_count_against_their_own_queue() {
-        let stats = [0, 0, 1, 1, 1, 1, 1, 1, 300, 0];
+        let stats = [0, 0, 1, 1, 1, 1, 1, 1, 300, 0, 0];
         let fits = MeshletCapacity::from_stats(&stats, 1024, 64, 512);
         assert_eq!(fits.masked_clusters, 300);
         assert!(!fits.exceeded());
         let over = MeshletCapacity::from_stats(&stats, 1024, 64, 256);
         assert!(over.exceeded(), "more masked clusters than staging slots");
         let software =
-            MeshletCapacity::from_stats(&[0, 0, 1, 1, 1, 1, 1, 1, 300, 5000], 1024, 64, 512);
+            MeshletCapacity::from_stats(&[0, 0, 1, 1, 1, 1, 1, 1, 300, 5000, 0], 1024, 64, 512);
         assert_eq!(software.masked_software_clusters, 5000);
         assert!(!software.exceeded(), "a frame's sum, not a queue");
+    }
+
+    #[test]
+    fn the_threshold_of_the_frame_comes_back_with_its_numbers() {
+        let mut stats = [0; STATS];
+        stats[STAT_LOD_ERROR] = 2.5_f32.to_bits();
+        let numbers = MeshletCapacity::from_stats(&stats, 1024, 64, 0);
+        assert_eq!(numbers.lod_error_pixels, 2.5);
+    }
+
+    #[test]
+    fn every_published_readback_counts_up() {
+        let report = MeshletCapacityReport::default();
+        report.set(MeshletCapacity::default());
+        assert_eq!(report.get().unwrap().readback, 1);
+        report.set(MeshletCapacity::default());
+        assert_eq!(report.get().unwrap().readback, 2);
     }
 }

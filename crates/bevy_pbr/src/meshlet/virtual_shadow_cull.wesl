@@ -46,7 +46,10 @@ struct CullState {
     instance_entries: atomic<u32>,        // [80] (instance, level) pairs that enter the BVH
     bvh_nodes: atomic<u32>,               // [84] BVH children kept
     clusters: atomic<u32>,                // [88] clusters rasterized
-    _pad: u32,                            // [92]
+    lod_threshold_texels: f32,            // [92] the threshold these numbers were made with
+    // Since the last readback, which a frame's own counters would miss; the CPU clears both.
+    window_dropped: atomic<u32>,          // [96] clusters and nodes dropped
+    window_needed: atomic<u32>,           // [100] most cluster slots one frame needed
 }
 
 struct Constants {
@@ -107,6 +110,12 @@ fn cull_begin() {
     atomicStore(&state.instance_entries, 0u);
     atomicStore(&state.bvh_nodes, 0u);
     atomicStore(&state.clusters, 0u);
+    // Numbers of another threshold say nothing about this one.
+    if state.lod_threshold_texels != constants.lod_threshold_texels {
+        atomicStore(&state.window_dropped, 0u);
+        atomicStore(&state.window_needed, 0u);
+    }
+    state.lod_threshold_texels = constants.lod_threshold_texels;
 }
 
 /// Whether the static casters of any page of `level_index` in the region-relative page rectangle
@@ -538,6 +547,10 @@ fn prepare_raster() {
     let hw = atomicLoad(&state.hw_draw.instance_count);
     // Software and hardware clusters share the list from both ends; never let them overlap.
     let hw_kept = min(hw, rightmost + 1u - total);
+    atomicAdd(&state.dropped, hw - hw_kept);
+    atomicAdd(&state.window_dropped, atomicLoad(&state.dropped));
+    let needed = max(atomicLoad(&state.cluster_count), atomicLoad(&state.clusters));
+    atomicMax(&state.window_needed, needed);
     atomicStore(&state.hw_draw.instance_count, hw_kept);
     atomicStore(&sw_count, total);
     atomicStore(&state.sw_dispatch.x, dispatch_x(total));

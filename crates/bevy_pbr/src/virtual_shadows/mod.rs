@@ -201,7 +201,7 @@ pub enum VirtualShadowSystems {
 }
 
 /// What the last frame's page management did, read back from the GPU (a few frames late).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VirtualShadowMapFrameStats {
     /// Pages a pixel (or the coarse levels) asked for.
     pub requested: u32,
@@ -240,6 +240,18 @@ pub struct VirtualShadowMapFrameStats {
     /// The same for the meshlet hardware raster.
     pub meshlet_fragments_written: u32,
     pub meshlet_fragments_discarded: u32,
+    /// Most cluster queue slots the meshlet chain needed in one frame since the previous readback (of
+    /// `MeshletPlugin::cluster_buffer_slots`; the chain's queues are its own, separate from the
+    /// views'). A frame that renders no page needs none.
+    pub meshlet_cluster_slots_needed: u32,
+    /// Meshlet queue writes the chain skipped since the previous readback because a queue was full:
+    /// those casters are missing from the pages until they render again.
+    pub meshlet_clusters_dropped: u32,
+    /// The LOD threshold in texels these numbers were made with (`MeshletLodError::shadow_texels`;
+    /// 0 without meshlets).
+    pub meshlet_lod_texels: f32,
+    /// Counts up with every frame read back, so a reader can tell new numbers from old ones.
+    pub readback: u64,
 }
 
 /// Page statistics of the camera's virtual shadow map, shared between the main and the render world.
@@ -255,11 +267,13 @@ impl VirtualShadowMapStats {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn set(&self, stats: VirtualShadowMapFrameStats) {
-        *self
+    fn set(&self, mut stats: VirtualShadowMapFrameStats) {
+        let mut published = self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats.readback = published.map_or(0, |p| p.readback) + 1;
+        *published = Some(stats);
     }
 }
 
@@ -351,9 +365,16 @@ const ALLOC_STATE_SIZE: u64 = 116;
 const ALLOC_DISPATCH_OFFSET: u64 = 76;
 const CLEAR_DISPATCH_OFFSET: u64 = 88;
 /// Bytes of raster counters read back after the page statistics.
-const RASTER_STATS_SIZE: u64 = 96;
+const RASTER_STATS_SIZE: u64 = 104;
 /// Bytes of the standard-mesh counters (`vsm_stats` in `mesh_preprocess.wesl`), read back last.
 const STANDARD_STATS_SIZE: u64 = 48;
+/// The meshlet chain's (most cluster slots one frame needed, clusters dropped, LOD threshold in
+/// texels) from the words of its `CullState` (`virtual_shadow_cull.wesl`): the first two since the
+/// last readback, since a frame between two readbacks can be the only one that overflows.
+fn meshlet_numbers(state: &[u32]) -> (u32, u32, f32) {
+    (state[25], state[24], f32::from_bits(state[23]))
+}
+
 /// The readback: page statistics, meshlet counters, standard-mesh counters.
 const READBACK_SIZE: u64 = ALLOC_STATE_SIZE + RASTER_STATS_SIZE + STANDARD_STATS_SIZE;
 
@@ -361,12 +382,18 @@ const READBACK_SIZE: u64 = ALLOC_STATE_SIZE + RASTER_STATS_SIZE + STANDARD_STATS
 /// [`ShadowCasterChanges`], plus what render-world code adds before [`VirtualShadowSystems::Prepare`]
 /// (meshlet instances that appear in or leave the GPU scene, which can lag the main world's change).
 #[derive(Resource, Default)]
-pub struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>);
+pub struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>, bool);
 
 impl VirtualShadowCasterBoxes {
     /// Marks the pages under `world_box` stale in every virtual shadow map this frame.
     pub fn push(&mut self, world_box: bevy_light::WorldBox) {
         self.0.push(world_box);
+    }
+
+    /// Renders every page of every virtual shadow map again this frame: for a change that alters how
+    /// all casters rasterize (their LOD threshold), so that cached and fresh pages do not mix.
+    pub fn invalidate_all(&mut self) {
+        self.1 = true;
     }
 }
 
@@ -429,6 +456,7 @@ fn extract_virtual_shadow_views(
     mut boxes: ResMut<VirtualShadowCasterBoxes>,
 ) {
     boxes.0.clear();
+    boxes.1 = false;
     boxes.0.extend(changes.boxes.iter().copied());
     let supported = pipelines.is_some();
     for (
@@ -669,6 +697,8 @@ struct VirtualShadowGpu {
     /// Counters of the standard-mesh preprocessing, cleared every frame.
     standard_stats: Buffer,
     stats_state: Arc<AtomicU8>,
+    /// Set when the statistics were copied: the meshlet chain then starts a new window.
+    stats_taken: AtomicBool,
 }
 
 const STATS_IDLE: u8 = 0;
@@ -780,6 +810,7 @@ impl VirtualShadowGpu {
                 BufferUsages::COPY_SRC,
             ),
             stats_state: Arc::new(AtomicU8::new(STATS_IDLE)),
+            stats_taken: AtomicBool::new(false),
         }
     }
 }
@@ -839,6 +870,11 @@ impl VirtualShadowMapState {
         &self.gpu.raster_stats
     }
 
+    /// Whether the statistics since the last call were copied for readback.
+    pub(crate) fn take_stats_window(&self) -> bool {
+        self.gpu.stats_taken.swap(false, Ordering::Relaxed)
+    }
+
     /// Called by a raster pass that skipped this frame's pages: the next frame renders every page.
     pub fn mark_incomplete(&self) {
         self.incomplete.store(true, Ordering::Relaxed);
@@ -883,7 +919,7 @@ fn prepare_virtual_shadow_maps(
 
         // Statistics of an earlier frame, once read back.
         if state.gpu.stats_state.load(Ordering::Acquire) == STATS_MAPPED {
-            let words: Option<[u32; 65]> = state
+            let words: Option<[u32; 67]> = state
                 .gpu
                 .stats_readback
                 .slice(..)
@@ -896,7 +932,7 @@ fn prepare_virtual_shadow_maps(
                 // The meshlet chain's `CullState` follows the 29 words of `AllocState`, then the
                 // standard-mesh counters.
                 let r = &w[29..];
-                let standard = &w[53..];
+                let standard = &w[55..];
                 bevy_log::debug!(
                     "virtual shadow pages: requested {} cached {} rendered {} (static {} dynamic-only {}) \
                      allocated {} overflow {}; \
@@ -912,6 +948,7 @@ fn prepare_virtual_shadow_maps(
                 if standard[2] > 0 {
                     state.mark_incomplete();
                 }
+                let (needed, dropped, texels) = meshlet_numbers(r);
                 stats.set(VirtualShadowMapFrameStats {
                     allocated: w[0],
                     rendered: w[1],
@@ -931,6 +968,11 @@ fn prepare_virtual_shadow_maps(
                     standard_fragments_discarded: standard[9],
                     meshlet_fragments_written: standard[10],
                     meshlet_fragments_discarded: standard[11],
+                    // `CullState` of `virtual_shadow_cull.wesl`, in words.
+                    meshlet_cluster_slots_needed: needed,
+                    meshlet_clusters_dropped: dropped,
+                    meshlet_lod_texels: texels,
+                    readback: 0,
                 });
             }
         }
@@ -961,6 +1003,7 @@ fn prepare_virtual_shadow_maps(
             flags |= FLAG_COUNT_FRAGMENTS;
         }
         if is_fresh
+            || boxes.1
             || state.light_from_world != view.light_from_world
             || state.incomplete.swap(false, Ordering::Relaxed)
         {
@@ -1337,6 +1380,7 @@ fn copy_virtual_shadow_stats(
             STANDARD_STATS_SIZE,
         );
         pending.push_encoder(encoder, "virtual_shadow_stats_copy");
+        gpu.stats_taken.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1376,6 +1420,19 @@ fn map_virtual_shadow_stats(views: Query<&VirtualShadowMapState>) {
 mod tests {
     use super::*;
     use encase::ShaderType as _;
+
+    /// A frame between two readbacks must not get lost: the numbers are those of the window since the
+    /// last one, not of the latest frame.
+    #[test]
+    fn meshlet_numbers_cover_every_frame_since_the_last_readback() {
+        let mut state = [0_u32; 26];
+        state[2] = 10; // the latest frame: little to do, nothing dropped
+        state[22] = 7;
+        state[23] = 2.0_f32.to_bits();
+        state[24] = 5; // dropped since the last readback
+        state[25] = 900; // most slots needed by one frame since the last readback
+        assert_eq!(meshlet_numbers(&state), (900, 5, 2.0));
+    }
 
     #[test]
     fn alloc_state_offsets_match_the_shader() {
