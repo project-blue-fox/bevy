@@ -39,7 +39,7 @@ use bevy_app::{App, Plugin, PostUpdate};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
 use bevy_camera::{visibility::RenderLayers, Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{
-    core_3d::main_opaque_pass_3d,
+    core_3d::{main_opaque_pass_3d, prepare_prepass_textures},
     prepass::{DepthPrepass, NormalPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
 };
@@ -135,8 +135,12 @@ impl Plugin for VirtualShadowMapPlugin {
                     timers::prepare_virtual_shadow_gpu_timers
                         .in_set(RenderSystems::PrepareResources),
                     prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    // The mask takes its size from the prepass textures: a view that gets them
+                    // this frame (a new camera, or one that had no prepass) needs them first, or
+                    // its mesh view bind group lacks the mask its pipelines expect.
                     projection::prepare_virtual_shadow_masks
-                        .in_set(RenderSystems::PrepareResources),
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(prepare_prepass_textures),
                     projection::prepare_virtual_shadow_projection_bind_groups
                         .in_set(RenderSystems::PrepareBindGroups),
                     prepare_virtual_shadow_standard_resources
