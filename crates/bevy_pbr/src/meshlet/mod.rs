@@ -33,7 +33,8 @@ pub use self::asset::{
 pub use self::capacity::{MeshletCapacity, MeshletCapacityReport, MeshletInstanceStats};
 #[cfg(feature = "meshlet_processor")]
 pub use self::from_mesh::{
-    MeshToMeshletMeshConversionError, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+    MeshToMeshletMeshConversionError, MeshletBuildOptions,
+    MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
 };
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
