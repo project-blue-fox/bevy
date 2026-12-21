@@ -95,19 +95,45 @@ impl MeshletCapacity {
     }
 }
 
+/// The meshlet instance slots and what their upload cost in one frame (CPU side, no readback).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub struct MeshletInstanceStats {
+    /// Instance slots up to the highest one in use (the GPU's instance count).
+    pub slots: u32,
+    /// Slots in use.
+    pub live: u32,
+    /// Bytes of instance data uploaded in the frame: the per-instance buffers (only slots that
+    /// changed) and the per-view visibility bits (only when an instance's visibility changed).
+    /// 0 on a frame in which no instance changed.
+    pub uploaded_bytes: u64,
+}
+
 /// The last [`MeshletCapacity`] read back from the GPU, shared between the main and the render world
-/// (`None` until the first readback). `MeshletPlugin` inserts it into both.
+/// (`None` until the first readback), and the last frame's [`MeshletInstanceStats`].
+/// `MeshletPlugin` inserts it into both.
 #[derive(Resource, Clone, Default)]
-pub struct MeshletCapacityReport(Arc<Mutex<Option<MeshletCapacity>>>);
+pub struct MeshletCapacityReport {
+    capacity: Arc<Mutex<Option<MeshletCapacity>>>,
+    instances: Arc<Mutex<MeshletInstanceStats>>,
+}
 
 impl MeshletCapacityReport {
     /// The numbers of the last frame read back.
     pub fn get(&self) -> Option<MeshletCapacity> {
-        *self.0.lock().unwrap()
+        *self.capacity.lock().unwrap()
     }
 
     fn set(&self, capacity: MeshletCapacity) {
-        *self.0.lock().unwrap() = Some(capacity);
+        *self.capacity.lock().unwrap() = Some(capacity);
+    }
+
+    /// The instance slots and uploads of the last finished frame.
+    pub fn instances(&self) -> MeshletInstanceStats {
+        *self.instances.lock().unwrap()
+    }
+
+    pub(crate) fn set_instances(&self, stats: MeshletInstanceStats) {
+        *self.instances.lock().unwrap() = stats;
     }
 }
 
@@ -252,7 +278,8 @@ mod tests {
         assert!(!fits.exceeded());
         let over = MeshletCapacity::from_stats(&stats, 1024, 64, 256);
         assert!(over.exceeded(), "more masked clusters than staging slots");
-        let software = MeshletCapacity::from_stats(&[0, 0, 1, 1, 1, 1, 1, 1, 300, 5000], 1024, 64, 512);
+        let software =
+            MeshletCapacity::from_stats(&[0, 0, 1, 1, 1, 1, 1, 1, 300, 5000], 1024, 64, 512);
         assert_eq!(software.masked_software_clusters, 5000);
         assert!(!software.exceeded(), "a frame's sum, not a queue");
     }

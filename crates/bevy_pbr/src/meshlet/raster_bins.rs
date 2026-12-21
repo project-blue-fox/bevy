@@ -26,7 +26,7 @@ use bevy_material::{
     MaterialProperties,
 };
 use bevy_mesh::MeshVertexBufferLayouts;
-use bevy_platform::collections::{HashMap, HashSet};
+use bevy_platform::collections::HashMap;
 use bevy_render::{
     erased_render_asset::ErasedRenderAssets, material_bind_groups::MaterialBindGroupAllocators,
     render_resource::*,
@@ -122,7 +122,6 @@ pub fn prepare_meshlet_raster_bins(
     pipeline_cache: Res<PipelineCache>,
     material_pipeline: Res<MaterialPipeline>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
-    render_material_instances: Res<RenderMaterialInstances>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     resource_manager: Res<ResourceManager>,
     meshlet_pipelines: Res<MeshletPipelines>,
@@ -151,14 +150,7 @@ pub fn prepare_meshlet_raster_bins(
     let mut table = RasterBinTable::default();
     // The materials of the meshlet instances (standard meshes need no bins), in a fixed order so the
     // bins keep their numbers from frame to frame.
-    let mut material_ids: Vec<UntypedAssetId> = instance_manager
-        .instances
-        .iter()
-        .filter_map(|(entity, _, _)| render_material_instances.instances.get(entity))
-        .map(|instance| instance.asset_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let mut material_ids: Vec<UntypedAssetId> = instance_manager.materials().collect();
     material_ids.sort_unstable();
 
     for material_id in material_ids {
@@ -273,31 +265,30 @@ fn masked_raster_pipelines(
         constants: vec![],
     });
 
-    let pipeline =
-        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
-            label: Some("meshlet_visibility_buffer_masked_raster_pipeline".into()),
-            layout,
-            // [rightmost_slot, raster_bin]
-            immediate_size: 8,
-            vertex: VertexState {
-                shader: meshlet_pipelines
-                    .visibility_buffer_hardware_raster_shader
-                    .clone(),
-                shader_defs: raster_defs.to_vec(),
-                ..Default::default()
-            },
-            fragment: Some(FragmentState {
-                shader: mask_shader,
-                shader_defs: fragment_defs,
-                targets: vec![Some(ColorTargetState {
-                    format: TextureFormat::R8Uint,
-                    blend: None,
-                    write_mask: ColorWrites::empty(),
-                })],
-                ..Default::default()
-            }),
+    let pipeline = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("meshlet_visibility_buffer_masked_raster_pipeline".into()),
+        layout,
+        // [rightmost_slot, raster_bin]
+        immediate_size: 8,
+        vertex: VertexState {
+            shader: meshlet_pipelines
+                .visibility_buffer_hardware_raster_shader
+                .clone(),
+            shader_defs: raster_defs.to_vec(),
             ..Default::default()
-        });
+        },
+        fragment: Some(FragmentState {
+            shader: mask_shader,
+            shader_defs: fragment_defs,
+            targets: vec![Some(ColorTargetState {
+                format: TextureFormat::R8Uint,
+                blend: None,
+                write_mask: ColorWrites::empty(),
+            })],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
     Some((pipeline, software_pipeline))
 }
 

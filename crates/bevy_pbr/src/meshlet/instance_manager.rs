@@ -1,6 +1,10 @@
 use super::{
-    meshlet_mesh_manager::MeshletMeshManager, raster_bins::MeshletRasterBins, MeshletMesh,
-    MeshletMesh3d,
+    capacity::{MeshletCapacityReport, MeshletInstanceStats},
+    instance_slots::{SlotBuffer, SlotTable},
+    meshlet_mesh_manager::MeshletMeshManager,
+    raster_bins::MeshletRasterBins,
+    resource_manager::instance_visibility_words,
+    MeshletMesh, MeshletMesh3d,
 };
 use crate::{
     meshlet::asset::MeshletAabb, MeshFlags, MeshTransforms, MeshUniform, PreviousGlobalTransform,
@@ -10,61 +14,181 @@ use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
 use bevy_camera::visibility::{InheritedVisibility, RenderLayers};
 use bevy_ecs::{
     entity::{Entities, Entity, EntityHashMap},
+    lifecycle::RemovedComponents,
     message::MessageReader,
-    query::Has,
+    query::{Added, Changed, Has, Or},
     resource::Resource,
     system::{Local, Query, Res, ResMut, SystemState},
 };
-use bevy_light::{NotShadowCaster, NotShadowReceiver};
+use bevy_light::{NotShadowCaster, NotShadowReceiver, WorldBox};
+use bevy_math::Affine3A;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
-    material_bind_groups::{MaterialBindingId, RenderMaterialBindings},
-    render_resource::{Face, StorageBuffer},
-    sync_world::MainEntity,
+    material_bind_groups::RenderMaterialBindings,
+    render_resource::{Buffer, Face, StorageBuffer},
+    renderer::{RenderDevice, RenderQueue},
+    sync_world::{MainEntity, MainEntityHashSet},
     MainWorld,
 };
 use bevy_transform::components::GlobalTransform;
-use core::ops::DerefMut;
+use core::{
+    mem,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// Manages data for each entity with a [`MeshletMesh`].
+///
+/// Every instance keeps one slot (its instance ID on the GPU) while it is in the scene, and the
+/// per-instance buffers persist across frames: extraction only looks at instances whose components
+/// changed, and only the slots written are uploaded (`instance_slots.rs`). A frame in which nothing
+/// changed uploads no instance data. Free slots and hidden instances are hidden in every view by
+/// their visibility bit.
 #[derive(Resource)]
 pub struct InstanceManager {
-    /// Amount of instances in the scene.
+    /// Instance slots up to the highest one in use, free ones included: the instance count of the
+    /// GPU passes.
     pub scene_instance_count: u32,
     /// The max BVH depth of any instance in the scene. This is used to control the number of
     /// dependent dispatches emitted for BVH traversal.
     pub max_bvh_depth: u32,
 
-    /// Per-instance [`MainEntity`], [`RenderLayers`], and [`NotShadowCaster`].
+    /// Per-slot [`MainEntity`], effective [`RenderLayers`] (none for free slots, hidden instances,
+    /// and masked ones whose bin is not ready), and whether it casts no meshlet shadow.
     pub instances: Vec<(MainEntity, RenderLayers, bool)>,
     /// Per-instance [`MeshUniform`].
-    pub instance_uniforms: StorageBuffer<Vec<MeshUniform>>,
+    pub instance_uniforms: SlotBuffer<MeshUniform>,
     /// Per-instance model-space AABB.
-    pub instance_aabbs: StorageBuffer<Vec<MeshletAabb>>,
+    pub instance_aabbs: SlotBuffer<MeshletAabb>,
     /// Per-instance material ID.
-    pub instance_material_ids: StorageBuffer<Vec<u32>>,
+    pub instance_material_ids: SlotBuffer<u32>,
     /// Per-instance raster bin (0: opaque, see `raster_bins.rs`).
-    pub instance_raster_bins: StorageBuffer<Vec<u32>>,
+    pub instance_raster_bins: SlotBuffer<u32>,
     /// Per-instance [`StandInGroup`](crate::StandInGroup) (0 for none), resolved per pixel for views
     /// with [`RequestStandInGroups`](crate::RequestStandInGroups).
-    pub instance_stand_in_groups: StorageBuffer<Vec<u32>>,
+    pub instance_stand_in_groups: SlotBuffer<u32>,
     /// Per-instance index to the root node of the instance's BVH.
-    pub instance_bvh_root_nodes: StorageBuffer<Vec<u32>>,
-    /// Per-instance world box of the instance's mesh, for invalidating virtual shadow map pages.
-    pub instance_world_boxes: Vec<bevy_light::WorldBox>,
+    pub instance_bvh_root_nodes: SlotBuffer<u32>,
     /// Per-view per-instance visibility bit. Used for [`RenderLayers`] and [`NotShadowCaster`] support.
-    pub view_instance_visibility: EntityHashMap<StorageBuffer<Vec<u32>>>,
+    pub view_instance_visibility: EntityHashMap<InstanceVisibilityBits>,
 
-    /// Next material ID available.
-    next_material_id: u32,
-    /// Map of material asset to material ID.
+    slots: SlotTable,
+    /// What extraction recorded per slot.
+    slot_states: Vec<SlotState>,
+    /// Instances whose [`MeshletMesh`] is not loaded yet, checked again every frame.
+    pending: MainEntityHashSet,
+    /// Slots extraction wrote: their material state is refreshed in the queue systems.
+    extracted_slots: Vec<u32>,
+    /// Bumped when an effective visibility (layers, shadow flag, free or hidden) changed or the slot
+    /// count did: the per-view visibility bits are rebuilt then only.
+    visibility_generation: u64,
+    /// World boxes of meshlet shadow casters that changed in the last extraction (the old and the
+    /// new box), for invalidating virtual shadow map pages.
+    pub(crate) shadow_box_changes: Vec<WorldBox>,
+    /// Instance data uploaded this frame, in bytes (buffers and visibility bits).
+    frame_upload_bytes: AtomicU64,
+
+    /// Material IDs handed out, kept while the material is prepared every frame.
     material_id_lookup: HashMap<UntypedAssetId, u32>,
+    /// Materials whose ID was asked for this frame.
+    material_ids_requested: HashSet<UntypedAssetId>,
+    free_material_ids: alloc::collections::BTreeSet<u32>,
+    /// Highest material ID handed out.
+    next_material_id: u32,
     /// Set of material IDs used in the scene.
     material_ids_present_in_scene: HashSet<u32>,
+    /// Instances per material in the scene.
+    material_slots: HashMap<UntypedAssetId, u32>,
+    /// What the instances of each material got the last time: refreshed when it changes.
+    material_states: HashMap<UntypedAssetId, MaterialSlotState>,
+    /// `RenderMaterialInstances::current_change_tick` at the last refresh.
+    material_tick_seen: u32,
     /// Materials whose pipeline does not cull back faces, found by the material prepare systems,
     /// with the flags their instances get ([`MeshFlags::MESHLET_TWO_SIDED`] or
     /// [`MeshFlags::MESHLET_CULL_FRONT`]).
     material_face_flags: HashMap<UntypedAssetId, MeshFlags>,
+}
+
+/// A view's instance visibility bits, rebuilt only when the instances' visibility or the view's
+/// layers changed.
+#[derive(Default)]
+pub struct InstanceVisibilityBits {
+    words: StorageBuffer<Vec<u32>>,
+    built_for: Option<(u64, RenderLayers, bool)>,
+}
+
+impl InstanceVisibilityBits {
+    /// The bits for `layers` (of a shadow view when `shadow_view`), uploaded if they changed.
+    pub(crate) fn update(
+        &mut self,
+        instance_manager: &InstanceManager,
+        layers: &RenderLayers,
+        shadow_view: bool,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+    ) -> Buffer {
+        let key = (
+            instance_manager.visibility_generation,
+            layers.clone(),
+            shadow_view,
+        );
+        if self.built_for.as_ref() != Some(&key) || self.words.buffer().is_none() {
+            self.words
+                .set_label(Some("meshlet_view_instance_visibility"));
+            *self.words.get_mut() =
+                instance_visibility_words(&instance_manager.instances, layers, shadow_view);
+            self.words.write_buffer(device, queue);
+            instance_manager.add_upload_bytes(4 * self.words.get().len() as u64);
+            self.built_for = Some(key);
+        }
+        self.words.buffer().unwrap().clone()
+    }
+}
+
+#[derive(Clone)]
+struct SlotState {
+    layers: RenderLayers,
+    not_shadow_caster: bool,
+    hidden: bool,
+    bvh_depth: u32,
+    /// [`MeshFlags`] of the instance itself, before the material's face flags.
+    flags: u32,
+    material: Option<UntypedAssetId>,
+    /// The world box while the instance casts a meshlet shadow.
+    caster_box: Option<WorldBox>,
+}
+
+impl SlotState {
+    const FREE: Self = Self {
+        layers: RenderLayers::none(),
+        not_shadow_caster: true,
+        hidden: true,
+        bvh_depth: 0,
+        flags: 0,
+        material: None,
+        caster_box: None,
+    };
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct MaterialSlotState {
+    id: Option<u32>,
+    bin: Option<Option<u32>>,
+    binding_slot: Option<u32>,
+    face_flags: Option<u32>,
+}
+
+/// What extraction takes from an instance.
+pub(crate) struct ExtractedInstance {
+    pub(crate) root_bvh_node: u32,
+    pub(crate) aabb: MeshletAabb,
+    pub(crate) bvh_depth: u32,
+    pub(crate) transform: Affine3A,
+    pub(crate) previous_transform: Affine3A,
+    pub(crate) world_box: WorldBox,
+    pub(crate) layers: RenderLayers,
+    pub(crate) not_shadow_receiver: bool,
+    pub(crate) not_shadow_caster: bool,
+    pub(crate) stand_in_group: u32,
 }
 
 impl InstanceManager {
@@ -74,142 +198,194 @@ impl InstanceManager {
             max_bvh_depth: 0,
 
             instances: Vec::new(),
-            instance_uniforms: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_uniforms"));
-                buffer
-            },
-            instance_aabbs: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_aabbs"));
-                buffer
-            },
-            instance_material_ids: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_material_ids"));
-                buffer
-            },
-            instance_raster_bins: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_raster_bins"));
-                buffer
-            },
-            instance_stand_in_groups: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_stand_in_groups"));
-                buffer
-            },
-            instance_bvh_root_nodes: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_bvh_root_nodes"));
-                buffer
-            },
+            instance_uniforms: SlotBuffer::new("meshlet_instance_uniforms"),
+            instance_aabbs: SlotBuffer::new("meshlet_instance_aabbs"),
+            instance_material_ids: SlotBuffer::new("meshlet_instance_material_ids"),
+            instance_raster_bins: SlotBuffer::new("meshlet_instance_raster_bins"),
+            instance_stand_in_groups: SlotBuffer::new("meshlet_instance_stand_in_groups"),
+            instance_bvh_root_nodes: SlotBuffer::new("meshlet_instance_bvh_root_nodes"),
             view_instance_visibility: EntityHashMap::default(),
-            instance_world_boxes: Vec::new(),
 
-            next_material_id: 0,
+            slots: SlotTable::default(),
+            slot_states: Vec::new(),
+            pending: MainEntityHashSet::default(),
+            extracted_slots: Vec::new(),
+            visibility_generation: 0,
+            shadow_box_changes: Vec::new(),
+            frame_upload_bytes: AtomicU64::new(0),
+
             material_id_lookup: HashMap::default(),
+            material_ids_requested: HashSet::default(),
+            free_material_ids: Default::default(),
+            next_material_id: 0,
             material_ids_present_in_scene: HashSet::default(),
+            material_slots: HashMap::default(),
+            material_states: HashMap::default(),
+            material_tick_seen: 0,
             material_face_flags: HashMap::default(),
         }
     }
 
-    pub fn add_instance(
-        &mut self,
-        instance: MainEntity,
-        root_bvh_node: u32,
-        aabb: MeshletAabb,
-        bvh_depth: u32,
-        transform: &GlobalTransform,
-        previous_transform: Option<&PreviousGlobalTransform>,
-        render_layers: Option<&RenderLayers>,
-        mesh_material_ids: &RenderMaterialInstances,
-        render_material_bindings: &RenderMaterialBindings,
-        not_shadow_receiver: bool,
-        not_shadow_caster: bool,
-        stand_in_group: Option<&StandInGroup>,
-    ) {
-        self.instance_world_boxes
-            .push(bevy_light::WorldBox::from_aabb(
-                &bevy_camera::primitives::Aabb {
-                    center: aabb.center.into(),
-                    half_extents: aabb.half_extent.into(),
-                },
-                transform,
+    /// Writes a visible instance into its slot (a new one if it has none).
+    pub(crate) fn set_instance(&mut self, entity: MainEntity, instance: ExtractedInstance) {
+        self.pending.remove(&entity);
+        let slot = self.slots.insert(entity);
+        let index = slot as usize;
+        let new_slot = index == self.slot_states.len();
+        if new_slot {
+            self.slot_states.push(SlotState::FREE);
+            self.instances.push((
+                MainEntity::from(Entity::PLACEHOLDER),
+                RenderLayers::none(),
+                true,
             ));
-        // Build a MeshUniform for the instance
-        let transform = transform.affine();
-        let previous_transform = previous_transform.map(|t| t.0).unwrap_or(transform);
-        let mut flags = if not_shadow_receiver {
+            self.visibility_generation += 1;
+        }
+        let mut flags = if instance.not_shadow_receiver {
             MeshFlags::empty()
         } else {
             MeshFlags::SHADOW_RECEIVER
         };
-        if transform.matrix3.determinant().is_sign_positive() {
+        if instance.transform.matrix3.determinant().is_sign_positive() {
             flags |= MeshFlags::SIGN_DETERMINANT_MODEL_3X3;
         }
         let transforms = MeshTransforms {
-            world_from_local: transform.into(),
-            previous_world_from_local: previous_transform.into(),
+            world_from_local: instance.transform.into(),
+            previous_world_from_local: instance.previous_transform.into(),
             flags: flags.bits(),
             visibility_range_center: bevy_math::Vec3::ZERO,
         };
-
-        let mesh_material = mesh_material_ids.mesh_material(instance);
-        let mesh_material_binding_id = if let Some(mesh_material) = mesh_material {
-            render_material_bindings
-                .get(&mesh_material)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            // Use a dummy binding ID if the mesh has no material
-            MaterialBindingId::default()
-        };
-
-        let mesh_uniform = MeshUniform::new(
+        // The material slot, the face flags and the material ID are the queue systems' part.
+        let mut uniform = MeshUniform::new(
             &transforms,
             0,
-            mesh_material_binding_id.slot,
+            Default::default(),
             None,
             None,
             None,
             None,
             None,
         );
-
-        // Append instance data
-        self.instances.push((
-            instance,
-            render_layers.cloned().unwrap_or(RenderLayers::default()),
-            not_shadow_caster,
-        ));
-        self.instance_uniforms.get_mut().push(mesh_uniform);
-        self.instance_aabbs.get_mut().push(aabb);
-        self.instance_material_ids.get_mut().push(0);
-        self.instance_raster_bins.get_mut().push(0);
+        if !new_slot {
+            let old = self.instance_uniforms.get(slot);
+            uniform.material_and_lightmap_bind_group_slot =
+                old.material_and_lightmap_bind_group_slot;
+            uniform.flags = old.flags;
+        }
+        self.instance_uniforms.set(slot, uniform);
+        self.instance_aabbs.set(slot, instance.aabb);
+        self.instance_bvh_root_nodes
+            .set(slot, instance.root_bvh_node);
         self.instance_stand_in_groups
-            .get_mut()
-            .push(StandInGroup::gpu_value(stand_in_group));
-        self.instance_bvh_root_nodes.get_mut().push(root_bvh_node);
+            .set(slot, instance.stand_in_group);
+        if new_slot {
+            self.instance_material_ids.set(slot, 0);
+            self.instance_raster_bins.set(slot, 0);
+        }
 
-        self.scene_instance_count += 1;
-        self.max_bvh_depth = self.max_bvh_depth.max(bvh_depth);
+        let caster_box = (!instance.not_shadow_caster).then_some(instance.world_box);
+        let state = &mut self.slot_states[index];
+        if state.caster_box != caster_box {
+            self.shadow_box_changes
+                .extend(state.caster_box.iter().chain(caster_box.iter()));
+        }
+        *state = SlotState {
+            layers: instance.layers,
+            not_shadow_caster: instance.not_shadow_caster,
+            hidden: false,
+            bvh_depth: instance.bvh_depth,
+            flags: flags.bits(),
+            material: state.material,
+            caster_box,
+        };
+        self.instances[index].0 = entity;
+        self.extracted_slots.push(slot);
     }
 
-    /// Get the material ID for a [`crate::Material`].
+    /// Hides an instance, keeping its slot.
+    pub(crate) fn hide_instance(&mut self, entity: MainEntity) {
+        self.pending.remove(&entity);
+        let Some(slot) = self.slots.get(entity) else {
+            return;
+        };
+        let state = &mut self.slot_states[slot as usize];
+        if let Some(caster_box) = state.caster_box.take() {
+            self.shadow_box_changes.push(caster_box);
+        }
+        state.hidden = true;
+        self.extracted_slots.push(slot);
+    }
+
+    /// Frees an instance's slot (and forgets it if its mesh was loading).
+    pub(crate) fn remove_instance(&mut self, entity: MainEntity) {
+        self.pending.remove(&entity);
+        let Some(slot) = self.slots.remove(entity) else {
+            return;
+        };
+        let state = mem::replace(&mut self.slot_states[slot as usize], SlotState::FREE);
+        self.shadow_box_changes.extend(state.caster_box);
+        if let Some(material) = state.material {
+            self.forget_material_slot(material);
+        }
+        self.instances[slot as usize] = (
+            MainEntity::from(Entity::PLACEHOLDER),
+            RenderLayers::none(),
+            true,
+        );
+        self.visibility_generation += 1;
+        let len = self.slots.len();
+        if (len as usize) < self.slot_states.len() {
+            self.slot_states.truncate(len as usize);
+            self.instances.truncate(len as usize);
+            self.instance_uniforms.truncate(len);
+            self.instance_aabbs.truncate(len);
+            self.instance_material_ids.truncate(len);
+            self.instance_raster_bins.truncate(len);
+            self.instance_stand_in_groups.truncate(len);
+            self.instance_bvh_root_nodes.truncate(len);
+        }
+    }
+
+    fn forget_material_slot(&mut self, material: UntypedAssetId) {
+        if let Some(count) = self.material_slots.get_mut(&material) {
+            *count -= 1;
+            if *count == 0 {
+                self.material_slots.remove(&material);
+            }
+        }
+    }
+
+    /// After extraction: the slot count, and the deepest BVH when something changed.
+    fn finish_extraction(&mut self, changed: bool) {
+        self.scene_instance_count = self.slots.len();
+        if changed {
+            self.max_bvh_depth = self
+                .slot_states
+                .iter()
+                .map(|state| state.bvh_depth)
+                .max()
+                .unwrap_or(0);
+        }
+    }
+
+    /// Get the material ID for a [`crate::Material`]. A material keeps its ID while a meshlet
+    /// instance uses it or it is asked for every frame; after that the ID is reused.
     pub fn get_material_id(&mut self, material_asset_id: UntypedAssetId) -> u32 {
-        *self
-            .material_id_lookup
-            .entry(material_asset_id)
-            .or_insert_with(|| {
-                self.next_material_id += 1;
-                self.next_material_id
-            })
+        self.material_ids_requested.insert(material_asset_id);
+        if let Some(id) = self.material_id_lookup.get(&material_asset_id) {
+            return *id;
+        }
+        let id = self.free_material_ids.pop_first().unwrap_or_else(|| {
+            self.next_material_id += 1;
+            self.next_material_id
+        });
+        self.material_id_lookup.insert(material_asset_id, id);
+        id
     }
 
     /// Records the cull mode of a material's specialized pipeline, so the meshlet raster passes
     /// keep the faces the standard path keeps. Called every frame by the material prepare systems,
-    /// before [`queue_material_meshlet_meshes`]; [`Self::reset`] forgets it.
+    /// before [`queue_material_meshlet_meshes`].
     pub fn set_material_cull_mode(
         &mut self,
         material_asset_id: UntypedAssetId,
@@ -218,12 +394,15 @@ impl InstanceManager {
         let flags = match cull_mode {
             None => MeshFlags::MESHLET_TWO_SIDED,
             Some(Face::Front) => MeshFlags::MESHLET_CULL_FRONT,
-            Some(Face::Back) => return,
+            Some(Face::Back) => {
+                self.material_face_flags.remove(&material_asset_id);
+                return;
+            }
         };
         self.material_face_flags.insert(material_asset_id, flags);
     }
 
-    /// One more than the highest material ID handed out this frame (ID 0 is no material).
+    /// One more than the highest material ID handed out (ID 0 is no material).
     pub fn material_id_count(&self) -> u32 {
         self.next_material_id + 1
     }
@@ -232,124 +411,205 @@ impl InstanceManager {
         self.material_ids_present_in_scene.contains(material_id)
     }
 
-    pub fn reset(&mut self, entities: &Entities) {
-        self.scene_instance_count = 0;
-        self.max_bvh_depth = 0;
+    /// The materials of the instances in the scene.
+    pub(crate) fn materials(&self) -> impl Iterator<Item = UntypedAssetId> + '_ {
+        self.material_slots.keys().copied()
+    }
 
-        self.instances.clear();
-        self.instance_uniforms.get_mut().clear();
-        self.instance_aabbs.get_mut().clear();
-        self.instance_material_ids.get_mut().clear();
-        self.instance_raster_bins.get_mut().clear();
-        self.instance_stand_in_groups.get_mut().clear();
-        self.instance_bvh_root_nodes.get_mut().clear();
-        self.instance_world_boxes.clear();
-        self.view_instance_visibility
-            .retain(|view_entity, _| entities.contains(*view_entity));
-        self.view_instance_visibility
-            .values_mut()
-            .for_each(|b| b.get_mut().clear());
+    pub(crate) fn add_upload_bytes(&self, bytes: u64) {
+        self.frame_upload_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
 
-        self.next_material_id = 0;
-        self.material_id_lookup.clear();
+    /// Uploads the slots written since the last upload.
+    pub(crate) fn write_buffers(&mut self, device: &RenderDevice, queue: &RenderQueue) {
+        let bytes = self.instance_uniforms.write_buffer(device, queue)
+            + self.instance_aabbs.write_buffer(device, queue)
+            + self.instance_material_ids.write_buffer(device, queue)
+            + self.instance_stand_in_groups.write_buffer(device, queue)
+            + self.instance_bvh_root_nodes.write_buffer(device, queue)
+            + self.instance_raster_bins.write_buffer(device, queue);
+        self.add_upload_bytes(bytes);
+    }
+
+    /// The slot counts, and the bytes uploaded since the last call.
+    fn take_stats(&self) -> MeshletInstanceStats {
+        MeshletInstanceStats {
+            slots: self.slots.len(),
+            live: self.slots.live(),
+            uploaded_bytes: self.frame_upload_bytes.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    /// The caster boxes of all instances (for a virtual shadow map that starts).
+    pub(crate) fn caster_boxes(&self) -> impl Iterator<Item = WorldBox> + '_ {
+        self.slot_states.iter().filter_map(|state| state.caster_box)
+    }
+
+    /// Before the raster bins: the material of each slot extraction wrote and of each entity whose
+    /// material instance changed since the last call. Those slots are refreshed in the queue.
+    fn track_materials(&mut self, material_instances: &RenderMaterialInstances) {
+        let mut slots = mem::take(&mut self.extracted_slots);
+        let since = self.material_tick_seen;
+        for (entity, instance) in &material_instances.instances {
+            if instance.last_change_tick.get() >= since
+                && let Some(slot) = self.slots.get(*entity)
+            {
+                slots.push(slot);
+            }
+        }
+        self.material_tick_seen = material_instances.current_change_tick.get();
+        slots.sort_unstable();
+        slots.dedup();
+        for &slot in &slots {
+            let Some(entity) = self.slots.entity(slot) else {
+                continue;
+            };
+            let material = material_instances
+                .instances
+                .get(&entity)
+                .map(|instance| instance.asset_id);
+            let old = mem::replace(&mut self.slot_states[slot as usize].material, material);
+            if old != material {
+                if let Some(old) = old {
+                    self.forget_material_slot(old);
+                }
+                if let Some(material) = material {
+                    *self.material_slots.entry(material).or_default() += 1;
+                }
+            }
+        }
+        self.extracted_slots = slots;
+    }
+
+    /// Frees the IDs of materials not asked for this frame, and refreshes the slots whose material
+    /// changed or whose material's ID, bin, binding or face flags did.
+    fn refresh_materials(
+        &mut self,
+        raster_bins: &MeshletRasterBins,
+        render_material_bindings: &RenderMaterialBindings,
+    ) {
+        // The prepare systems ask for the materials of the entities visible this frame (standard
+        // meshes come and go with the camera): a material keeps its ID while a meshlet instance
+        // uses it, or else while it is asked for.
+        let requested = mem::take(&mut self.material_ids_requested);
+        let free_material_ids = &mut self.free_material_ids;
+        let material_slots = &self.material_slots;
+        self.material_id_lookup.retain(|material, id| {
+            let keep = requested.contains(material) || material_slots.contains_key(material);
+            if !keep {
+                free_material_ids.insert(*id);
+            }
+            keep
+        });
+        self.material_ids_requested = requested;
+        self.material_ids_requested.clear();
+
+        let mut changed_materials = HashSet::<UntypedAssetId>::default();
+        let mut states = HashMap::default();
         self.material_ids_present_in_scene.clear();
-        self.material_face_flags.clear();
-    }
-}
+        for material in self.material_slots.keys() {
+            let state = MaterialSlotState {
+                id: self.material_id_lookup.get(material).copied(),
+                bin: raster_bins.material_bins.get(material).copied(),
+                binding_slot: render_material_bindings
+                    .get(material)
+                    .map(|binding| u32::from(binding.slot)),
+                face_flags: self.material_face_flags.get(material).map(MeshFlags::bits),
+            };
+            if let Some(id) = state.id {
+                self.material_ids_present_in_scene.insert(id);
+            }
+            if self.material_states.get(material) != Some(&state) {
+                changed_materials.insert(*material);
+            }
+            states.insert(*material, state);
+        }
+        self.material_states = states;
 
-pub fn extract_meshlet_mesh_entities(
-    mut meshlet_mesh_manager: ResMut<MeshletMeshManager>,
-    mut instance_manager: ResMut<InstanceManager>,
-    // TODO: Replace main_world and system_state when Extract<ResMut<Assets<MeshletMesh>>> is possible
-    mut main_world: ResMut<MainWorld>,
-    mesh_material_ids: Res<RenderMaterialInstances>,
-    render_material_bindings: Res<RenderMaterialBindings>,
-    mut system_state: Local<
-        Option<
-            SystemState<(
-                Query<(
-                    Entity,
-                    &MeshletMesh3d,
-                    &InheritedVisibility,
-                    &GlobalTransform,
-                    Option<&PreviousGlobalTransform>,
-                    Option<&RenderLayers>,
-                    Has<NotShadowReceiver>,
-                    Has<NotShadowCaster>,
-                    Option<&StandInGroup>,
-                )>,
-                Res<AssetServer>,
-                ResMut<Assets<MeshletMesh>>,
-                MessageReader<AssetEvent<MeshletMesh>>,
-            )>,
-        >,
-    >,
-    render_entities: &Entities,
-) {
-    // Get instances query
-    if system_state.is_none() {
-        *system_state = Some(SystemState::new(&mut main_world));
-    }
-    let system_state = system_state.as_mut().unwrap();
-    let (instances_query, asset_server, mut assets, mut asset_events) =
-        system_state.get_mut(&mut main_world).unwrap();
-
-    // Reset per-frame data
-    instance_manager.reset(render_entities);
-
-    // Free GPU buffer space for any modified or dropped MeshletMesh assets
-    for asset_event in asset_events.read() {
-        if let AssetEvent::Unused { id } | AssetEvent::Modified { id } = asset_event {
-            meshlet_mesh_manager.remove(id);
+        let mut slots = mem::take(&mut self.extracted_slots);
+        if !changed_materials.is_empty() {
+            slots.extend(
+                self.slot_states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, state)| {
+                        state
+                            .material
+                            .is_some_and(|material| changed_materials.contains(&material))
+                    })
+                    .map(|(slot, _)| slot as u32),
+            );
+            slots.sort_unstable();
+            slots.dedup();
+        }
+        for slot in slots {
+            self.refresh_slot(slot, raster_bins, render_material_bindings);
         }
     }
 
-    // Iterate over every instance
-    // TODO: Switch to change events to not upload every instance every frame.
-    for (
-        instance,
-        meshlet_mesh,
-        visibility,
-        transform,
-        previous_transform,
-        render_layers,
-        not_shadow_receiver,
-        not_shadow_caster,
-        stand_in_group,
-    ) in &instances_query
-    {
-        // Skip hidden instances: the meshlet passes draw every instance that is extracted.
-        if !visibility.get() {
-            continue;
+    /// Writes a slot's material ID, raster bin, material bind group slot, face flags and effective
+    /// visibility, marking only what changed for upload.
+    fn refresh_slot(
+        &mut self,
+        slot: u32,
+        raster_bins: &MeshletRasterBins,
+        render_material_bindings: &RenderMaterialBindings,
+    ) {
+        let index = slot as usize;
+        if self.slots.entity(slot).is_none() {
+            return;
+        }
+        let state = &self.slot_states[index];
+        let mut layers = if state.hidden {
+            RenderLayers::none()
+        } else {
+            state.layers.clone()
+        };
+        let mut not_shadow_caster = state.not_shadow_caster;
+        let mut raster_bin = 0;
+        let mut material_id = 0;
+        let mut binding_slot = 0;
+        let mut flags = state.flags;
+        if let Some(material) = state.material {
+            // Masked materials rasterize through their bin (`raster_bins.rs`), in the main view
+            // only for now: they cast no meshlet shadow. One whose bin is not ready is not drawn
+            // at all (no render layer), rather than drawn without its mask.
+            if let Some(bin) = raster_bins.material_bins.get(&material) {
+                raster_bin = masked_instance_state(*bin, &mut layers, &mut not_shadow_caster);
+            }
+            if let Some(binding) = render_material_bindings.get(&material) {
+                binding_slot = u32::from(binding.slot);
+            }
+            // Two-sided materials keep their back faces in the raster passes (and shade them with
+            // the flipped normal, `visibility_buffer_resolve`); front-culling ones keep only those.
+            if let Some(face_flags) = self.material_face_flags.get(&material) {
+                flags |= face_flags.bits();
+            }
+            material_id = self.material_id_lookup.get(&material).copied().unwrap_or(0);
         }
 
-        // Skip instances with an unloaded MeshletMesh asset
-        // TODO: This is a semi-expensive check
-        if asset_server.is_managed(meshlet_mesh.id())
-            && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
+        let effective = &mut self.instances[index];
+        if effective.1 != layers || effective.2 != not_shadow_caster {
+            effective.1 = layers;
+            effective.2 = not_shadow_caster;
+            self.visibility_generation += 1;
+        }
+        if *self.instance_raster_bins.get(slot) != raster_bin {
+            self.instance_raster_bins.set(slot, raster_bin);
+        }
+        if *self.instance_material_ids.get(slot) != material_id {
+            self.instance_material_ids.set(slot, material_id);
+        }
+        let uniform = self.instance_uniforms.get(slot);
+        let material_and_lightmap =
+            (uniform.material_and_lightmap_bind_group_slot & 0xffff_0000) | binding_slot;
+        if uniform.material_and_lightmap_bind_group_slot != material_and_lightmap
+            || uniform.flags != flags
         {
-            continue;
+            let uniform = self.instance_uniforms.get_mut(slot);
+            uniform.material_and_lightmap_bind_group_slot = material_and_lightmap;
+            uniform.flags = flags;
         }
-
-        // Upload the instance's MeshletMesh asset data if not done already done
-        let (root_bvh_node, aabb, bvh_depth) =
-            meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets);
-
-        // Add the instance's data to the instance manager
-        instance_manager.add_instance(
-            instance.into(),
-            root_bvh_node,
-            aabb,
-            bvh_depth,
-            transform,
-            previous_transform,
-            render_layers,
-            &mesh_material_ids,
-            &render_material_bindings,
-            not_shadow_receiver,
-            not_shadow_caster,
-            stand_in_group,
-        );
     }
 }
 
@@ -370,65 +630,240 @@ fn masked_instance_state(
     }
 }
 
-/// For each entity in the scene, record what material ID its material was assigned in the `prepare_material_meshlet_meshes` systems,
-/// and note that the material is used by at least one entity in the scene.
+/// Before the raster bins: which instance uses which material.
+pub fn track_meshlet_instance_materials(
+    mut instance_manager: ResMut<InstanceManager>,
+    render_material_instances: Res<RenderMaterialInstances>,
+) {
+    instance_manager.track_materials(&render_material_instances);
+}
+
+/// Records the material ID, raster bin, material bind group slot and face flags of each instance
+/// whose material changed or whose material's state did, and notes which material IDs are used by
+/// at least one instance in the scene.
 ///
-/// Also refreshes each instance's material bind group slot. Extraction took it from the material
-/// bindings of the previous frame, but preparing a material can move it to another slot (when its
-/// textures change, for example as they finish loading). The material pass binds the material's
-/// current bind group, and with the old slot it read another material's data, or past the end of
+/// The material bind group slot is refreshed whenever the material's binding moves (when its
+/// textures change, for example as they finish loading): the material pass binds the material's
+/// current bind group, and with an old slot it read another material's data, or past the end of
 /// the bind group's arrays.
 pub fn queue_material_meshlet_meshes(
     mut instance_manager: ResMut<InstanceManager>,
-    render_material_instances: Res<RenderMaterialInstances>,
     render_material_bindings: Res<RenderMaterialBindings>,
     raster_bins: Res<MeshletRasterBins>,
 ) {
-    let instance_manager = instance_manager.deref_mut();
+    instance_manager.refresh_materials(&raster_bins, &render_material_bindings);
+}
 
-    for (i, (instance, layers, not_shadow_caster)) in
-        instance_manager.instances.iter_mut().enumerate()
-    {
-        let Some(material_instance) = render_material_instances.instances.get(instance) else {
-            continue;
-        };
-        // Masked materials rasterize through their bin (`raster_bins.rs`), in the main view only
-        // for now: they cast no meshlet shadow. One whose bin is not ready is not drawn at all
-        // (no render layer), rather than drawn without its mask.
-        if let Some(bin) = raster_bins.material_bins.get(&material_instance.asset_id) {
-            let raster_bin = masked_instance_state(*bin, layers, not_shadow_caster);
-            instance_manager.instance_raster_bins.get_mut()[i] = raster_bin;
-        }
-        let uniform = &mut instance_manager.instance_uniforms.get_mut()[i];
-        if let Some(binding) = render_material_bindings.get(&material_instance.asset_id) {
-            uniform.material_and_lightmap_bind_group_slot =
-                (uniform.material_and_lightmap_bind_group_slot & 0xffff_0000)
-                    | u32::from(binding.slot);
-        }
-        // Two-sided materials keep their back faces in the raster passes (and shade them with the
-        // flipped normal, `visibility_buffer_resolve`); front-culling ones keep only those.
-        if let Some(flags) = instance_manager
-            .material_face_flags
-            .get(&material_instance.asset_id)
-        {
-            uniform.flags |= flags.bits();
-        }
-        if let Some(material_id) = instance_manager
-            .material_id_lookup
-            .get(&material_instance.asset_id)
-        {
-            instance_manager
-                .material_ids_present_in_scene
-                .insert(*material_id);
-            instance_manager.instance_material_ids.get_mut()[i] = *material_id;
+/// Instances whose extracted data changed.
+type ChangedInstance = Or<(
+    Changed<MeshletMesh3d>,
+    Changed<InheritedVisibility>,
+    Changed<GlobalTransform>,
+    // Also set in the frame after an instance stopped moving: its motion vectors catch up then.
+    Changed<PreviousGlobalTransform>,
+    Changed<RenderLayers>,
+    Added<NotShadowReceiver>,
+    Added<NotShadowCaster>,
+    Changed<StandInGroup>,
+)>;
+
+type InstanceData = (
+    Entity,
+    &'static MeshletMesh3d,
+    &'static InheritedVisibility,
+    &'static GlobalTransform,
+    Option<&'static PreviousGlobalTransform>,
+    Option<&'static RenderLayers>,
+    Has<NotShadowReceiver>,
+    Has<NotShadowCaster>,
+    Option<&'static StandInGroup>,
+);
+
+type ExtractState = SystemState<(
+    Query<'static, 'static, InstanceData, ChangedInstance>,
+    Query<'static, 'static, InstanceData>,
+    Res<'static, AssetServer>,
+    ResMut<'static, Assets<MeshletMesh>>,
+    MessageReader<'static, 'static, AssetEvent<MeshletMesh>>,
+    RemovedComponents<'static, 'static, MeshletMesh3d>,
+    RemovedComponents<'static, 'static, RenderLayers>,
+    RemovedComponents<'static, 'static, NotShadowReceiver>,
+    RemovedComponents<'static, 'static, NotShadowCaster>,
+    RemovedComponents<'static, 'static, StandInGroup>,
+)>;
+
+/// Extracts the meshlet instances that changed (all of them in the first frame and after a
+/// [`MeshletMesh`] was modified), the removed ones, and those whose mesh finished loading.
+pub fn extract_meshlet_mesh_entities(
+    mut meshlet_mesh_manager: ResMut<MeshletMeshManager>,
+    mut instance_manager: ResMut<InstanceManager>,
+    // TODO: Replace main_world and system_state when Extract<ResMut<Assets<MeshletMesh>>> is possible
+    mut main_world: ResMut<MainWorld>,
+    report: Res<MeshletCapacityReport>,
+    mut system_state: Local<Option<ExtractState>>,
+    render_entities: &Entities,
+) {
+    let instance_manager = instance_manager.as_mut();
+    report.set_instances(instance_manager.take_stats());
+    instance_manager.shadow_box_changes.clear();
+    instance_manager
+        .view_instance_visibility
+        .retain(|view_entity, _| render_entities.contains(*view_entity));
+
+    let first_run = system_state.is_none();
+    if first_run {
+        *system_state = Some(SystemState::new(&mut main_world));
+    }
+    let system_state = system_state.as_mut().unwrap();
+    let (
+        changed_instances,
+        all_instances,
+        asset_server,
+        mut assets,
+        mut asset_events,
+        mut removed_meshes,
+        mut removed_layers,
+        mut removed_not_receivers,
+        mut removed_not_casters,
+        mut removed_stand_in_groups,
+    ) = system_state.get_mut(&mut main_world).unwrap();
+
+    // Free GPU buffer space for any modified or dropped MeshletMesh assets; the instances are
+    // extracted again then (their BVH roots move).
+    let mut full_rescan = first_run;
+    for asset_event in asset_events.read() {
+        if let AssetEvent::Unused { id } | AssetEvent::Modified { id } = asset_event {
+            meshlet_mesh_manager.remove(id);
+            full_rescan = true;
         }
     }
+
+    // Instances that left the scene, and those read again: components removed, meshes still
+    // loading. A full rescan reads them all.
+    let mut gone: Vec<MainEntity> = Vec::new();
+    let mut again: Vec<Entity> = Vec::new();
+    if full_rescan {
+        removed_meshes.clear();
+        removed_layers.clear();
+        removed_not_receivers.clear();
+        removed_not_casters.clear();
+        removed_stand_in_groups.clear();
+        let present: MainEntityHashSet = all_instances
+            .iter()
+            .map(|item| MainEntity::from(item.0))
+            .collect();
+        gone.extend(
+            (0..instance_manager.slots.len())
+                .filter_map(|slot| instance_manager.slots.entity(slot))
+                .chain(instance_manager.pending.iter().copied())
+                .filter(|entity| !present.contains(entity)),
+        );
+    } else {
+        gone.extend(
+            removed_meshes
+                .read()
+                .filter(|entity| all_instances.get(*entity).is_err())
+                .map(MainEntity::from),
+        );
+        again.extend(
+            removed_layers
+                .read()
+                .chain(removed_not_receivers.read())
+                .chain(removed_not_casters.read())
+                .chain(removed_stand_in_groups.read())
+                .chain(instance_manager.pending.iter().map(|entity| entity.id())),
+        );
+        again.sort_unstable();
+        again.dedup();
+    }
+    let mut changed = !gone.is_empty();
+
+    let mut extract = |(
+        entity,
+        meshlet_mesh,
+        visibility,
+        transform,
+        previous_transform,
+        render_layers,
+        not_shadow_receiver,
+        not_shadow_caster,
+        stand_in_group,
+    ): (
+        Entity,
+        &MeshletMesh3d,
+        &InheritedVisibility,
+        &GlobalTransform,
+        Option<&PreviousGlobalTransform>,
+        Option<&RenderLayers>,
+        bool,
+        bool,
+        Option<&StandInGroup>,
+    )| {
+        let entity = MainEntity::from(entity);
+        changed = true;
+        // Hidden instances keep their slot; without one they need none.
+        if !visibility.get() {
+            instance_manager.hide_instance(entity);
+            return;
+        }
+        // Instances with an unloaded MeshletMesh asset wait, without a slot.
+        if asset_server.is_managed(meshlet_mesh.id())
+            && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
+        {
+            instance_manager.remove_instance(entity);
+            instance_manager.pending.insert(entity);
+            return;
+        }
+        // Upload the instance's MeshletMesh asset data if not done already done
+        let (root_bvh_node, aabb, bvh_depth) =
+            meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets);
+        let world_box = WorldBox::from_aabb(
+            &bevy_camera::primitives::Aabb {
+                center: aabb.center.into(),
+                half_extents: aabb.half_extent.into(),
+            },
+            transform,
+        );
+        let affine = transform.affine();
+        instance_manager.set_instance(
+            entity,
+            ExtractedInstance {
+                root_bvh_node,
+                aabb,
+                bvh_depth,
+                transform: affine,
+                previous_transform: previous_transform.map_or(affine, |t| t.0),
+                world_box,
+                layers: render_layers.cloned().unwrap_or_default(),
+                not_shadow_receiver,
+                not_shadow_caster,
+                stand_in_group: StandInGroup::gpu_value(stand_in_group),
+            },
+        );
+    };
+
+    if full_rescan {
+        all_instances.iter().for_each(&mut extract);
+    } else {
+        changed_instances.iter().for_each(&mut extract);
+        for entity in again {
+            if !changed_instances.contains(entity)
+                && let Ok(item) = all_instances.get(entity)
+            {
+                extract(item);
+            }
+        }
+    }
+    for entity in gone {
+        instance_manager.remove_instance(entity);
+    }
+    instance_manager.finish_extraction(changed || full_rescan);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meshlet::resource_manager::instance_visibility_words;
+    use crate::meshlet::instance_slots::{plan_upload, UploadPlan};
 
     fn visible(words: &[u32], index: usize) -> bool {
         words[index / 32] & (1 << (index % 32)) == 0
@@ -468,5 +903,188 @@ mod tests {
         )];
         let camera = instance_visibility_words(&instances, &RenderLayers::default(), false);
         assert!(!visible(&camera, 0), "drawn without its mask");
+    }
+
+    fn entity(index: u32) -> MainEntity {
+        MainEntity::from(Entity::from_raw_u32(index).unwrap())
+    }
+
+    fn instance(x: f32, previous_x: f32) -> ExtractedInstance {
+        let transform = Affine3A::from_translation(bevy_math::Vec3::X * x);
+        let previous_transform = Affine3A::from_translation(bevy_math::Vec3::X * previous_x);
+        let aabb = MeshletAabb {
+            center: bevy_math::Vec3::ZERO,
+            half_extent: bevy_math::Vec3::ONE,
+        };
+        ExtractedInstance {
+            root_bvh_node: 0,
+            aabb,
+            bvh_depth: 1,
+            transform,
+            previous_transform,
+            world_box: WorldBox::from_aabb(
+                &bevy_camera::primitives::Aabb {
+                    center: aabb.center.into(),
+                    half_extents: aabb.half_extent.into(),
+                },
+                &GlobalTransform::from(transform),
+            ),
+            layers: RenderLayers::default(),
+            not_shadow_receiver: false,
+            not_shadow_caster: false,
+            stand_in_group: 0,
+        }
+    }
+
+    /// One frame after extraction: the queue refresh, then the slots each buffer uploads (as if into
+    /// large enough buffers).
+    fn frame(manager: &mut InstanceManager) -> u32 {
+        manager.finish_extraction(true);
+        manager.refresh_materials(
+            &MeshletRasterBins::default(),
+            &RenderMaterialBindings::default(),
+        );
+        let len = manager.scene_instance_count;
+        let mut total = 0;
+        for dirty in [
+            manager.instance_uniforms.dirty_mut(),
+            manager.instance_aabbs.dirty_mut(),
+            manager.instance_material_ids.dirty_mut(),
+            manager.instance_raster_bins.dirty_mut(),
+            manager.instance_stand_in_groups.dirty_mut(),
+            manager.instance_bvh_root_nodes.dirty_mut(),
+        ] {
+            if let UploadPlan::Ranges(ranges) = plan_upload(len, Some(1 << 20), dirty) {
+                total += ranges.iter().map(|r| r.end - r.start).sum::<u32>();
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn a_still_frame_uploads_nothing() {
+        let mut manager = InstanceManager::new();
+        for i in 0..3 {
+            manager.set_instance(entity(i), instance(i as f32, i as f32));
+        }
+        assert_eq!(frame(&mut manager), 6 * 3);
+        assert_eq!(manager.scene_instance_count, 3);
+        assert_eq!(frame(&mut manager), 0, "nothing changed");
+    }
+
+    #[test]
+    fn a_moved_instance_uploads_its_own_slot_once_more_after_it_stopped() {
+        let mut manager = InstanceManager::new();
+        for i in 0..3 {
+            manager.set_instance(entity(i), instance(i as f32, i as f32));
+        }
+        frame(&mut manager);
+        manager.set_instance(entity(1), instance(5.0, 1.0));
+        // Uniform, AABB, stand-in group and BVH root of slot 1.
+        assert_eq!(frame(&mut manager), 4);
+        // The frame after it stopped: only the previous transform changed, and it is uploaded.
+        manager.set_instance(entity(1), instance(5.0, 5.0));
+        assert_eq!(frame(&mut manager), 4);
+        let uniform = manager.instance_uniforms.get(1);
+        assert_eq!(uniform.previous_world_from_local, uniform.world_from_local);
+        assert_eq!(frame(&mut manager), 0);
+        assert_eq!(
+            manager.shadow_box_changes.len(),
+            5,
+            "three new casters, then the old and the new box of the moved one"
+        );
+    }
+
+    #[test]
+    fn hidden_and_freed_slots_are_invisible_in_every_view() {
+        let mut manager = InstanceManager::new();
+        for i in 0..4 {
+            manager.set_instance(entity(i), instance(0.0, 0.0));
+        }
+        frame(&mut manager);
+        let generation = manager.visibility_generation;
+        manager.hide_instance(entity(1));
+        manager.remove_instance(entity(2));
+        frame(&mut manager);
+        assert!(manager.visibility_generation > generation);
+        assert_eq!(manager.scene_instance_count, 4, "slot 3 is still in use");
+        let all = RenderLayers::from_layers(&[0, 1, 2, 3]);
+        let words = instance_visibility_words(&manager.instances, &all, true);
+        assert!(visible(&words, 0) && visible(&words, 3));
+        assert!(!visible(&words, 1), "hidden");
+        assert!(!visible(&words, 2), "freed");
+
+        // A new instance takes the free slot; the hidden one keeps its own.
+        manager.set_instance(entity(9), instance(0.0, 0.0));
+        frame(&mut manager);
+        let words = instance_visibility_words(&manager.instances, &all, false);
+        assert!(visible(&words, 2));
+        manager.set_instance(entity(1), instance(0.0, 0.0));
+        frame(&mut manager);
+        let words = instance_visibility_words(&manager.instances, &all, false);
+        assert!(visible(&words, 1), "shown again in its old slot");
+
+        // Freeing the last slots lowers the instance count.
+        manager.remove_instance(entity(3));
+        manager.remove_instance(entity(9));
+        frame(&mut manager);
+        assert_eq!(manager.scene_instance_count, 2);
+        assert_eq!(manager.instances.len(), 2);
+    }
+
+    #[test]
+    fn material_ids_stay_while_their_material_is_prepared() {
+        let material = |n| UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(n),
+        };
+        let (a, b) = (material(1), material(2));
+        let mut manager = InstanceManager::new();
+        let mut prepare = |materials: &[UntypedAssetId]| {
+            let ids: Vec<u32> = materials
+                .iter()
+                .map(|m| manager.get_material_id(*m))
+                .collect();
+            manager.refresh_materials(
+                &MeshletRasterBins::default(),
+                &RenderMaterialBindings::default(),
+            );
+            ids
+        };
+        assert_eq!(prepare(&[a, b]), vec![1, 2]);
+        assert_eq!(prepare(&[b, a]), vec![2, 1], "stable, whatever the order");
+        assert_eq!(prepare(&[b]), vec![2]);
+        assert_eq!(prepare(&[a]), vec![1], "a's freed ID is reused");
+        assert_eq!(manager.material_id_count(), 3);
+    }
+
+    #[test]
+    fn a_material_keeps_its_id_while_an_instance_uses_it() {
+        let material = UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(7),
+        };
+        let mut manager = InstanceManager::new();
+        manager.set_instance(entity(0), instance(0.0, 0.0));
+        let mut materials = RenderMaterialInstances::default();
+        materials.instances.insert(
+            entity(0),
+            crate::RenderMaterialInstance {
+                asset_id: material,
+                last_change_tick: Default::default(),
+            },
+        );
+        manager.track_materials(&materials);
+        let id = manager.get_material_id(material);
+        assert_eq!(
+            frame(&mut manager),
+            6,
+            "the new slot, its material ID included"
+        );
+        assert_eq!(*manager.instance_material_ids.get(0), id);
+        // The entity left the camera's view: the prepare systems do not ask for its material.
+        manager.track_materials(&materials);
+        assert_eq!(frame(&mut manager), 0);
+        assert_eq!(manager.get_material_id(material), id);
     }
 }

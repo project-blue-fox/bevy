@@ -781,25 +781,8 @@ pub fn prepare_meshlet_per_frame_resources(
 
     let instance_manager = instance_manager.as_mut();
 
-    // TODO: Move this and the submit to a separate system and remove pub from the fields
-    instance_manager
-        .instance_uniforms
-        .write_buffer(&render_device, &render_queue);
-    instance_manager
-        .instance_aabbs
-        .write_buffer(&render_device, &render_queue);
-    instance_manager
-        .instance_material_ids
-        .write_buffer(&render_device, &render_queue);
-    instance_manager
-        .instance_stand_in_groups
-        .write_buffer(&render_device, &render_queue);
-    instance_manager
-        .instance_bvh_root_nodes
-        .write_buffer(&render_device, &render_queue);
-    instance_manager
-        .instance_raster_bins
-        .write_buffer(&render_device, &render_queue);
+    // Only the slots written since the last frame (`instance_slots.rs`).
+    instance_manager.write_buffers(&render_device, &render_queue);
 
     // The masked staging queue, once the scene has masked bins: as many slots as the raster
     // cluster queue, so it holds every masked cluster that queue could take.
@@ -867,21 +850,21 @@ pub fn prepare_meshlet_per_frame_resources(
         // resolution, DLSS): the visibility buffer and everything sized after it follow.
         let view_size = resolution_override.map_or(view.viewport.zw(), |o| o.0);
 
-        let instance_visibility = instance_manager
+        // Rebuilt only when an instance's visibility or the slot count changed.
+        let mut bits = instance_manager
             .view_instance_visibility
-            .entry(view_entity)
-            .or_insert_with(|| {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_view_instance_visibility"));
-                buffer
-            });
-        *instance_visibility.get_mut() = instance_visibility_words(
-            &instance_manager.instances,
+            .remove(&view_entity)
+            .unwrap_or_default();
+        let instance_visibility = bits.update(
+            instance_manager,
             render_layers.unwrap_or(&RenderLayers::default()),
             shadow_view.is_some(),
+            &render_device,
+            &render_queue,
         );
-        instance_visibility.write_buffer(&render_device, &render_queue);
-        let instance_visibility = instance_visibility.buffer().unwrap().clone();
+        instance_manager
+            .view_instance_visibility
+            .insert(view_entity, bits);
 
         // TODO: Remove this once wgpu allows render passes with no attachments
         let dummy_render_target = texture_cache.get(

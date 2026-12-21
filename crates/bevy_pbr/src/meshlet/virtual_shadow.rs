@@ -2,9 +2,9 @@
 //! (`virtual_shadow_cull.wesl`, `virtual_shadow_raster.wesl`), instead of a chain per shadow view.
 
 use super::{
-    instance_manager::InstanceManager,
+    instance_manager::{InstanceManager, InstanceVisibilityBits},
     meshlet_mesh_manager::MeshletMeshManager,
-    resource_manager::{instance_visibility_words, ResourceManager},
+    resource_manager::ResourceManager,
 };
 use crate::virtual_shadows::{ViewVirtualShadowMap, VirtualShadowMapState};
 use bevy_asset::{load_embedded_asset, AssetServer};
@@ -166,50 +166,25 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
 pub(crate) fn collect_meshlet_virtual_shadow_changes(
     instance_manager: Res<InstanceManager>,
     mut boxes: ResMut<crate::virtual_shadows::VirtualShadowCasterBoxes>,
-    mut previous: Local<
-        bevy_platform::collections::HashMap<
-            bevy_render::sync_world::MainEntity,
-            bevy_light::WorldBox,
-        >,
-    >,
-    mut current: Local<
-        bevy_platform::collections::HashMap<
-            bevy_render::sync_world::MainEntity,
-            bevy_light::WorldBox,
-        >,
-    >,
+    mut had_views: Local<bool>,
     views: Query<(), With<ViewVirtualShadowMap>>,
 ) {
     if views.is_empty() {
-        previous.clear();
+        *had_views = false;
         return;
     }
-    current.clear();
-    for ((entity, _, not_shadow_caster), world_box) in instance_manager
-        .instances
-        .iter()
-        .zip(&instance_manager.instance_world_boxes)
-    {
-        if !*not_shadow_caster {
-            current.insert(*entity, *world_box);
+    // The extraction records the boxes of casters that came, went or moved; a map that starts sees
+    // all of them.
+    if *had_views {
+        for world_box in &instance_manager.shadow_box_changes {
+            boxes.push(*world_box);
+        }
+    } else {
+        for world_box in instance_manager.caster_boxes() {
+            boxes.push(world_box);
         }
     }
-    for (entity, world_box) in current.iter() {
-        match previous.get(entity) {
-            Some(before) if before == world_box => {}
-            Some(before) => {
-                boxes.push(*before);
-                boxes.push(*world_box);
-            }
-            None => boxes.push(*world_box),
-        }
-    }
-    for (entity, before) in previous.iter() {
-        if !current.contains_key(entity) {
-            boxes.push(*before);
-        }
-    }
-    core::mem::swap(&mut *previous, &mut *current);
+    *had_views = true;
 }
 
 /// Render world: the per-camera resources of the meshlet virtual shadow chain.
@@ -262,7 +237,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     mesh_manager: Res<MeshletMeshManager>,
     view_uniforms: Res<ViewUniforms>,
     mut texture_cache: ResMut<TextureCache>,
-    mut visibility: Local<bevy_platform::collections::HashMap<Entity, StorageBuffer<Vec<u32>>>>,
+    mut visibility: Local<bevy_platform::collections::HashMap<Entity, InstanceVisibilityBits>>,
     mut buffers: Local<bevy_platform::collections::HashMap<Entity, MeshletVirtualShadowBuffers>>,
     views: Query<(Entity, &ViewVirtualShadowMap, &VirtualShadowMapState)>,
     lights: Query<Option<&RenderLayers>>,
@@ -287,13 +262,13 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             .flatten()
             .cloned()
             .unwrap_or_default();
-        let words = visibility.entry(entity).or_insert_with(|| {
-            let mut buffer = StorageBuffer::default();
-            buffer.set_label(Some("meshlet_virtual_shadow_instance_visibility"));
-            buffer
-        });
-        *words.get_mut() = instance_visibility_words(&instance_manager.instances, &layers, true);
-        words.write_buffer(&device, &queue);
+        let instance_visibility = visibility.entry(entity).or_default().update(
+            &instance_manager,
+            &layers,
+            true,
+            &device,
+            &queue,
+        );
         let slots = resource_manager.cull_queue_rightmost_slot() + 1;
         let own = buffers
             .entry(entity)
@@ -352,7 +327,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 state.page_table().as_entire_binding(),
                 state.render_mask().as_entire_binding(),
                 instance_uniforms.clone(),
-                words.binding().unwrap(),
+                instance_visibility.as_entire_binding(),
                 instance_manager.instance_aabbs.binding().unwrap(),
                 instance_manager.instance_bvh_root_nodes.binding().unwrap(),
                 mesh_manager.bvh_nodes.binding(),

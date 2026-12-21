@@ -5,6 +5,7 @@ mod capacity;
 #[cfg(feature = "meshlet_processor")]
 mod from_mesh;
 mod instance_manager;
+mod instance_slots;
 mod material_pipeline_prepare;
 mod material_shade_nodes;
 mod meshlet_mesh_manager;
@@ -18,7 +19,9 @@ mod virtual_shadow;
 mod visibility_buffer_raster_node;
 
 pub(crate) use self::{
-    instance_manager::{queue_material_meshlet_meshes, InstanceManager},
+    instance_manager::{
+        queue_material_meshlet_meshes, track_meshlet_instance_materials, InstanceManager,
+    },
     material_pipeline_prepare::{
         prepare_material_meshlet_meshes_main_opaque_pass, prepare_material_meshlet_meshes_prepass,
     },
@@ -27,7 +30,7 @@ pub(crate) use self::{
 pub use self::asset::{
     MeshletMesh, MeshletMeshLoader, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
-pub use self::capacity::{MeshletCapacity, MeshletCapacityReport};
+pub use self::capacity::{MeshletCapacity, MeshletCapacityReport, MeshletInstanceStats};
 #[cfg(feature = "meshlet_processor")]
 pub use self::from_mesh::{
     MeshToMeshletMeshConversionError, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
@@ -251,6 +254,9 @@ impl Plugin for MeshletPlugin {
                         .in_set(RenderSystems::PrepareResources)
                         .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
+                    track_meshlet_instance_materials
+                        .in_set(RenderSystems::QueueMeshes)
+                        .before(raster_bins::prepare_meshlet_raster_bins),
                     raster_bins::prepare_meshlet_raster_bins
                         .in_set(RenderSystems::QueueMeshes)
                         .before(queue_material_meshlet_meshes),
