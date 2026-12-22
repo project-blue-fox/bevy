@@ -3187,8 +3187,14 @@ mod tests {
         // 400 whole steps: on the grid already, so it must not move.
         assert_eq!(drawn_x(&square(0.25)), [-0.25, 0.25]);
         // 400.4 steps go back to 400, 400.6 steps on to 401, for either sign.
-        assert_eq!(drawn_x(&square(400.4 * step)), [-400.0 / 1600.0, 400.0 / 1600.0]);
-        assert_eq!(drawn_x(&square(400.6 * step)), [-401.0 / 1600.0, 401.0 / 1600.0]);
+        assert_eq!(
+            drawn_x(&square(400.4 * step)),
+            [-400.0 / 1600.0, 400.0 / 1600.0]
+        );
+        assert_eq!(
+            drawn_x(&square(400.6 * step)),
+            [-401.0 / 1600.0, 401.0 / 1600.0]
+        );
     }
 
     #[test]
