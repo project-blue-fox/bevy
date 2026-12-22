@@ -610,12 +610,12 @@ fn first_cull(
         max_compute_workgroups_per_dimension,
     );
     pass.dispatch_workgroups(x, y, 1);
-    // The assemblies' parts, behind the entities' slots (`gpu_instances.rs`).
-    if let Some(range) = &meshlet_view_resources.gpu_instances {
+    // The instances compute passes wrote (`instance_producers.rs`).
+    for range in &meshlet_view_resources.gpu_instances {
         pass.set_immediates(
             0,
             bytemuck::cast_slice(&[
-                range.reserved,
+                range.slots,
                 max_compute_workgroups_per_dimension,
                 range.first_instance,
             ]),

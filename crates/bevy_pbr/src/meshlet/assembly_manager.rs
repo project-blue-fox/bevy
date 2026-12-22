@@ -11,6 +11,7 @@ use super::{
     asset::MeshletAabb,
     gpu_instances::{GpuRangePlan, PartCounts},
     instance_manager::{DrawnTemplate, ExtractedInstance, InstanceManager, SlotKind},
+    instance_producers::{MeshletInstanceProducers, MeshletProducerId},
     instance_slots::{SlotBuffer, SlotTable},
     MeshletAssembly, MeshletAssembly3d, MeshletGpuInstanceBudget, MeshletLodError,
     NoMeshletRendering,
@@ -84,7 +85,6 @@ struct GpuCamera {
 /// `Params` of the shader.
 #[derive(ShaderType, Clone, Debug, Default, PartialEq)]
 struct GpuParams {
-    first_instance: u32,
     reserved: u32,
     limit: u32,
     mandatory: u32,
@@ -237,6 +237,8 @@ pub(crate) struct MeshletAssemblyBounds(pub(crate) Arc<Mutex<EntityHashMap<(u32,
 /// The assemblies and prototypes of the scene. See the module's documentation.
 #[derive(Resource)]
 pub(crate) struct AssemblyManager {
+    /// Whose range the parts are written into.
+    producer: MeshletProducerId,
     slots: SlotTable,
     /// Per slot of `slots`.
     assemblies: Vec<Option<Assembly>>,
@@ -258,21 +260,11 @@ pub(crate) struct AssemblyManager {
     /// Per instance of the GPU range, its assembly and part.
     work_items: Option<Buffer>,
     state: Option<Buffer>,
-    dispatch_args: Option<Buffer>,
     bind_groups: Option<(BindGroup, BindGroup)>,
 }
 
-/// The GPU range a view culls after the entities' slots.
-#[derive(Clone)]
-pub(crate) struct GpuInstanceRange {
-    pub(crate) first_instance: u32,
-    pub(crate) reserved: u32,
-    /// The workgroups of 128 that hold the instances written.
-    pub(crate) dispatch_args: Buffer,
-}
-
 impl AssemblyManager {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(producer: MeshletProducerId) -> Self {
         let mut gpu_prototypes = StorageBuffer::<Vec<GpuPrototype>>::default();
         gpu_prototypes.set_label(Some("meshlet_assembly_prototypes"));
         let mut gpu_parts = StorageBuffer::<Vec<GpuPart>>::default();
@@ -280,6 +272,7 @@ impl AssemblyManager {
         let mut params = StorageBuffer::<GpuParams>::default();
         params.set_label(Some("meshlet_assembly_params"));
         Self {
+            producer,
             slots: SlotTable::default(),
             assemblies: Vec::new(),
             gpu_assemblies: SlotBuffer::new("meshlet_assemblies"),
@@ -295,7 +288,6 @@ impl AssemblyManager {
             wishes: None,
             work_items: None,
             state: None,
-            dispatch_args: None,
             bind_groups: None,
         }
     }
@@ -407,17 +399,6 @@ impl AssemblyManager {
             self.plan.reserved,
             self.prototypes.values().map(|prototype| prototype.counts),
         );
-        instances.reserve_gpu_slots(self.plan.reserved);
-    }
-
-    /// The GPU range the views cull this frame, while there is one.
-    pub(crate) fn range(&self, instances: &InstanceManager) -> Option<GpuInstanceRange> {
-        let capacity = instances.gpu_range()?;
-        Some(GpuInstanceRange {
-            first_instance: capacity.cpu,
-            reserved: capacity.gpu,
-            dispatch_args: self.dispatch_args.clone()?,
-        })
     }
 
     /// The counters of this frame's expansion (`MeshletCapacity`), if it runs.
@@ -601,7 +582,11 @@ impl AssemblyPipelines {
     }
 }
 
-fn queue_pipelines(asset_server: &AssetServer, cache: &PipelineCache) -> AssemblyPipelines {
+fn queue_pipelines(
+    asset_server: &AssetServer,
+    cache: &PipelineCache,
+    producer_layout: &BindGroupLayoutDescriptor,
+) -> AssemblyPipelines {
     let shader = load_embedded_asset!(asset_server, "expand_assemblies.wesl");
     let read = || storage_buffer_read_only_sized(false, None);
     let write = || storage_buffer_sized(false, None);
@@ -625,37 +610,24 @@ fn queue_pipelines(asset_server: &AssetServer, cache: &PipelineCache) -> Assembl
         "meshlet_assembly_expand_layout",
         &BindGroupLayoutEntries::sequential(
             ShaderStages::COMPUTE,
-            (
-                read(),
-                read(),
-                read(),
-                read(),
-                read(),
-                read(),
-                write(),
-                write(),
-                write(),
-                write(),
-                write(),
-                write(),
-            ),
+            (read(), read(), read(), read(), read(), read()),
         ),
     );
-    let pipeline = |entry: &'static str, layout: &BindGroupLayoutDescriptor| {
+    let pipeline = |entry: &'static str, layout: &[&BindGroupLayoutDescriptor]| {
         cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(format!("meshlet_assembly_{entry}").into()),
-            layout: vec![layout.clone()],
+            layout: layout.iter().map(|layout| (*layout).clone()).collect(),
             shader: shader.clone(),
             entry_point: Some(entry.into()),
             ..default()
         })
     };
     AssemblyPipelines {
-        measure: pipeline("measure", &decide_layout),
-        find_cut: pipeline("find_cut", &decide_layout),
-        decide: pipeline("decide", &decide_layout),
-        write_args: pipeline("write_args", &decide_layout),
-        expand: pipeline("expand", &expand_layout),
+        measure: pipeline("measure", &[&decide_layout]),
+        find_cut: pipeline("find_cut", &[&decide_layout]),
+        decide: pipeline("decide", &[&decide_layout]),
+        write_args: pipeline("write_args", &[&decide_layout]),
+        expand: pipeline("expand", &[&expand_layout, producer_layout]),
         decide_layout,
         expand_layout,
     }
@@ -667,6 +639,7 @@ pub(crate) fn update_meshlet_assemblies(
     mut commands: Commands,
     mut manager: ResMut<AssemblyManager>,
     mut instances: ResMut<InstanceManager>,
+    mut producers: ResMut<MeshletInstanceProducers>,
     pipelines: Option<Res<AssemblyPipelines>>,
     pipeline_cache: Res<PipelineCache>,
     asset_server: Res<AssetServer>,
@@ -681,30 +654,23 @@ pub(crate) fn update_meshlet_assemblies(
     let can_draw = match &pipelines {
         Some(pipelines) => pipelines.get(&pipeline_cache).is_some(),
         None => {
-            commands.insert_resource(queue_pipelines(&asset_server, &pipeline_cache));
+            commands.insert_resource(queue_pipelines(
+                &asset_server,
+                &pipeline_cache,
+                producers.bind_group_layout(),
+            ));
             false
         }
     };
     manager.update(&mut instances, &bounds, budget.0, can_draw);
-    if manager.plan.reserved > 0 && manager.dispatch_args.is_none() {
-        let buffer = |label, size, usage| {
-            device.create_buffer(&BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: BufferUsages::STORAGE | usage,
-                mapped_at_creation: false,
-            })
-        };
-        manager.dispatch_args = Some(buffer(
-            "meshlet_gpu_instance_dispatch",
-            12,
-            BufferUsages::INDIRECT,
-        ));
-        manager.state = Some(buffer(
-            "meshlet_assembly_state",
-            STATE_SIZE,
-            BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-        ));
+    producers.reserve(manager.producer, manager.plan.reserved);
+    if manager.plan.reserved > 0 && manager.state.is_none() {
+        manager.state = Some(device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_assembly_state"),
+            size: STATE_SIZE,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
     }
 }
 
@@ -712,6 +678,7 @@ pub(crate) fn update_meshlet_assemblies(
 pub(crate) fn prepare_meshlet_assembly_bind_groups(
     mut manager: ResMut<AssemblyManager>,
     instances: Res<InstanceManager>,
+    producers: Res<MeshletInstanceProducers>,
     pipelines: Option<Res<AssemblyPipelines>>,
     pipeline_cache: Res<PipelineCache>,
     lod_error: Res<MeshletLodError>,
@@ -724,7 +691,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
 ) {
     let manager = manager.as_mut();
     manager.bind_groups = None;
-    let (Some(pipelines), Some(range)) = (pipelines, manager.range(&instances)) else {
+    let (Some(pipelines), Some(range)) = (pipelines, producers.range(manager.producer)) else {
         return;
     };
 
@@ -750,9 +717,8 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             .unwrap_or(core::cmp::Ordering::Equal)
     });
     let params = GpuParams {
-        first_instance: range.first_instance,
-        reserved: range.reserved,
-        limit: manager.plan.limit.min(range.reserved),
+        reserved: range.slots,
+        limit: manager.plan.limit.min(range.slots),
         mandatory: manager.plan.mandatory,
         assembly_count: manager.slots.len(),
         dispatch_width: device.limits().max_compute_workgroups_per_dimension,
@@ -783,7 +749,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
     grown(
         &mut manager.work_items,
         "meshlet_assembly_work_items",
-        8 * u64::from(range.reserved),
+        8 * u64::from(range.slots),
     );
 
     let (
@@ -830,12 +796,6 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             parts,
             work_items.as_entire_binding(),
             state.as_entire_binding(),
-            instances.instance_uniforms.binding().unwrap(),
-            instances.instance_aabbs.binding().unwrap(),
-            instances.instance_material_ids.binding().unwrap(),
-            instances.instance_raster_bins.binding().unwrap(),
-            instances.instance_stand_in_groups.binding().unwrap(),
-            instances.instance_bvh_root_nodes.binding().unwrap(),
         )),
     );
     manager.bind_groups = Some((decide, expand));
@@ -857,17 +817,18 @@ fn camera(view: &ExtractedView, main_pass_height: Option<u32>) -> GpuCamera {
 /// Writes the parts of all assemblies into the GPU range, before the first view culls.
 pub(crate) fn expand_meshlet_assemblies(
     manager: Res<AssemblyManager>,
+    producers: Res<MeshletInstanceProducers>,
     pipelines: Option<Res<AssemblyPipelines>>,
     pipeline_cache: Res<PipelineCache>,
     timers: Option<Res<crate::virtual_shadows::VirtualShadowTimerState>>,
     device: Res<RenderDevice>,
     mut pending: ResMut<PendingCommandBuffers>,
 ) {
-    let (Some(pipelines), Some((decide_group, expand_group)), Some(state), Some(args)) = (
+    let (Some(pipelines), Some((decide_group, expand_group)), Some(state), Some(range)) = (
         pipelines,
         &manager.bind_groups,
         &manager.state,
-        &manager.dispatch_args,
+        producers.range(manager.producer),
     ) else {
         return;
     };
@@ -901,8 +862,9 @@ pub(crate) fn expand_meshlet_assemblies(
         pass.set_pipeline(write_args);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_bind_group(0, expand_group, &[]);
+        pass.set_bind_group(1, &range.bind_group, &[]);
         pass.set_pipeline(expand);
-        pass.dispatch_workgroups_indirect(args, 0);
+        pass.dispatch_workgroups_indirect(&range.dispatch_args, 0);
     }
     pending.push_encoder(encoder, "meshlet_expand_assemblies");
 }

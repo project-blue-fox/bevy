@@ -8,6 +8,7 @@ mod capacity;
 mod from_mesh;
 mod gpu_instances;
 mod instance_manager;
+mod instance_producers;
 mod instance_slots;
 mod lod_error;
 mod material_pipeline_prepare;
@@ -46,6 +47,10 @@ pub use self::from_mesh::{
     MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
 };
 pub use self::gpu_instances::MeshletGpuInstanceBudget;
+pub use self::instance_producers::{
+    MeshletInstanceProducers, MeshletProducerId, MeshletProducerRange, MeshletProducerScene,
+    MeshletProducerSystems, MeshletProducerTemplate,
+};
 pub use self::lod_error::MeshletLodError;
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
@@ -177,6 +182,7 @@ impl Plugin for MeshletPlugin {
         load_shader_library!(app, "bindings.wesl");
         load_shader_library!(app, "visibility_buffer_resolve.wesl");
         load_shader_library!(app, "cull_shared.wesl");
+        load_shader_library!(app, "instance_producers.wesl");
         load_shader_library!(app, "hardware_raster_io.wesl");
         load_shader_library!(app, "masked_software_raster.wesl");
         load_shader_library!(app, "virtual_shadow_pages.wesl");
@@ -235,20 +241,36 @@ impl Plugin for MeshletPlugin {
                     .insert_resource(ResourceManager::new(cluster_buffer_slots, &render_device));
             };
 
+        let mut producers = MeshletInstanceProducers::default();
+        let assembly_producer = producers.register("meshlet_assembly_parts_range");
         render_app
             .insert_resource(InstanceManager::new())
-            .insert_resource(AssemblyManager::new())
+            .insert_resource(AssemblyManager::new(assembly_producer))
+            .insert_resource(producers)
             .insert_resource(assembly_bounds)
             .init_resource::<MeshletGpuInstanceBudget>()
             .init_resource::<MeshletRasterBins>()
             .init_resource::<MeshletLodError>()
             .insert_resource(capacity_report)
+            .configure_sets(
+                Render,
+                MeshletProducerSystems::Reserve
+                    .in_set(RenderSystems::QueueMeshes)
+                    .after(queue_material_meshlet_meshes),
+            )
+            .configure_sets(
+                RenderGraph,
+                MeshletProducerSystems::Write
+                    .after(RenderGraphSystems::Begin)
+                    .before(RenderGraphSystems::Render),
+            )
             .add_systems(
                 RenderGraph,
                 (
-                    expand_meshlet_assemblies
+                    instance_producers::clear_meshlet_producer_dispatches
                         .after(RenderGraphSystems::Begin)
-                        .before(RenderGraphSystems::Render),
+                        .before(MeshletProducerSystems::Write),
+                    expand_meshlet_assemblies.in_set(MeshletProducerSystems::Write),
                     capacity::copy_meshlet_capacity_stats
                         .after(RenderGraphSystems::Render)
                         .before(RenderGraphSystems::Submit),
@@ -292,9 +314,7 @@ impl Plugin for MeshletPlugin {
                         .run_if(resource_exists::<ResourceManager>),
                     prepare_meshlet_view_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     prepare_meshlet_assembly_bind_groups.in_set(RenderSystems::PrepareBindGroups),
-                    update_meshlet_assemblies
-                        .in_set(RenderSystems::QueueMeshes)
-                        .after(queue_material_meshlet_meshes),
+                    update_meshlet_assemblies.in_set(MeshletProducerSystems::Reserve),
                     virtual_shadow::prepare_meshlet_virtual_shadow_resources
                         .in_set(RenderSystems::PrepareBindGroups),
                     virtual_shadow::collect_meshlet_virtual_shadow_changes

@@ -2,8 +2,8 @@
 //! (`virtual_shadow_cull.wesl`, `virtual_shadow_raster.wesl`), instead of a chain per shadow view.
 
 use super::{
-    assembly_manager::{AssemblyManager, GpuInstanceRange},
     instance_manager::{InstanceManager, InstanceVisibilityBits},
+    instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
     meshlet_mesh_manager::MeshletMeshManager,
     raster_bins::MeshletRasterBins,
     resource_manager::{InstanceView, ResourceManager},
@@ -227,7 +227,7 @@ pub(crate) struct MeshletVirtualShadowResources {
     dummy_target: CachedTexture,
     virtual_size: u32,
     /// The instances compute passes wrote, culled after the entities'.
-    gpu_instances: Option<GpuInstanceRange>,
+    gpu_instances: Vec<MeshletProducerRange>,
 }
 
 /// Per camera: the chain's counters and its own list of clusters to rasterize. The main view's list
@@ -263,7 +263,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     pipeline_cache: Res<PipelineCache>,
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
-    assembly_manager: Res<AssemblyManager>,
+    producers: Res<MeshletInstanceProducers>,
     mesh_manager: Res<MeshletMeshManager>,
     raster_bins: Res<MeshletRasterBins>,
     view_uniforms: Res<ViewUniforms>,
@@ -446,7 +446,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 masked_bins,
                 dummy_target,
                 virtual_size,
-                gpu_instances: assembly_manager.range(&instance_manager),
+                gpu_instances: producers.ranges().cloned().collect(),
             });
     }
 }
@@ -544,10 +544,10 @@ pub fn meshlet_virtual_shadow_raster(
             workgroups.div_ceil(dispatch_width),
             1,
         );
-        // The assemblies' parts, behind the entities' slots (`gpu_instances.rs`).
-        if let Some(range) = &resources.gpu_instances {
+        // The instances compute passes wrote (`instance_producers.rs`).
+        for range in &resources.gpu_instances {
             let mut bytes = constants(true);
-            bytes[0..4].copy_from_slice(&range.reserved.to_le_bytes());
+            bytes[0..4].copy_from_slice(&range.slots.to_le_bytes());
             bytes[20..24].copy_from_slice(&range.first_instance.to_le_bytes());
             pass.set_immediates(0, &bytes);
             pass.dispatch_workgroups_indirect(&range.dispatch_args, 0);
