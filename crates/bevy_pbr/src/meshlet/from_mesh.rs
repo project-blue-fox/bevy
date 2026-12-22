@@ -1408,15 +1408,15 @@ fn simplify_across_splits(
     (simplified, error)
 }
 
-/// The error a loss of surface stands for: half the side of a square of the lost area.
+/// The error a loss of surface stands for: a quarter of the side of a square of the lost area.
 ///
 /// meshopt's error is a distance. Twigs and berries thinner than it vanish as a whole, one by one, and
 /// a bush gets see-through long before the distance shows. With this, a group is replaced where
-/// what it loses covers about two by two pixels at most.
+/// what it loses covers about four by four pixels at most.
 fn lost_area_error(before: f32, after: f32) -> f32 {
     let lost = before - after;
     if lost > before * LOST_AREA_SHARE {
-        0.5 * lost.sqrt()
+        0.25 * lost.sqrt()
     } else {
         0.0
     }
@@ -3425,13 +3425,15 @@ mod tests {
             if after < before * 0.9 {
                 lossy += 1;
                 assert!(
-                    error >= 0.5 * (before - after).sqrt(),
+                    error >= 0.25 * (before - after).sqrt(),
                     "{before} to {after} m2, error {error}"
                 );
             }
             indices = next;
         }
         assert!(lossy > 0, "the brush never lost surface");
+        assert_eq!(lost_area_error(4.0, 0.0), 0.5, "a quarter of 2 m");
+        assert_eq!(lost_area_error(4.0, 3.7), 0.0, "a small loss is no error");
 
         // A closed surface keeps its small error.
         let mesh = hard_edged_box(12);
