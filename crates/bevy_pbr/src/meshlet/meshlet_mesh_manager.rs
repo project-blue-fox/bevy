@@ -430,8 +430,10 @@ mod tests {
 
     /// The binding limit of wgpu on Vulkan.
     const VULKAN: u64 = 2147483644;
-    /// `maxBufferLength` of an M5 Pro.
-    const METAL: u64 = 41747087360;
+    /// The binding limit of wgpu on an M5 Pro. `maxBufferLength` is `METAL_BUFFER`, but while indirect calls are
+    /// validated (`InstanceFlags::VALIDATION_INDIRECT_CALL`) wgpu caps it at what a `u32` holds.
+    const METAL: u64 = 4294967292;
+    const METAL_BUFFER: u64 = 41747087360;
 
     /// A mesh with the shares measured on baked high-poly models (engine #860).
     fn mesh(source_triangles: u64) -> PerPlanner<u64> {
@@ -448,7 +450,8 @@ mod tests {
     fn many_large_meshes_fit_until_a_buffer_is_at_its_limit() {
         for (limit, buffer, at_least) in [
             (VULKAN, "meshlet_vertex_uvs", 115),
-            (METAL, "meshlet_indices", 480),
+            (METAL, "meshlet_vertex_uvs", 230),
+            (METAL_BUFFER, "meshlet_indices", 480),
         ] {
             let mut planners = MeshPlanners::new(limit);
             let mut meshes = 0;
