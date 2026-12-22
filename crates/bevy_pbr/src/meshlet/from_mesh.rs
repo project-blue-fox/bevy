@@ -38,6 +38,14 @@ const SIMPLIFICATION_FAILURE_PERCENTAGE: f32 = 0.60;
 /// solid mesh may merge (60 degrees). Normals farther apart are a hard edge, which stays.
 const HARD_EDGE_COS: f32 = 0.5;
 
+/// A group of a solid mesh that loses more than this share of its surface in one step has the loss
+/// counted into its error (see [`lost_area_error`]). A closed surface loses a few percent at most.
+const LOST_AREA_SHARE: f32 = 0.1;
+
+/// A solid mesh with at most this share of its positions on open edges has an outline, which is kept at
+/// every level (see [`lock_outline`]). With more, it is made of strips and loose pieces.
+const OUTLINE_SHARE: f32 = 0.5;
+
 /// Default vertex position quantization factor for use with [`MeshletMesh::from_mesh`].
 ///
 /// Snaps vertices to the nearest 1/16th of a centimeter (1/2^4).
@@ -80,7 +88,8 @@ impl MeshletMesh {
     /// Process a [`Mesh`] to generate a [`MeshletMesh`].
     ///
     /// Coarser levels merge vertices at one position whose normals are less than 60 degrees apart. UV
-    /// seams and harder edges stay.
+    /// seams and harder edges stay, and so does the outline of a mesh that is not closed, so that tiles
+    /// that share an edge do not part.
     ///
     /// This process is very slow, and should be done ahead of time, and not at runtime. It uses no
     /// random numbers: the same build of the program makes the same bytes from the same input.
@@ -119,12 +128,12 @@ impl MeshletMesh {
     /// vertex of `mesh`, or empty for none) are kept at every level of detail: simplification never
     /// moves or removes them, nor any vertex at the same position.
     ///
-    /// Bevy only locks the borders between the meshlet groups of one mesh. The open borders of a
-    /// mesh simplify along themselves, so two meshes that meet along a shared edge (terrain tiles,
-    /// modular pieces) crack apart as soon as either draws a coarser level. Locking the shared edge's
-    /// vertices in both meshes (with the same quantization and transforms as described on
-    /// [`MeshletMesh::from_mesh`]) keeps the edge identical at every level, like Nanite does with open
-    /// boundaries. Locked vertices cost triangles at the coarse levels, so lock only what must match.
+    /// Two meshes that meet along a shared edge (terrain tiles, modular pieces) crack apart if either
+    /// simplifies that edge. The outline of a mesh, its edges with a single triangle, stays without the
+    /// caller's locks, unless more than half of the mesh's positions are on such edges (strips and loose
+    /// pieces). Lock other vertices that must match in both meshes, with the same quantization and
+    /// transforms as described on [`MeshletMesh::from_mesh`]. Locked vertices cost triangles at the
+    /// coarse levels, so lock only what must match.
     pub fn from_mesh_with_locks(
         mesh: &Mesh,
         vertex_position_quantization_factor: u8,
@@ -203,6 +212,13 @@ impl MeshletMesh {
             .filter(|(_, locked)| **locked)
         {
             position_user_locks[position_only_vertex_remap[vertex_id] as usize] = true;
+        }
+        if !options.preserve_card_area {
+            lock_outline(
+                &indices,
+                &position_only_vertex_remap,
+                &mut position_user_locks,
+            );
         }
 
         // Build further LODs
@@ -1046,6 +1062,42 @@ fn group_meshlets(
     groups
 }
 
+/// Locks the outline of a solid mesh: the positions on edges that only one triangle uses.
+///
+/// Two tiles that share an edge choose their levels on their own, so each has to keep that edge as it
+/// is, else they part. A closed mesh has no such edge. In strips and loose pieces nearly every vertex is
+/// on one: locked, they would have no coarser level, so they stay free.
+fn lock_outline(
+    indices: &[u32],
+    position_only_vertex_remap: &[u32],
+    position_user_locks: &mut [bool],
+) {
+    let mut edges = HashMap::<(u32, u32), u32>::default();
+    let mut used = vec![false; position_user_locks.len()];
+    for triangle in indices.as_chunks::<3>().0 {
+        let [a, b, c] = triangle.map(|v| position_only_vertex_remap[v as usize]);
+        for (a, b) in [(a, b), (b, c), (c, a)] {
+            used[a as usize] = true;
+            if a != b {
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut outline = vec![false; position_user_locks.len()];
+    for ((a, b), triangles) in edges {
+        if triangles == 1 {
+            outline[a as usize] = true;
+            outline[b as usize] = true;
+        }
+    }
+    let count = |flags: &[bool]| flags.iter().filter(|&&flag| flag).count() as f32;
+    if count(&outline) <= count(&used) * OUTLINE_SHARE {
+        for (lock, outline) in position_user_locks.iter_mut().zip(outline) {
+            *lock |= outline;
+        }
+    }
+}
+
 fn lock_group_borders(
     vertex_locks: &mut [bool],
     groups: &[TempMeshletGroup],
@@ -1404,6 +1456,33 @@ fn simplify_across_splits(
     (simplified, error)
 }
 
+/// The error a loss of surface stands for: a quarter of the side of a square of the lost area.
+///
+/// meshopt's error is a distance. Twigs and berries thinner than it vanish as a whole, one by one, and
+/// a bush gets see-through long before the distance shows. With this, a group is replaced where
+/// what it loses covers about four by four pixels at most.
+fn lost_area_error(before: f32, after: f32) -> f32 {
+    let lost = before - after;
+    if lost > before * LOST_AREA_SHARE {
+        0.25 * lost.sqrt()
+    } else {
+        0.0
+    }
+}
+
+fn triangle_area(indices: &[u32], vertex_buffer: &[u8], vertex_stride: usize) -> f32 {
+    let position = |v: u32| -> Vec3 {
+        bytemuck::pod_read_unaligned(&vertex_buffer[v as usize * vertex_stride..][..12])
+    };
+    let triangles = indices.as_chunks::<3>().0.iter();
+    triangles
+        .map(|&[a, b, c]| {
+            let a = position(a);
+            (position(b) - a).cross(position(c) - a).length() * 0.5
+        })
+        .sum()
+}
+
 /// `split_flags`: of a solid mesh, `None` for cards.
 fn simplify_meshlet_group(
     group_indices: &[u32],
@@ -1415,7 +1494,11 @@ fn simplify_meshlet_group(
 ) -> Option<(Vec<u32>, f32)> {
     // Simplify the group to ~50% triangle count
     let (simplified_group_indices, error) = if let Some(split_flags) = split_flags {
-        simplify_across_splits(group_indices, vertex_buffer, vertex_stride, split_flags)
+        let (indices, error) =
+            simplify_across_splits(group_indices, vertex_buffer, vertex_stride, split_flags);
+        let before = triangle_area(group_indices, vertex_buffer, vertex_stride);
+        let after = triangle_area(&indices, vertex_buffer, vertex_stride);
+        (indices, error.max(lost_area_error(before, after)))
     } else {
         let mut error = 0.0;
         let indices = simplify_with_attributes_and_locks(
@@ -2024,6 +2107,7 @@ pub enum MeshToMeshletMeshConversionError {
 mod tests {
     use super::*;
     use bevy_mesh::VertexAttributeValues;
+    use std::collections::BTreeSet;
 
     const SPACING: f32 = 0.5;
     const SIDE: usize = 65;
@@ -2081,34 +2165,145 @@ mod tests {
     }
 
     #[test]
-    fn locked_border_vertices_survive_every_level() {
-        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+    fn locked_vertices_survive_every_level() {
+        // A row in the middle: the grid's outline stays without the caller's locks.
         let mesh = grid();
-        let locks: Vec<bool> = (0..SIDE * SIDE)
-            .map(|k| border(k % SIDE, k / SIDE))
-            .collect();
-        let free =
-            MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                .unwrap();
-        let locked = MeshletMesh::from_mesh_with_locks(
-            &mesh,
-            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
-            &locks,
-        )
-        .unwrap();
+        let row = SIDE / 2;
+        let locks: Vec<bool> = (0..SIDE * SIDE).map(|k| k / SIDE == row).collect();
+        let kept = |meshlets: &MeshletMesh| {
+            let z = row as f32 * SPACING;
+            let row_at = |error| {
+                let positions =
+                    attribute3(&meshlets.coarse_mesh(error).0, Mesh::ATTRIBUTE_POSITION);
+                let row = positions.into_iter().filter(|p| p.z == z);
+                row.map(|p| p.x.to_bits()).collect::<BTreeSet<_>>().len()
+            };
+            meshlets.lod_errors().into_iter().map(row_at).min().unwrap()
+        };
+        let (free, locked) = (build_solid(&mesh, &[]), build_solid(&mesh, &locks));
         let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
         assert!(
             free.meshlets.len() > level_0 && locked.meshlets.len() > level_0,
             "the grid simplifies into coarser levels, locked or not"
         );
-        assert!(
-            longest_border_edge(&free) > 1.0,
-            "without locks the open border simplifies along itself"
+        assert!(kept(&free) < SIDE / 2, "without locks the row simplifies");
+        assert_eq!(kept(&locked), SIDE, "with locks every level keeps the row");
+        for meshlets in [&free, &locked] {
+            assert_eq!(
+                longest_border_edge(meshlets),
+                1.0,
+                "every level keeps the outline"
+            );
+        }
+    }
+
+    /// The part of [`grid`] between two columns, as a mesh of its own.
+    fn tile(first: usize, last: usize) -> Mesh {
+        let mut mesh = grid();
+        let column = |v: usize| v % SIDE;
+        let indices: Vec<u32> = mesh
+            .indices()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|t| t.iter().all(|&v| (first..=last).contains(&column(v))))
+            .flatten()
+            .map(|&v| v as u32)
+            .collect();
+        mesh.insert_indices(Indices::U32(indices));
+        mesh
+    }
+
+    #[test]
+    fn neighbouring_tiles_keep_their_shared_edge() {
+        let middle = SIDE / 2;
+        let edge = |mesh: &Mesh| {
+            let x = middle as f32 * SPACING;
+            let mut edges: Vec<[[u32; 3]; 2]> = open_edges(mesh)
+                .into_iter()
+                .filter(|(a, b)| a.x == x && b.x == x)
+                .map(|(a, b)| {
+                    let mut edge = [a, b].map(|p| p.to_array().map(f32::to_bits));
+                    edge.sort();
+                    edge
+                })
+                .collect();
+            edges.sort();
+            edges
+        };
+        let [left, right] = [tile(0, middle), tile(middle, SIDE - 1)].map(|t| build_solid(&t, &[]));
+        let finest = edge(&left.coarse_mesh(0.0).0);
+        assert_eq!(finest.len(), SIDE - 1);
+        for tile in [&left, &right] {
+            let coarsest = triangle_count(&tile.coarse_mesh(f32::MAX).0);
+            assert!(
+                coarsest * 3 < triangle_count(&tile.coarse_mesh(0.0).0),
+                "the tile gets coarser levels: {coarsest} triangles"
+            );
+            for error in tile.lod_errors() {
+                assert!(
+                    edge(&tile.coarse_mesh(error).0) == finest,
+                    "the shared edge moved at error {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_box_has_no_outline() {
+        let mut mesh = hard_edged_box(48);
+        let outline = |mesh: &Mesh| {
+            let (_, _, remap, indices) = builder_input(mesh);
+            let mut locks = vec![false; remap.len()];
+            lock_outline(&indices, &remap, &mut locks);
+            locks.into_iter().filter(|&lock| lock).count()
+        };
+        assert_eq!(outline(&mesh), 0);
+
+        // The sides facing down an axis have -0.0 where the others have 0.0: the same place.
+        let normals = attribute3(&mesh, Mesh::ATTRIBUTE_NORMAL);
+        let mut positions = attribute3(&mesh, Mesh::ATTRIBUTE_POSITION);
+        for (p, n) in positions.iter_mut().zip(normals) {
+            if n.element_sum() < 0.0 {
+                *p = Vec3::from(p.to_array().map(|c| if c == 0.0 { -0.0 } else { c }));
+            }
+        }
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        assert_eq!(outline(&mesh), 0, "0.0 and -0.0 are one place");
+    }
+
+    #[test]
+    fn loose_strips_are_not_locked() {
+        // Every vertex of a strip is on its open edges: locked, it would have no coarser level.
+        let strips = 40;
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        for strip in 0..strips {
+            let first = positions.len() as u32;
+            for step in 0..=60 {
+                for side in 0..2 {
+                    positions.push([step as f32 * 0.1, 0.0, strip as f32 + side as f32 * 0.3]);
+                }
+            }
+            for a in (0..60).map(|step| first + step * 2) {
+                indices.extend([a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            }
+        }
+        let count = positions.len();
+        let mesh = solid(
+            positions,
+            vec![[0.0, 1.0, 0.0]; count],
+            vec![[0.0, 0.0]; count],
+            indices,
         );
-        assert_eq!(
-            longest_border_edge(&locked),
-            1.0,
-            "with locks every level keeps every border vertex"
+        let coarsest = build_solid(&mesh, &[]).coarse_mesh(f32::MAX).0;
+        assert!(
+            triangle_count(&coarsest) * 4 < triangle_count(&mesh),
+            "{} of {} triangles",
+            triangle_count(&coarsest),
+            triangle_count(&mesh)
         );
     }
 
@@ -2785,14 +2980,19 @@ mod tests {
             lost(&cuts) < 0.05,
             "card simplification keeps the area of every cut within 5 %: {cuts:?}"
         );
-        // The cards grew, so the levels that grew them report more error than the plain build.
-        let max_error = |m: &MeshletMesh| {
-            m.meshlet_cull_data
-                .iter()
-                .map(|c| c.aabb.error)
-                .fold(0.0f32, f32::max)
-        };
-        assert!(max_error(&cards) > max_error(&plain));
+        // The cards left at the end hold the area of all: their corners moved that much away from their
+        // centres, and the error says so.
+        let grown = (level_0.2 as f32 / cuts.last().unwrap().2 as f32).sqrt();
+        let moved = CARD * core::f32::consts::FRAC_1_SQRT_2 * (grown - 1.0);
+        let max_error = cards
+            .meshlet_cull_data
+            .iter()
+            .map(|c| c.aabb.error)
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_error > moved * 0.95,
+            "error {max_error}, corners moved {moved}"
+        );
     }
 
     fn attribute3(mesh: &Mesh, attribute: MeshVertexAttribute) -> Vec<Vec3> {
@@ -3150,7 +3350,9 @@ mod tests {
             for j in 0..=side {
                 for i in 0..=side {
                     let (s, t) = (i as f32 / side as f32, j as f32 / side as f32);
-                    let at = normal + u * (s * 2.0 - 1.0) + v * (t * 2.0 - 1.0);
+                    // From whole numbers, so that mirrored sides meet at the same bits.
+                    let [x, y] = [i, j].map(|k| (2.0 * k as f32 - side as f32) / side as f32);
+                    let at = normal + u * x + v * y;
                     positions.push((at * 2.0).to_array());
                     normals.push(normal.to_array());
                     uvs.push([s, t]);
@@ -3324,5 +3526,84 @@ mod tests {
         assert!(!protected(55.0, 0.0));
         assert!(protected(65.0, 0.0));
         assert!(protected(0.0, 0.1));
+    }
+
+    /// Twigs of 40 cm and 4 mm thick, three-sided, in 8 segments, scattered in a cube of 2 m.
+    fn brush(twigs: u32) -> Mesh {
+        let (mut positions, mut normals, mut uvs, mut indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for twig in 0..twigs {
+            let random = |k: u32| {
+                let h = (twig * 7 + k).wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+                (h.wrapping_mul(0x85eb_ca6b) >> 8) as f32 / (1 << 24) as f32
+            };
+            let start = Vec3::new(random(0), random(1), random(2)) * 2.0;
+            let along = (Vec3::new(random(3), random(4), random(5)) - 0.5).normalize();
+            let side = along.any_orthonormal_vector();
+            let first = positions.len() as u32;
+            for ring in 0..=8 {
+                for corner in 0..3 {
+                    let angle = corner as f32 * core::f32::consts::TAU / 3.0;
+                    let out = bevy_math::Quat::from_axis_angle(along, angle) * side;
+                    let at = start + along * (0.05 * ring as f32) + out * 0.002;
+                    positions.push(at.to_array());
+                    normals.push(out.to_array());
+                    uvs.push([corner as f32 / 3.0, ring as f32 / 8.0]);
+                }
+            }
+            for ring in 0..8 {
+                for corner in 0..3 {
+                    let a = first + ring * 3 + corner;
+                    let b = first + ring * 3 + (corner + 1) % 3;
+                    indices.extend([a, b, a + 3, b, b + 3, a + 3]);
+                }
+            }
+        }
+        solid(positions, normals, uvs, indices)
+    }
+
+    #[test]
+    fn a_step_that_loses_surface_has_the_loss_as_its_error() {
+        let simplify = |mesh: &Mesh, indices: &[u32]| {
+            let (buffer, stride, remap, _) = builder_input(mesh);
+            let flags = split_flags(
+                &vec![false; remap.len()],
+                &protected_splits(&buffer, stride, &remap),
+            );
+            let vertices = VertexDataAdapter::new(&buffer, stride, 0).unwrap();
+            let locks = vec![false; remap.len()];
+            let (after, error) =
+                simplify_meshlet_group(indices, &vertices, &buffer, stride, &locks, Some(&flags))
+                    .unwrap();
+            let area = |i: &[u32]| triangle_area(i, &buffer, stride);
+            (area(indices), area(&after), error, after)
+        };
+        // Straight twigs lose no surface at first, then whole twigs.
+        let mesh = brush(20);
+        let mut indices: Vec<u32> = mesh.indices().unwrap().iter().map(|i| i as u32).collect();
+        let mut lossy = 0;
+        while indices.len() > 60 {
+            let (before, after, error, next) = simplify(&mesh, &indices);
+            if after < before * 0.9 {
+                lossy += 1;
+                assert!(
+                    error >= 0.25 * (before - after).sqrt(),
+                    "{before} to {after} m2, error {error}"
+                );
+            }
+            indices = next;
+        }
+        assert!(lossy > 0, "the brush never lost surface");
+        assert_eq!(lost_area_error(4.0, 0.0), 0.5, "a quarter of 2 m");
+        assert_eq!(lost_area_error(4.0, 3.7), 0.0, "a small loss is no error");
+
+        // A closed surface keeps its small error.
+        let mesh = hard_edged_box(12);
+        let indices: Vec<u32> = mesh.indices().unwrap().iter().map(|i| i as u32).collect();
+        let (before, after, error, _) = simplify(&mesh, &indices);
+        assert!(
+            (after / before - 1.0).abs() < 0.01 && error < 0.01,
+            "{error}"
+        );
     }
 }
