@@ -2,6 +2,7 @@
 //! (`virtual_shadow_cull.wesl`, `virtual_shadow_raster.wesl`), instead of a chain per shadow view.
 
 use super::{
+    assembly_manager::{AssemblyManager, GpuInstanceRange},
     instance_manager::{InstanceManager, InstanceVisibilityBits},
     meshlet_mesh_manager::MeshletMeshManager,
     raster_bins::MeshletRasterBins,
@@ -110,8 +111,9 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(format!("meshlet_virtual_shadow_{entry}").into()),
             layout,
-            // [instance_count, rightmost_slot, read_from_a, lod_threshold_texels, dispatch_width]
-            immediate_size: 20,
+            // [instance_count, rightmost_slot, read_from_a, lod_threshold_texels, dispatch_width,
+            // first_instance]
+            immediate_size: 24,
             shader: cull.clone(),
             entry_point: Some(entry.into()),
             ..default()
@@ -224,6 +226,8 @@ pub(crate) struct MeshletVirtualShadowResources {
     masked_bins: VirtualShadowBinResources,
     dummy_target: CachedTexture,
     virtual_size: u32,
+    /// The instances compute passes wrote, culled after the entities'.
+    gpu_instances: Option<GpuInstanceRange>,
 }
 
 /// Per camera: the chain's counters and its own list of clusters to rasterize. The main view's list
@@ -259,6 +263,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     pipeline_cache: Res<PipelineCache>,
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
+    assembly_manager: Res<AssemblyManager>,
     mesh_manager: Res<MeshletMeshManager>,
     raster_bins: Res<MeshletRasterBins>,
     view_uniforms: Res<ViewUniforms>,
@@ -441,6 +446,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 masked_bins,
                 dummy_target,
                 virtual_size,
+                gpu_instances: assembly_manager.range(&instance_manager),
             });
     }
 }
@@ -508,7 +514,7 @@ pub fn meshlet_virtual_shadow_raster(
         return;
     };
     let constants = |read_from_a: bool| {
-        let mut bytes = [0u8; 20];
+        let mut bytes = [0u8; 24];
         bytes[0..4].copy_from_slice(&instance_manager.scene_instance_count.to_le_bytes());
         bytes[4..8].copy_from_slice(&rightmost_slot.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::from(read_from_a).to_le_bytes());
@@ -538,6 +544,14 @@ pub fn meshlet_virtual_shadow_raster(
             workgroups.div_ceil(dispatch_width),
             1,
         );
+        // The assemblies' parts, behind the entities' slots (`gpu_instances.rs`).
+        if let Some(range) = &resources.gpu_instances {
+            let mut bytes = constants(true);
+            bytes[0..4].copy_from_slice(&range.reserved.to_le_bytes());
+            bytes[20..24].copy_from_slice(&range.first_instance.to_le_bytes());
+            pass.set_immediates(0, &bytes);
+            pass.dispatch_workgroups_indirect(&range.dispatch_args, 0);
+        }
     }
     for depth in 0..instance_manager.max_bvh_depth {
         let read = (depth % 2) as usize;

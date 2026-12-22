@@ -1,5 +1,7 @@
 import package::meshlet::bindings::{
     InstancedOffset,
+    MeshletAabb,
+    INSTANCE_NOT_DRAWN,
     constants,
     meshlet_view_instance_visibility,
     meshlet_instance_aabbs,
@@ -31,14 +33,15 @@ fn instance_count() -> u32 {
 
 fn map_instance_id(id: u32) -> u32 {
     @if(MESHLET_FIRST_CULLING_PASS)
-    return id;
+    return constants.first_instance + id;
     @else
     return meshlet_second_pass_instance_candidates[id];
 }
 
-fn should_cull_instance(instance_id: u32) -> bool {
-    let index = instance_id >> 5u;
-    let bit_offset = instance_id & 31u;
+fn should_cull_instance(visibility_slot: u32) -> bool {
+    if visibility_slot == INSTANCE_NOT_DRAWN { return true; }
+    let index = visibility_slot >> 5u;
+    let bit_offset = visibility_slot & 31u;
     let packed_visibility = meshlet_view_instance_visibility[index];
     return bool(extractBits(packed_visibility, bit_offset, 1u));
 }
@@ -57,11 +60,12 @@ fn cull_instances(
     if dispatch_id >= arrayLength(&meshlet_second_pass_instance_candidates) { return; }
 
     let instance_id = map_instance_id(dispatch_id);
-    let aabb = meshlet_instance_aabbs[instance_id];
+    let instance_aabb = meshlet_instance_aabbs[instance_id];
+    let aabb = MeshletAabb(instance_aabb.center, instance_aabb.half_extent);
 
     // Visibility and frustum cull, but only in the first pass
     @if(MESHLET_FIRST_CULLING_PASS)
-    if should_cull_instance(instance_id) || !aabb_in_frustum(aabb, instance_id) { return; }
+    if should_cull_instance(instance_aabb.visibility_slot) || !aabb_in_frustum(aabb, instance_id) { return; }
 
     // If we pass, try occlusion culling
     // If this instance was occluded, push it to the second pass to check against this frame's HZB
