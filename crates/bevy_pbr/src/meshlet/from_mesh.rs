@@ -2253,6 +2253,29 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_box_has_no_outline() {
+        let mut mesh = hard_edged_box(48);
+        let outline = |mesh: &Mesh| {
+            let (_, _, remap, indices) = builder_input(mesh);
+            let mut locks = vec![false; remap.len()];
+            lock_outline(&indices, &remap, &mut locks);
+            locks.into_iter().filter(|&lock| lock).count()
+        };
+        assert_eq!(outline(&mesh), 0);
+
+        // The sides facing down an axis have -0.0 where the others have 0.0: the same place.
+        let normals = attribute3(&mesh, Mesh::ATTRIBUTE_NORMAL);
+        let mut positions = attribute3(&mesh, Mesh::ATTRIBUTE_POSITION);
+        for (p, n) in positions.iter_mut().zip(normals) {
+            if n.element_sum() < 0.0 {
+                *p = Vec3::from(p.to_array().map(|c| if c == 0.0 { -0.0 } else { c }));
+            }
+        }
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        assert_eq!(outline(&mesh), 0, "0.0 and -0.0 are one place");
+    }
+
+    #[test]
     fn loose_strips_are_not_locked() {
         // Every vertex of a strip is on its open edges: locked, it would have no coarser level.
         let strips = 40;
@@ -3327,7 +3350,9 @@ mod tests {
             for j in 0..=side {
                 for i in 0..=side {
                     let (s, t) = (i as f32 / side as f32, j as f32 / side as f32);
-                    let at = normal + u * (s * 2.0 - 1.0) + v * (t * 2.0 - 1.0);
+                    // From whole numbers, so that mirrored sides meet at the same bits.
+                    let [x, y] = [i, j].map(|k| (2.0 * k as f32 - side as f32) / side as f32);
+                    let at = normal + u * x + v * y;
                     positions.push((at * 2.0).to_array());
                     normals.push(normal.to_array());
                     uvs.push([s, t]);
