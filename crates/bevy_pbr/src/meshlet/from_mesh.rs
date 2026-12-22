@@ -3200,6 +3200,16 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_meet_where_their_shared_edge_falls_between_two_steps() {
+        // 33/128 is exactly 412.5 steps. The second square is placed 825 whole steps further, so both halves
+        // must go the same way: rounding away from zero (`round`) would not.
+        let edges = drawn_x(&square(33.0 / 128.0));
+        let steps = [edges[0], edges[1]].map(|x| (x * 1600.0).round());
+        assert_eq!(steps, [-412.0, 413.0]);
+        assert_eq!(steps[1], steps[0] + 825.0, "the shared edge parted");
+    }
+
+    #[test]
     fn sphere_tolerance_scales_with_the_distance_from_the_origin() {
         let near = BoundingSphere::new(Vec3A::new(1.0, 2.0, 3.0), 0.5);
         let far = BoundingSphere::new(Vec3A::new(40_000.0, 0.0, -30_000.0), 0.5);
