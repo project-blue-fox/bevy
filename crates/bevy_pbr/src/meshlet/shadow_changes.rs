@@ -2,6 +2,9 @@
 //! ([`bevy_light::StaggeredCascades`]): `bevy_light` sees standard meshes through their [`Aabb`],
 //! but a meshlet mesh's bounds live in its asset, and its mesh can be swapped or finish loading.
 
+use alloc::{sync::Arc, vec::Vec};
+use core::mem;
+
 use super::{
     assembly_manager::MeshletAssemblyBounds, meshlet_mesh_manager::UploadedMeshletBounds,
     MeshletAssembly3d, MeshletInstanceTemplate, MeshletMesh, MeshletMesh3d,
@@ -12,9 +15,35 @@ use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
     prelude::*,
 };
-use bevy_light::{NotShadowCaster, ShadowCasterChanges, WorldBox};
+use bevy_light::{NotShadowCaster, ShadowCasterChanges, StaggeredCascades, WorldBox};
 use bevy_math::Vec3A;
+use bevy_platform::sync::Mutex;
 use bevy_transform::components::GlobalTransform;
+
+/// Boxes the render world reports (`MeshletProducerScene::invalidate_shadows`), on their way to the
+/// main world. Shared by both worlds.
+#[derive(Resource, Clone, Default)]
+pub(crate) struct ReportedShadowBoxes(Arc<Mutex<Vec<WorldBox>>>);
+
+impl ReportedShadowBoxes {
+    pub(crate) fn push(&self, world_box: WorldBox) {
+        self.0.lock().unwrap().push(world_box);
+    }
+}
+
+/// Adds the boxes reported by the render world since the last frame to [`ShadowCasterChanges`].
+/// Without a light that staggers its cascades they are dropped: a virtual shadow map had them
+/// already.
+pub(crate) fn collect_reported_shadow_boxes(
+    reported: Res<ReportedShadowBoxes>,
+    staggered: Query<(), With<StaggeredCascades>>,
+    mut changes: ResMut<ShadowCasterChanges>,
+) {
+    let boxes = mem::take(&mut *reported.0.lock().unwrap());
+    if !boxes.is_empty() && !staggered.is_empty() {
+        changes.boxes.extend(boxes);
+    }
+}
 
 /// What [`collect_meshlet_shadow_caster_changes`] remembers between frames.
 #[derive(Default)]
@@ -163,7 +192,6 @@ mod tests {
     use crate::meshlet::asset::MeshletAabb;
     use bevy_app::{App, Update};
     use bevy_camera::visibility::Visibility;
-    use core::mem;
 
     #[test]
     fn an_assembly_reports_its_box_when_its_prototype_is_built_or_it_moves() {
@@ -269,5 +297,29 @@ mod tests {
 
         app.world_mut().spawn(at(20.0));
         assert_eq!(frame(&mut app).len(), 1, "another one with the same mesh");
+    }
+
+    #[test]
+    fn a_box_from_the_render_world_reaches_staggered_cascades_once() {
+        let mut app = App::new();
+        let reported = ReportedShadowBoxes::default();
+        app.init_resource::<ShadowCasterChanges>()
+            .insert_resource(reported.clone())
+            .add_systems(Update, collect_reported_shadow_boxes);
+        let frame = |app: &mut App| {
+            app.update();
+            mem::take(&mut app.world_mut().resource_mut::<ShadowCasterChanges>().boxes)
+        };
+        let world_box = WorldBox {
+            min: Vec3A::ZERO,
+            max: Vec3A::ONE,
+        };
+        reported.push(world_box);
+        assert!(frame(&mut app).is_empty(), "no light keeps cascades");
+        app.world_mut().spawn(StaggeredCascades::default());
+        assert!(frame(&mut app).is_empty(), "the old report is gone");
+        reported.push(world_box);
+        assert_eq!(frame(&mut app), [world_box]);
+        assert!(frame(&mut app).is_empty(), "a still frame");
     }
 }

@@ -14,8 +14,8 @@
 //! - Frame N's range is resolved in frame N+1, in a command buffer of its own: Metal does not make an
 //!   end-of-pass sample visible to a resolve in the same command buffer (spans came back reversed).
 //! - Zero or reversed spans are discarded and counted.
-//! - [`TOTAL_LABEL`]: from the start of the first timed pass of the frame to the end of the last one,
-//!   the time the whole chain takes on the GPU (other work in between included). Pass spans are
+//! - [`TOTAL_LABEL`]: from the start of the first timed virtual shadow map pass of the frame to the
+//!   end of the last one, the time the whole chain takes on the GPU (other work in between included). Pass spans are
 //!   durations and may overlap; their sum is not the total.
 //! - The directional light's shadow cascades are timed too, under labels with [`CASCADE_PREFIX`] and
 //!   their sum per frame as [`CASCADE_TOTAL_LABEL`], to compare the two. A span over several passes
@@ -46,6 +46,9 @@ pub const FRAME_SLOTS: u32 = 8;
 pub const QUERIES_PER_FRAME: u32 = 128;
 /// The label of the span over the whole chain.
 pub const TOTAL_LABEL: &str = "virtual_shadow_total";
+/// Part of the label of every pass of the virtual shadow map, the meshlets' too. Only these are in
+/// [`TOTAL_LABEL`]: other passes may use the timers.
+const CHAIN_LABEL_PART: &str = "virtual_shadow_";
 /// The prefix of the labels of the cascade shadow passes.
 pub const CASCADE_PREFIX: &str = "cascade_";
 /// The label of the sum of the cascade shadow passes (they run in two places of the frame, the
@@ -362,7 +365,7 @@ pub(crate) fn frame_spans(
         let ms = ((end - begin) as f64 * f64::from(period_ns) / 1e6) as f32;
         if label.starts_with(CASCADE_PREFIX) {
             *cascades.get_or_insert(0.0) += ms;
-        } else {
+        } else if label.contains(CHAIN_LABEL_PART) {
             first = first.min(begin);
             last = last.max(end);
         }
@@ -477,40 +480,41 @@ mod tests {
 
     #[test]
     fn spans_add_up_per_label_and_skip_broken_ones() {
-        let labels = ["a", "b", "a", "c", "d"];
+        let [a, b, c, d] = [
+            "virtual_shadow_a",
+            "meshlet_virtual_shadow_b",
+            "virtual_shadow_c",
+            "virtual_shadow_d",
+        ];
+        let labels = [a, b, a, c, d];
         // a: 1 ms, b: 2 ms, a again: 0.5 ms, c reversed, d with a zero begin.
         let ts = [
             1_000_000, 2_000_000, 2_000_000, 4_000_000, 4_000_000, 4_500_000, 9, 5, 0, 7,
         ];
         let frame = frame_spans(&labels, &ts, 1.0);
         assert_eq!(frame.skipped, 2);
-        assert_eq!(
-            frame.spans,
-            vec![("a", 1.5), ("b", 2.0), (TOTAL_LABEL, 3.5)]
-        );
+        assert_eq!(frame.spans, vec![(a, 1.5), (b, 2.0), (TOTAL_LABEL, 3.5)]);
     }
 
     #[test]
     fn the_total_spans_overlapping_passes_once() {
         // Two passes that overlap: the total is the union, not the sum.
-        let frame = frame_spans(&["x", "y"], &[1_000, 4_000, 2_000, 5_000], 1000.0);
-        assert_eq!(
-            frame.spans,
-            vec![("x", 3.0), ("y", 3.0), (TOTAL_LABEL, 4.0)]
-        );
+        let [x, y] = ["virtual_shadow_x", "virtual_shadow_y"];
+        let frame = frame_spans(&[x, y], &[1_000, 4_000, 2_000, 5_000], 1000.0);
+        assert_eq!(frame.spans, vec![(x, 3.0), (y, 3.0), (TOTAL_LABEL, 4.0)]);
     }
 
     #[test]
     fn cascades_have_a_total_of_their_own() {
         let frame = frame_spans(
-            &["x", "cascade_a", "cascade_b"],
+            &["virtual_shadow_x", "cascade_a", "cascade_b"],
             &[1_000, 2_000, 3_000, 4_000, 6_000, 9_000],
             1000.0,
         );
         assert_eq!(
             frame.spans,
             vec![
-                ("x", 1.0),
+                ("virtual_shadow_x", 1.0),
                 ("cascade_a", 1.0),
                 ("cascade_b", 3.0),
                 (TOTAL_LABEL, 1.0),
@@ -520,8 +524,21 @@ mod tests {
     }
 
     #[test]
+    fn passes_of_others_are_timed_but_not_in_the_total() {
+        // Long before the shadow passes, as the pass that writes the assemblies' parts.
+        let (other, shadow) = ("meshlet_expand_assemblies", "virtual_shadow_x");
+        let frame = frame_spans(&[other, shadow], &[1_000, 2_000, 6_000, 9_000], 1000.0);
+        assert_eq!(
+            frame.spans,
+            vec![(other, 1.0), (shadow, 3.0), (TOTAL_LABEL, 3.0)]
+        );
+        let frame = frame_spans(&[other], &[1_000, 2_000], 1000.0);
+        assert_eq!(frame.spans, vec![(other, 1.0)], "no shadow pass, no total");
+    }
+
+    #[test]
     fn missing_timestamps_count_as_skipped() {
-        let frame = frame_spans(&["x", "y"], &[10, 20], 1.0);
+        let frame = frame_spans(&["virtual_shadow_x", "virtual_shadow_y"], &[10, 20], 1.0);
         assert_eq!(frame.skipped, 1);
         assert_eq!(frame.spans.len(), 2);
     }

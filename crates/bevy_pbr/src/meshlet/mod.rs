@@ -209,11 +209,13 @@ impl Plugin for MeshletPlugin {
         let capacity_report = MeshletCapacityReport::default();
         let assembly_bounds = MeshletAssemblyBounds::default();
         let uploaded_bounds = UploadedMeshletBounds::default();
+        let reported_boxes = shadow_changes::ReportedShadowBoxes::default();
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
             .insert_resource(capacity_report.clone())
             .insert_resource(assembly_bounds.clone())
             .insert_resource(uploaded_bounds.clone())
+            .insert_resource(reported_boxes.clone())
             .init_resource::<MeshletLodError>()
             .init_resource::<MeshletGpuInstanceBudget>()
             .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
@@ -232,6 +234,12 @@ impl Plugin for MeshletPlugin {
                     .before(bevy_light::SimulationLightSystems::UpdateDirectionalLightCascades)
                     .after(bevy_transform::TransformSystems::Propagate)
                     .after(visibility::VisibilitySystems::VisibilityPropagate),
+            )
+            .add_systems(
+                bevy_app::PostUpdate,
+                shadow_changes::collect_reported_shadow_boxes
+                    .after(bevy_light::SimulationLightSystems::CollectShadowCasterChanges)
+                    .before(bevy_light::SimulationLightSystems::UpdateDirectionalLightCascades),
             );
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -254,6 +262,7 @@ impl Plugin for MeshletPlugin {
             .insert_resource(producers)
             .insert_resource(assembly_bounds)
             .insert_resource(uploaded_bounds)
+            .insert_resource(reported_boxes)
             .init_resource::<MeshletGpuInstanceBudget>()
             .init_resource::<MeshletRasterBins>()
             .init_resource::<MeshletLodError>()
