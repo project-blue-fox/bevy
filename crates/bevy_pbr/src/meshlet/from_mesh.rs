@@ -49,6 +49,11 @@ const CENTIMETERS_PER_METER: f32 = 100.0;
 /// [`MeshletBuildOptions::preserve_card_area`].
 const MAX_CARD_GROWTH: f32 = 2.0;
 
+/// The share of a card's growth that counts as error. The corners move that far, but the area stays and
+/// neighbouring cards hide most edges: a level with the full growth as its error comes in much later
+/// than it looks right.
+const CARD_GROWTH_ERROR_SHARE: f32 = 0.5;
+
 /// A level of cards that covers less than this share of the area it replaces is not built. A masked
 /// sheet too large for one group cannot grow and loses a little area as its bumps flatten: that is
 /// no reason to stop.
@@ -61,8 +66,9 @@ pub struct MeshletBuildOptions {
     /// collapse or drop whole cards, so a coarser level covers less area and the foliage thins out
     /// with distance. With this option, after each group is simplified the connected pieces that
     /// survive (and touch no locked vertex) grow about their centres so the group's summed triangle
-    /// area stays what it was, at most [`MAX_CARD_GROWTH`] per level. The growth is added to the
-    /// group's error, so the coarser level is chosen only where the growth is small on screen. A
+    /// area stays what it was, at most [`MAX_CARD_GROWTH`] per level. [`CARD_GROWTH_ERROR_SHARE`] of the
+    /// growth is added to the group's error, so the coarser level is chosen only where the growth is
+    /// small on screen. A
     /// group whose area cannot be kept gets no coarser level.
     ///
     /// Cards share no vertex, so clusters and groups are formed by where the cards are, not by what
@@ -1183,7 +1189,7 @@ struct CardGrowth {
     /// One new vertex per vertex of a grown piece: the vertex it copies and its new position.
     /// Empty when no area was lost.
     vertices: Vec<(u32, Vec3)>,
-    /// How far the farthest vertex moved, added to the group's error.
+    /// [`CARD_GROWTH_ERROR_SHARE`] of how far the farthest vertex moved, added to the group's error.
     extra_error: f32,
 }
 
@@ -1283,7 +1289,8 @@ fn grow_cards(
         let centre = piece.weighted_centre / piece.area;
         let offset = position(v) - centre;
         growth.vertices.push((v, centre + offset * scale));
-        growth.extra_error = growth.extra_error.max(offset.length() * (scale - 1.0));
+        let moved = offset.length() * (scale - 1.0);
+        growth.extra_error = growth.extra_error.max(moved * CARD_GROWTH_ERROR_SHARE);
     }
     Some(growth)
 }
@@ -2746,6 +2753,43 @@ mod tests {
                 "bake {again} differs from the first"
             );
         }
+    }
+
+    /// Vertex buffer (32 bytes each) and indices of quads of `half` size around `centres`, facing z.
+    fn quads(centres: &[Vec3], half: f32) -> (Vec<u8>, Vec<u32>) {
+        let (mut buffer, mut indices) = (Vec::new(), Vec::new());
+        for (card, centre) in centres.iter().enumerate() {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let at = centre + Vec3::new(x, y, 0.0) * half;
+                let vertex = [at.x, at.y, at.z, 0.0, 0.0, 1.0, x, y];
+                buffer.extend_from_slice(bytemuck::cast_slice(&vertex));
+            }
+            let first = card as u32 * 4;
+            indices.extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));
+        }
+        (buffer, indices)
+    }
+
+    #[test]
+    fn card_growth_counts_only_in_part_as_error() {
+        // Two cards, one is dropped: the other grows to the area of both.
+        let (buffer, indices) = quads(&[Vec3::ZERO, Vec3::X], 0.2);
+        let growth = grow_cards(&indices, &indices[..6], &buffer, 32, &[false; 8]).unwrap();
+        let moved = growth
+            .vertices
+            .iter()
+            .map(|(v, to)| {
+                let from: Vec3 = bytemuck::pod_read_unaligned(&buffer[*v as usize * 32..][..12]);
+                from.distance(*to)
+            })
+            .fold(0.0f32, f32::max);
+        let expected = 0.2 * 2.0f32.sqrt() * (2.0f32.sqrt() - 1.0);
+        assert!((moved - expected).abs() < 1e-5, "{moved}, not {expected}");
+        assert!(
+            (growth.extra_error - moved * CARD_GROWTH_ERROR_SHARE).abs() < 1e-5,
+            "error {}, moved {moved}",
+            growth.extra_error
+        );
     }
 
     #[test]
