@@ -15,9 +15,11 @@
 //! (`assembly_wind.rs`).
 
 import package::meshlet::instance_producers::{
-    hide_meshlet_instance, meshlet_dispatch_args, producer_instance_uniforms, write_meshlet_instance_of,
+    hide_meshlet_instance, meshlet_dispatch_args, producer_instance_uniforms, producer_range,
+    write_meshlet_instance_of,
 };
-import package::render::mesh_types::Mesh;
+import package::meshlet::virtual_shadow_pages::RestTransforms;
+import package::render::mesh_types::{Mesh, MESH_FLAGS_MESHLET_SWAYS_BIT};
 
 const NO_PROTOTYPE: u32 = 0xffffffffu;
 /// Histogram buckets, [`BUCKETS_PER_OCTAVE`] per doubling of the size on screen.
@@ -68,6 +70,8 @@ struct Params {
     /// `MeshletLodError::pixels`.
     lod_error_pixels: f32,
     camera_count: u32,
+    /// 1 when a virtual shadow map reads `rest_transforms`.
+    rest_transforms: u32,
     wind: Wind,
     /// The last frame's, for the motion vectors.
     previous_wind: Wind,
@@ -163,6 +167,7 @@ struct WorkItem {
 @group(0) @binding(5) var<storage, read> instance_count: u32;
 @group(0) @binding(6) var<storage, read> decided_wishes: array<Wish>;
 @group(0) @binding(7) var<storage, read> bones: array<Bone>;
+@group(0) @binding(8) var<storage, read_write> rest_transforms: RestTransforms;
 
 /// The index of the calling thread in a dispatch of `threads`-wide workgroups, in rows past the
 /// workgroup limit (`cull_shared.wesl`).
@@ -406,4 +411,13 @@ fn expand(
         // With this frame's `sway`: from one frame to the next it changes by a sliver of the motion.
         swayed(params.previous_wind, sway, previous_world_from_assembly, part, previous_rest),
     );
+    // The moved ones only (`swayed` returns the others as they are): what a virtual shadow map caches
+    // of them is their rest pose.
+    if params.rest_transforms != 0u && params.wind.amplitude * sway != 0.0 {
+        producer_instance_uniforms[producer_range.first_instance + index].flags |= MESH_FLAGS_MESHLET_SWAYS_BIT;
+        rest_transforms.world_from_local[index] = rest;
+    }
+    if index == 0u {
+        rest_transforms.first_instance = producer_range.first_instance;
+    }
 }

@@ -768,6 +768,9 @@ bitflags::bitflags! {
         /// morphed, or with [`DynamicShadowCaster`]. Its pages re-render it every frame instead
         /// of caching it.
         const VSM_DYNAMIC_CASTER          = 1 << 24;
+        /// Meshlet instances only: a part of an assembly that the wind has moved. A virtual shadow
+        /// map that caches it draws it where it rests (`meshlet/virtual_shadow_pages.wesl`).
+        const MESHLET_SWAYS               = 1 << 23;
         /// Whether visibility ranges use the center of the AABB to compute
         /// distance from the camera.
         ///

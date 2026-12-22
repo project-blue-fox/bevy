@@ -1,9 +1,9 @@
 //! Rasterizes the clusters chosen by `virtual_shadow_cull.wesl` into the physical pages of a virtual
 //! shadow map: in each cluster's clipmap level, every texel looks up its page and writes its depth with
 //! `textureAtomicMax` only where the page's static casters are rendered this frame
-//! (`virtual_shadow_pages.wesl`). Meshlet casters are static: with static separation they also write the
-//! static layer of pages under dynamic casters (`ENTRY_STATIC_VALID`), which then render only their
-//! dynamic casters over that depth. Masked clusters have their own rasters (`virtual_shadow_bins.wesl`).
+//! (`virtual_shadow_pages.wesl`). Meshlet casters are static but for swaying assemblies near the camera:
+//! with static separation the static ones also write the static layer of pages under dynamic casters
+//! (`ENTRY_STATIC_VALID`), which then render only their dynamic casters over that depth. Masked clusters have their own rasters (`virtual_shadow_bins.wesl`).
 //!
 //! A hardware-rasterized cluster is clipped to the pages it has to cover (`raster_rects`, from the cull)
 //! with clip distances where the device has them (`VSM_CLIP_DISTANCES`, vertex stage only: a fragment
@@ -14,7 +14,6 @@
 
 import package::meshlet::bindings::{
     meshlets,
-    meshlet_instance_uniforms,
     meshlet_raster_clusters,
     meshlet_software_raster_cluster_count,
     get_meshlet_vertex_count,
@@ -24,10 +23,9 @@ import package::meshlet::bindings::{
 };
 import package::render::mesh_functions::mesh_position_local_to_world;
 import package::meshlet::virtual_shadow_pages::{
-    LEVEL_SHIFT, INSTANCE_MASK, vsm, write_depth, write_fragment_depth,
+    LEVEL_SHIFT, INSTANCE_MASK, vsm, caster_world_from_local, draw_level, write_depth, write_fragment_depth,
 };
 import package::virtual_shadows::types::PAGE_SIZE;
-import bevy_render::maths::affine3_to_square;
 
 @if(VSM_CLIP_DISTANCES)
 enable clip_distances;
@@ -55,8 +53,9 @@ fn rasterize_cluster(
     var meshlet = meshlets[instanced_offset.offset];
     let clip_from_world = vsm.levels[level].clip_from_world;
     let size = f32(vsm.virtual_size);
+    let drawn_level = draw_level(level, instance_id);
 
-    let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
+    let world_from_local = caster_world_from_local(instance_id);
     for (var i = 0u; i <= 128u; i += 128u) {
         let vertex_id = local_invocation_index + i;
         if vertex_id < get_meshlet_vertex_count(&meshlet) {
@@ -106,7 +105,7 @@ fn rasterize_cluster(
         var z = z_row;
         for (var x = min_x; x <= max_x; x += 1.0) {
             if min3(w[0], w[1], w[2]) >= 0.0 {
-                write_depth(level, vec2(u32(x), u32(y)), z);
+                write_depth(drawn_level, vec2(u32(x), u32(y)), z);
             }
             w += w_x;
             z += z_x;
@@ -160,12 +159,12 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
         return out;
     }
     let vertex_id = get_meshlet_vertex_id(meshlet.start_index_id + vertex_index);
-    let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
+    let world_from_local = caster_world_from_local(instance_id);
     let local = get_meshlet_vertex_position(&meshlet, vertex_id);
     let world = mesh_position_local_to_world(world_from_local, vec4(local, 1.0));
     let clip = vsm.levels[level].clip_from_world * vec4(world.xyz, 1.0);
     out.position = vec4(clip.xy, 0.5, 1.0);
-    out.level = level;
+    out.level = draw_level(level, instance_id);
     out.depth = clip.z;
 @if(VSM_CLIP_DISTANCES)
     out.clip_distances = page_clip_distances(instance_index, clip.xy);

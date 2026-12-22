@@ -45,7 +45,7 @@ import package::{
     },
 };
 @if(MESHLET_VIRTUAL_SHADOW_RASTER)
-import package::meshlet::virtual_shadow_pages::{LEVEL_SHIFT, INSTANCE_MASK, vsm, write_depth};
+import package::meshlet::virtual_shadow_pages::{LEVEL_SHIFT, INSTANCE_MASK, vsm, caster_world_from_local, draw_level, write_depth};
 import bevy_render::maths::affine3_to_square;
 
 /// The same immediates as the bin's hardware raster pipeline.
@@ -62,7 +62,7 @@ struct MaskedTriangle {
     /// The material's slot in its (bindless) bind group.
     material_slot: u32,
     packed_ids: u32,
-    /// The cluster's clipmap level.
+    /// The cluster's clipmap level, as `write_depth` takes it.
     @if(MESHLET_VIRTUAL_SHADOW_RASTER)
     level: u32,
     /// Edge function steps along x and y (one per vertex: its barycentric times twice the area).
@@ -139,6 +139,9 @@ fn begin_masked_triangle(
     let viewport_size = view.main_pass_viewport.zw;
 
     let instance_uniform = meshlet_instance_uniforms[instance_id];
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let world_from_local = caster_world_from_local(instance_id);
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
     let world_from_local = affine3_to_square(instance_uniform.world_from_local);
 
     // Load and project 1 vertex per thread, and then again if there are more than 128 vertices
@@ -194,7 +197,7 @@ fn begin_masked_triangle(
     (*triangle).material_slot = instance_uniform.material_and_lightmap_bind_group_slot & 0xffffu;
     (*triangle).packed_ids = (cluster_id << 7u) | triangle_id;
     @if(MESHLET_VIRTUAL_SHADOW_RASTER) {
-        (*triangle).level = level;
+        (*triangle).level = draw_level(level, instance_id);
     }
     (*triangle).uv_0 = uv_0;
     (*triangle).uv_1 = uv_1;

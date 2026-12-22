@@ -337,7 +337,8 @@ impl Plugin for MeshletPlugin {
                     prepare_meshlet_assembly_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     update_meshlet_assemblies.in_set(MeshletProducerSystems::Reserve),
                     virtual_shadow::prepare_meshlet_virtual_shadow_resources
-                        .in_set(RenderSystems::PrepareBindGroups),
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .after(prepare_meshlet_assembly_bind_groups),
                     virtual_shadow::collect_meshlet_virtual_shadow_changes
                         .in_set(RenderSystems::PrepareResources)
                         .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),

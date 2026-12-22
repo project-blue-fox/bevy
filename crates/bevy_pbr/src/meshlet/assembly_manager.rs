@@ -17,7 +17,7 @@ use super::{
     MeshletAssembly, MeshletAssembly3d, MeshletGpuInstanceBudget, MeshletLodError,
     MeshletPartPlacement, NoMeshletRendering,
 };
-use crate::{PreviousGlobalTransform, StandInGroup};
+use crate::{virtual_shadows::ViewVirtualShadowMap, PreviousGlobalTransform, StandInGroup};
 use alloc::sync::Arc;
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_camera::{
@@ -26,7 +26,7 @@ use bevy_camera::{
     Camera3d, MainPassResolutionOverride,
 };
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_light::{NotShadowCaster, NotShadowReceiver, WorldBox};
+use bevy_light::{DynamicShadowCaster, NotShadowCaster, NotShadowReceiver, WorldBox};
 use bevy_math::{Affine3, Affine3A, Affine3Ext, Vec3, Vec3A, Vec4, Vec4Swizzles};
 use bevy_platform::sync::Mutex;
 use bevy_render::{
@@ -129,6 +129,7 @@ struct GpuParams {
     dispatch_width: u32,
     lod_error_pixels: f32,
     camera_count: u32,
+    rest_transforms: u32,
     wind: GpuWind,
     previous_wind: GpuWind,
     #[shader(size(runtime))]
@@ -140,6 +141,11 @@ const STATE_SIZE: u64 = (5 + 128) * 4;
 /// Bytes of the shader's `Wish`.
 const WISH_SIZE: u64 = 3 * 4;
 pub(crate) const COUNTERS_SIZE: u64 = 4 * 4;
+
+/// Bytes of the shader's `RestTransforms` for `instances`.
+pub(crate) const fn rest_transforms_size(instances: u32) -> u64 {
+    16 + 48 * instances as u64
+}
 
 /// A prototype in the render world.
 struct Prototype {
@@ -308,6 +314,9 @@ pub(crate) struct AssemblyManager {
     /// Per instance of the GPU range, its assembly and part.
     work_items: Option<Buffer>,
     state: Option<Buffer>,
+    /// Per instance of the GPU range, where it rests while the wind has moved it: written for virtual
+    /// shadow maps only, whose cached pages hold the rest pose (`virtual_shadow_pages.wesl`).
+    rest_transforms: Option<Buffer>,
     bind_groups: Option<(BindGroup, BindGroup)>,
 }
 
@@ -339,6 +348,7 @@ impl AssemblyManager {
             wishes: None,
             work_items: None,
             state: None,
+            rest_transforms: None,
             bind_groups: None,
         }
     }
@@ -469,6 +479,12 @@ impl AssemblyManager {
         self.state.as_ref()
     }
 
+    /// The rest transforms this frame's expansion writes, if it runs.
+    pub(crate) fn rest_transforms(&self) -> Option<&Buffer> {
+        self.bind_groups.as_ref()?;
+        self.rest_transforms.as_ref()
+    }
+
     /// Slots of the GPU range the assemblies may use.
     pub(crate) fn instance_limit(&self) -> u32 {
         self.plan.limit
@@ -484,6 +500,7 @@ type ChangedAssembly = Or<(
     Changed<RenderLayers>,
     Added<NotShadowReceiver>,
     Added<NotShadowCaster>,
+    Added<DynamicShadowCaster>,
     Changed<StandInGroup>,
 )>;
 
@@ -505,6 +522,7 @@ pub(crate) fn extract_meshlet_assemblies(
             Option<&RenderLayers>,
             Has<NotShadowReceiver>,
             Has<NotShadowCaster>,
+            Has<DynamicShadowCaster>,
             Option<&StandInGroup>,
         )>,
     >,
@@ -512,6 +530,7 @@ pub(crate) fn extract_meshlet_assemblies(
     mut removed_layers: Extract<RemovedComponents<RenderLayers>>,
     mut removed_not_receivers: Extract<RemovedComponents<NotShadowReceiver>>,
     mut removed_not_casters: Extract<RemovedComponents<NotShadowCaster>>,
+    mut removed_dynamic_casters: Extract<RemovedComponents<DynamicShadowCaster>>,
     mut removed_stand_in_groups: Extract<RemovedComponents<StandInGroup>>,
 ) {
     let (manager, instances) = (manager.as_mut(), instances.as_mut());
@@ -557,6 +576,7 @@ pub(crate) fn extract_meshlet_assemblies(
         .read()
         .chain(removed_not_receivers.read())
         .chain(removed_not_casters.read())
+        .chain(removed_dynamic_casters.read())
         .chain(removed_stand_in_groups.read())
         .filter(|entity| assemblies.contains(*entity))
         .chain(&changed)
@@ -572,6 +592,7 @@ pub(crate) fn extract_meshlet_assemblies(
             render_layers,
             not_shadow_receiver,
             not_shadow_caster,
+            dynamic_shadow_caster,
             stand_in_group,
         )) = assemblies.get(entity)
         else {
@@ -603,6 +624,7 @@ pub(crate) fn extract_meshlet_assemblies(
                 layers: render_layers.cloned().unwrap_or_default(),
                 not_shadow_receiver,
                 not_shadow_caster,
+                dynamic_shadow_caster,
                 stand_in_group: StandInGroup::gpu_value(stand_in_group),
             },
         );
@@ -672,7 +694,17 @@ fn queue_pipelines(
         "meshlet_assembly_expand_layout",
         &BindGroupLayoutEntries::sequential(
             ShaderStages::COMPUTE,
-            (read(), read(), read(), read(), read(), read(), read(), read()),
+            (
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                write(),
+            ),
         ),
     );
     let pipeline = |entry: &'static str, layout: &[&BindGroupLayoutDescriptor]| {
@@ -749,6 +781,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         (&ExtractedView, Option<&MainPassResolutionOverride>),
         (With<Camera3d>, Without<NoMeshletRendering>),
     >,
+    virtual_shadows: Query<(), With<ViewVirtualShadowMap>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
 ) {
@@ -781,6 +814,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             .partial_cmp(&b.position.to_array())
             .unwrap_or(core::cmp::Ordering::Equal)
     });
+    let rest_transforms = !virtual_shadows.is_empty();
     let params = GpuParams {
         reserved: range.slots,
         limit: manager.plan.limit.min(range.slots),
@@ -789,6 +823,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         dispatch_width: device.limits().max_compute_workgroups_per_dimension,
         lod_error_pixels: lod_error.pixels,
         camera_count: cameras.len() as u32,
+        rest_transforms: u32::from(rest_transforms),
         wind: winds.now,
         previous_wind: winds.previous,
         cameras,
@@ -818,6 +853,11 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         "meshlet_assembly_work_items",
         8 * u64::from(range.slots),
     );
+    grown(
+        &mut manager.rest_transforms,
+        "meshlet_assembly_rest_transforms",
+        rest_transforms_size(if rest_transforms { range.slots } else { 1 }),
+    );
 
     let (
         Some(params),
@@ -828,6 +868,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         Some(wishes),
         Some(work_items),
         Some(state),
+        Some(rest_transforms),
     ) = (
         manager.params.binding(),
         manager.gpu_assemblies.binding(),
@@ -837,6 +878,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         &manager.wishes,
         &manager.work_items,
         &manager.state,
+        &manager.rest_transforms,
     )
     else {
         return;
@@ -867,6 +909,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             state.as_entire_binding(),
             wishes.as_entire_binding(),
             bones,
+            rest_transforms.as_entire_binding(),
         )),
     );
     manager.bind_groups = Some((decide, expand));
