@@ -2,7 +2,7 @@
 //! the per-instance buffers, which every view culls and draws like any other instance. The assemblies
 //! are one ([`MeshletAssembly3d`](super::MeshletAssembly3d), `assembly_manager.rs`).
 
-use super::instance_manager::InstanceManager;
+use super::{instance_manager::InstanceManager, shadow_changes::ReportedShadowBoxes};
 use bevy_ecs::{prelude::*, schedule::SystemSet, system::SystemParam};
 use bevy_light::WorldBox;
 use bevy_math::{UVec4, Vec3};
@@ -108,8 +108,9 @@ struct Producer {
 ///   `previous_world_from_local`.
 /// - Reserve what the scene can need and keep it: another size makes all instance buffers again.
 /// - `Visibility`, `RenderLayers` and `NotShadowCaster` of a template hold for its instances.
-/// - Cached shadows do not notice what a pass writes. Mark the templates `NotShadowCaster`, or report
-///   the boxes that change with [`MeshletProducerScene::invalidate_shadows`].
+/// - Shadows kept from earlier frames (virtual shadow map pages, staggered cascades) do not notice
+///   what a pass writes. Mark the templates `NotShadowCaster`, or report the boxes that change with
+///   [`MeshletProducerScene::invalidate_shadows`].
 #[derive(Resource)]
 pub struct MeshletInstanceProducers {
     producers: Vec<Producer>,
@@ -273,6 +274,7 @@ pub struct MeshletProducerTemplate {
 #[derive(SystemParam)]
 pub struct MeshletProducerScene<'w> {
     instances: ResMut<'w, InstanceManager>,
+    reported: Res<'w, ReportedShadowBoxes>,
 }
 
 impl MeshletProducerScene<'_> {
@@ -287,10 +289,17 @@ impl MeshletProducerScene<'_> {
         })
     }
 
-    /// Shadow casters a producer writes came, left or moved in `world_box`: virtual shadow map pages
-    /// cached under it are drawn again.
+    /// Shadow casters a producer writes came, left, moved or changed their mask in `world_box`:
+    /// shadows kept from earlier frames are drawn again there. For a move report the old and the new
+    /// box.
+    ///
+    /// The pages of a virtual shadow map follow in this frame, staggered cascades
+    /// ([`bevy_light::StaggeredCascades`]) one or two frames later: the main world decides which are
+    /// drawn. A main world system that knows of the change can push the box to
+    /// [`bevy_light::ShadowCasterChanges`] itself and lose no frame.
     pub fn invalidate_shadows(&mut self, world_box: WorldBox) {
         self.instances.shadow_box_changes.push(world_box);
+        self.reported.push(world_box);
     }
 }
 
