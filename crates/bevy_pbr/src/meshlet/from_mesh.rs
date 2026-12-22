@@ -2611,6 +2611,59 @@ mod tests {
         check_leaf_crown(300, |_| 34);
     }
 
+    /// `mesh` with a back for every triangle: the same positions and UVs, the other way round.
+    fn with_backs(mesh: &Mesh) -> Mesh {
+        let mut back = mesh.clone();
+        let Some(VertexAttributeValues::Float32x3(normals)) =
+            back.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            unreachable!()
+        };
+        for normal in normals {
+            *normal = normal.map(|n| -n);
+        }
+        let Some(Indices::U32(indices)) = back.indices_mut() else {
+            unreachable!()
+        };
+        for triangle in indices.as_chunks_mut::<3>().0 {
+            triangle.swap(0, 1);
+        }
+        let mut both = mesh.clone();
+        both.merge(&back).unwrap();
+        both
+    }
+
+    #[test]
+    fn the_front_and_the_back_of_a_card_keep_their_normals() {
+        // Flat cards (one normal per side), each with a back that shares its positions and UVs.
+        let mesh = with_backs(&leaf_crown(1500, |_| 6));
+        let built = build_cards(&mesh);
+        assert!(
+            built.lod_errors_for_test().len() > 1,
+            "there is a coarser level to look at"
+        );
+        for (meshlet, triangles) in built.meshlets.iter().zip(triangles_by_meshlet(&built)) {
+            for (t, [a, b, c]) in triangles.iter().enumerate() {
+                let face = (b - a).as_vec3().cross((c - a).as_vec3());
+                if face.length() < 100.0 {
+                    continue; // too thin to say where it faces
+                }
+                for corner in 0..3 {
+                    let vertex = built.indices[meshlet.start_index_id as usize + t * 3 + corner];
+                    let normal = octahedral_decode(unpack2x16snorm(
+                        built.vertex_normals
+                            [meshlet.start_vertex_attribute_id as usize + vertex as usize],
+                    ));
+                    assert!(
+                        normal.dot(face.normalize()) > 0.3,
+                        "normal {normal} on a face towards {}",
+                        face.normalize()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn large_cards_keep_their_own_part_of_the_texture() {
         let mesh = build_cards(&leaf_crown(500, |card| 6 + card * 7 % 5));
