@@ -327,7 +327,11 @@ pub fn virtual_shadow_standard_raster(
     {
         incomplete = Some("meshes or materials not ready");
     }
-    if !phase_pipelines_ready(phase, &pipeline_cache) {
+    if !phase_pipelines_ready(phase, &pipeline_cache)
+        || !all_ready(batching_pipelines(&preprocess_pipelines), |id| {
+            pipeline_cache.get_compute_pipeline(id).is_some()
+        })
+    {
         incomplete = Some("pipelines compiling");
     }
     let (Some(bind_groups), Some(view_uniform_offset)) = (bind_groups, view_uniform_offset) else {
@@ -439,6 +443,36 @@ pub fn virtual_shadow_standard_raster(
 
 const WORKGROUP_SIZE: usize = 64;
 
+/// The compute pipelines whose results the phase's draws are built from. Each of these passes is
+/// skipped while its pipeline compiles, and the draws then run with what is in the buffers: without the
+/// uniform allocation, for example, every batch reads its instances from the same slots, and meshes
+/// cast their shadow from another instance's place.
+fn batching_pipelines(pipelines: &PreprocessPipelines) -> [Option<CachedComputePipelineId>; 7] {
+    let allocation = &pipelines.uniform_allocation;
+    let indirect = &pipelines.early_phase;
+    [
+        pipelines.bin_unpacking.pipeline_id,
+        allocation.local_scan.pipeline_id_local_scan,
+        allocation.global_scan.pipeline_id_global_scan,
+        allocation.fan.pipeline_id_fan,
+        indirect.reset_indirect_batch_sets.pipeline_id,
+        indirect
+            .gpu_occlusion_culling_build_indexed_indirect_params
+            .pipeline_id,
+        indirect
+            .gpu_occlusion_culling_build_non_indexed_indirect_params
+            .pipeline_id,
+    ]
+}
+
+/// Whether every pipeline is queued (`Some`) and `ready`.
+fn all_ready<const N: usize>(
+    pipelines: [Option<CachedComputePipelineId>; N],
+    ready: impl Fn(CachedComputePipelineId) -> bool,
+) -> bool {
+    pipelines.into_iter().all(|id| id.is_some_and(&ready))
+}
+
 /// Whether every pipeline the phase draws with is compiled.
 fn phase_pipelines_ready(
     phase: &bevy_render::render_phase::BinnedRenderPhase<Shadow>,
@@ -460,6 +494,19 @@ mod tests {
         VirtualShadowMap,
     };
     use bevy_math::Vec2;
+
+    /// Pages drawn while one of the batching passes is skipped would be cached with wrong instances.
+    #[test]
+    fn the_pages_wait_until_every_batching_pipeline_is_compiled() {
+        let id = CachedComputePipelineId::new;
+        let all = [Some(id(3)), Some(id(4)), Some(id(5))];
+        assert!(all_ready(all, |_| true));
+        assert!(!all_ready(all, |pipeline| pipeline != id(4)), "compiling");
+        assert!(
+            !all_ready([Some(id(3)), None], |_| true),
+            "not even queued yet"
+        );
+    }
 
     /// `raster.wesl`'s `draw_depth`.
     fn draw_depth(level: u32, dynamic: bool) -> f32 {

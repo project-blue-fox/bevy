@@ -65,6 +65,7 @@ use bevy_shader::{load_shader_library, ShaderDefVal};
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::default;
 
+pub(crate) mod material_changes;
 #[cfg(test)]
 mod model;
 mod projection;
@@ -132,6 +133,9 @@ impl Plugin for VirtualShadowMapPlugin {
                     prepare_virtual_shadow_maps
                         .in_set(RenderSystems::PrepareResources)
                         .in_set(VirtualShadowSystems::Prepare),
+                    material_changes::collect_standard_cutout_changes
+                        .in_set(RenderSystems::PrepareResources)
+                        .before(VirtualShadowSystems::Prepare),
                     timers::prepare_virtual_shadow_gpu_timers
                         .in_set(RenderSystems::PrepareResources),
                     prepare_virtual_shadow_bind_groups.in_set(RenderSystems::PrepareBindGroups),
