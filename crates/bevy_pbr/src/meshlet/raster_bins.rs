@@ -14,10 +14,16 @@
 //! views' `R32Uint` visibility buffer, a hardware raster in a clipped (point and spot lights) and an
 //! unclipped variant (directional cascades, `unclipped_depth`, bluefox-engine#519) and a software
 //! raster. The mask's gradients then come from the shadow view's projection, so its mip follows the
-//! shadow texel size. A bin is ready when all five pipelines and its bind group are; an instance
-//! whose bin is not ready is not drawn at all (in no view), rather than drawn without its mask.
+//! shadow texel size. A virtual shadow map draws them in its batched chain (`virtual_shadow_bins.rs`)
+//! with one more pair of rasters, which place each cluster in the clipmap level it carries and write the
+//! pages under it (`MESHLET_VIRTUAL_SHADOW_RASTER`). A bin is ready when all seven pipelines and its
+//! bind group are; an instance whose bin is not ready is not drawn at all (in no view), rather than
+//! drawn without its mask.
 
-use super::{pipelines::MeshletPipelines, resource_manager::ResourceManager, InstanceManager};
+use super::{
+    pipelines::MeshletPipelines, resource_manager::ResourceManager,
+    virtual_shadow::MeshletVirtualShadowPipelines, InstanceManager,
+};
 use crate::*;
 use bevy_asset::UntypedAssetId;
 use bevy_ecs::{
@@ -65,6 +71,21 @@ pub(crate) struct MaskedRasterPipelines {
     pub(crate) shadow_hardware_unclipped: CachedRenderPipelineId,
     /// Depth-only software raster of every shadow view.
     pub(crate) shadow_software: CachedComputePipelineId,
+    /// Hardware raster of a virtual shadow map's chain (`virtual_shadow_bins.rs`).
+    pub(crate) virtual_shadow_hardware: CachedRenderPipelineId,
+    /// Software raster of a virtual shadow map's chain.
+    pub(crate) virtual_shadow_software: CachedComputePipelineId,
+}
+
+/// The kind of view a masked bin's rasters are queued for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinRasterView {
+    Camera,
+    /// The per-view shadow views; `unclipped` for directional cascades.
+    Shadow {
+        unclipped: bool,
+    },
+    VirtualShadow,
 }
 
 impl MaskedRasterPipelines {
@@ -75,12 +96,17 @@ impl MaskedRasterPipelines {
             self.hardware,
             self.shadow_hardware,
             self.shadow_hardware_unclipped,
+            self.virtual_shadow_hardware,
         ]
         .into_iter()
         .all(|id| cache.get_render_pipeline(id).is_some())
-            && [self.software, self.shadow_software]
-                .into_iter()
-                .all(|id| cache.get_compute_pipeline(id).is_some())
+            && [
+                self.software,
+                self.shadow_software,
+                self.virtual_shadow_software,
+            ]
+            .into_iter()
+            .all(|id| cache.get_compute_pipeline(id).is_some())
     }
 }
 
@@ -152,6 +178,7 @@ pub fn prepare_meshlet_raster_bins(
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     resource_manager: Res<ResourceManager>,
     meshlet_pipelines: Res<MeshletPipelines>,
+    virtual_shadow_pipelines: Res<MeshletVirtualShadowPipelines>,
     instance_manager: Res<InstanceManager>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
 ) {
@@ -202,6 +229,7 @@ pub fn prepare_meshlet_raster_bins(
                 fake_vertex_buffer_layout,
                 &resource_manager,
                 &meshlet_pipelines,
+                &virtual_shadow_pipelines,
                 &pipeline_cache,
             )
         });
@@ -231,8 +259,9 @@ pub fn prepare_meshlet_raster_bins(
 /// hardware raster (the meshlet vertex stage with UV0 and the material type's mask shader as the
 /// fragment stage) and the software raster (the mask shader's `rasterize_masked_cluster` with
 /// `MESHLET_MASKED_SOFTWARE_RASTER`), each for camera views and depth-only for shadow views (without
-/// `MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT`; the hardware one clipped and unclipped). `None` if
-/// the material cannot be specialized.
+/// `MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT`; the hardware one clipped and unclipped), and for a
+/// virtual shadow map (`MESHLET_VIRTUAL_SHADOW_RASTER`, with the map's pages in group 2). `None` if the
+/// material cannot be specialized.
 fn masked_raster_pipelines(
     material_pipeline: &MaterialPipeline,
     properties: &alloc::sync::Arc<MaterialProperties>,
@@ -240,6 +269,7 @@ fn masked_raster_pipelines(
     fake_vertex_buffer_layout: &bevy_mesh::MeshVertexBufferLayoutRef,
     resource_manager: &ResourceManager,
     meshlet_pipelines: &MeshletPipelines,
+    virtual_shadow_pipelines: &MeshletVirtualShadowPipelines,
     pipeline_cache: &PipelineCache,
 ) -> Option<MaskedRasterPipelines> {
     let mask_shader = properties.get_shader(MeshletMaskShader)?.clone();
@@ -263,29 +293,43 @@ fn masked_raster_pipelines(
         .collect();
     let material_layout = properties.material_layout.as_ref()?.clone();
 
-    let queue = |shadow_view: bool, unclipped: bool| {
+    let queue = |view: BinRasterView| {
+        let unclipped = view == BinRasterView::Shadow { unclipped: true };
         let mut raster_defs: Vec<ShaderDefVal> = vec![
             "MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into(),
             "MESHLET_MASKED_RASTER".into(),
         ];
-        if !shadow_view {
-            raster_defs.push("MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT".into());
+        match view {
+            BinRasterView::Camera => {
+                raster_defs.push("MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT".into());
+            }
+            BinRasterView::Shadow { .. } => {}
+            BinRasterView::VirtualShadow => {
+                raster_defs.push("MESHLET_VIRTUAL_SHADOW_RASTER".into());
+            }
         }
         let mut fragment_defs = material_defs.clone();
         fragment_defs.extend(raster_defs.iter().cloned());
-        let layout = vec![
-            if shadow_view {
+        let mut layout = vec![
+            if view == BinRasterView::Camera {
                 resource_manager
-                    .visibility_buffer_masked_raster_shadow_view_bind_group_layout
+                    .visibility_buffer_masked_raster_bind_group_layout
                     .clone()
             } else {
                 resource_manager
-                    .visibility_buffer_masked_raster_bind_group_layout
+                    .visibility_buffer_masked_raster_shadow_view_bind_group_layout
                     .clone()
             },
             material_layout.clone(),
         ];
-        let label = if shadow_view { "_shadow_view" } else { "" };
+        if view == BinRasterView::VirtualShadow {
+            layout.push(virtual_shadow_pipelines.raster_vsm_layout.clone());
+        }
+        let label = match view {
+            BinRasterView::Camera => "",
+            BinRasterView::Shadow { .. } => "_shadow_view",
+            BinRasterView::VirtualShadow => "_virtual_shadow",
+        };
         let software = (!unclipped).then(|| {
             let mut software_defs = fragment_defs.clone();
             software_defs.push("MESHLET_MASKED_SOFTWARE_RASTER".into());
@@ -324,8 +368,15 @@ fn masked_raster_pipelines(
             },
             // Directional cascades clamp casters in front of the near plane onto it, as the opaque
             // `visibility_buffer_hardware_raster_shadow_view_unclipped` pipeline does.
+            // A virtual shadow map's clip space is mirrored against the other views' (texel rows grow
+            // with light-space y), so the front faces the mask shader asks for are clockwise there.
             primitive: PrimitiveState {
                 unclipped_depth: unclipped,
+                front_face: if view == BinRasterView::VirtualShadow {
+                    FrontFace::Cw
+                } else {
+                    FrontFace::Ccw
+                },
                 ..Default::default()
             },
             fragment: Some(FragmentState {
@@ -342,15 +393,18 @@ fn masked_raster_pipelines(
         });
         (hardware, software)
     };
-    let (hardware, software) = queue(false, false);
-    let (shadow_hardware, shadow_software) = queue(true, false);
-    let (shadow_hardware_unclipped, _) = queue(true, true);
+    let (hardware, software) = queue(BinRasterView::Camera);
+    let (shadow_hardware, shadow_software) = queue(BinRasterView::Shadow { unclipped: false });
+    let (shadow_hardware_unclipped, _) = queue(BinRasterView::Shadow { unclipped: true });
+    let (virtual_shadow_hardware, virtual_shadow_software) = queue(BinRasterView::VirtualShadow);
     Some(MaskedRasterPipelines {
         hardware,
         software: software?,
         shadow_hardware,
         shadow_hardware_unclipped,
         shadow_software: shadow_software?,
+        virtual_shadow_hardware,
+        virtual_shadow_software: virtual_shadow_software?,
     })
 }
 

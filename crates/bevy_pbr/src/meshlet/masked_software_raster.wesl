@@ -19,6 +19,10 @@
 //! stays as it is so the opaque path keeps its code). Compute has no implicit derivatives: the UV
 //! and its screen-space gradients are computed per pixel from the triangle's perspective-correct
 //! barycentrics (what the hardware raster's derivatives measure), for `textureSampleGrad`.
+//!
+//! With `MESHLET_VIRTUAL_SHADOW_RASTER` the clusters are those of a virtual shadow map: each is
+//! projected into the clipmap level it carries, over the level's virtual size, and written into the
+//! pages under it (`virtual_shadow_pages.wesl`). The mask shader does not change.
 
 import package::{
     meshlet::bindings::{
@@ -40,6 +44,8 @@ import package::{
         view_transformations::ndc_to_uv,
     },
 };
+@if(MESHLET_VIRTUAL_SHADOW_RASTER)
+import package::meshlet::virtual_shadow_pages::{LEVEL_SHIFT, INSTANCE_MASK, vsm, write_depth};
 import bevy_render::maths::affine3_to_square;
 
 /// The same immediates as the bin's hardware raster pipeline.
@@ -56,6 +62,9 @@ struct MaskedTriangle {
     /// The material's slot in its (bindless) bind group.
     material_slot: u32,
     packed_ids: u32,
+    /// The cluster's clipmap level.
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    level: u32,
     /// Edge function steps along x and y (one per vertex: its barycentric times twice the area).
     w_x: vec3f,
     w_y: vec3f,
@@ -108,13 +117,28 @@ fn begin_masked_triangle(
     let workgroup_id_1d = workgroup_id.y * num_workgroups.x + workgroup_id.x;
     if workgroup_id_1d >= meshlet_raster_bins.bins[bin].software_total { return false; }
     let cluster_id = meshlet_raster_bins.bins[bin].software_offset + workgroup_id_1d;
-    // Clusters past the buffer's capacity were not written (`raster_write_fits` in the scatter); the
+    // Never past the buffer's capacity (`raster_slot_left` in the cluster cull); kept as a guard, the
     // whole workgroup leaves together.
     if cluster_id > masked_raster.rightmost_slot { return false; }
     let instanced_offset = meshlet_raster_clusters[cluster_id];
     var meshlet = meshlets[instanced_offset.offset];
 
-    let instance_uniform = meshlet_instance_uniforms[instanced_offset.instance_id];
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let instance_id = instanced_offset.instance_id & INSTANCE_MASK;
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
+    let instance_id = instanced_offset.instance_id;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let level = instanced_offset.instance_id >> LEVEL_SHIFT;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let clip_from_world = vsm.levels[level].clip_from_world;
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
+    let clip_from_world = view.clip_from_world;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let viewport_size = vec2(f32(vsm.virtual_size));
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
+    let viewport_size = view.main_pass_viewport.zw;
+
+    let instance_uniform = meshlet_instance_uniforms[instance_id];
     let world_from_local = affine3_to_square(instance_uniform.world_from_local);
 
     // Load and project 1 vertex per thread, and then again if there are more than 128 vertices
@@ -123,10 +147,10 @@ fn begin_masked_triangle(
         if vertex_id < get_meshlet_vertex_count(&meshlet) {
             let vertex_position = get_meshlet_vertex_position(&meshlet, vertex_id);
             let world_position = mesh_position_local_to_world(world_from_local, vec4(vertex_position, 1.0));
-            let clip_position = view.clip_from_world * vec4(world_position.xyz, 1.0);
+            let clip_position = clip_from_world * vec4(world_position.xyz, 1.0);
             let inverse_w = 1.0 / clip_position.w;
             let ndc_position = clip_position.xyz * inverse_w;
-            let viewport_position_xy = ndc_to_uv(ndc_position.xy) * view.main_pass_viewport.zw;
+            let viewport_position_xy = ndc_to_uv(ndc_position.xy) * viewport_size;
             masked_viewport_vertices[vertex_id] = vec3(viewport_position_xy, ndc_position.z);
             masked_vertex_uvs[vertex_id] = vec3(get_meshlet_vertex_uv(&meshlet, vertex_id) * inverse_w, inverse_w);
         }
@@ -136,7 +160,12 @@ fn begin_masked_triangle(
     let triangle_id = local_invocation_index;
     if triangle_id >= get_meshlet_triangle_count(&meshlet) { return false; }
     let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
     let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[0]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[2]));
+    // A level's clip space is mirrored against the other views' (texel rows grow with light-space y): the
+    // reverse order keeps the faces the material's shadow pass keeps.
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[2]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[0]));
     let vertex_0 = masked_viewport_vertices[vertex_ids[2]];
     var vertex_1 = masked_viewport_vertices[vertex_ids[1]];
     var vertex_2 = masked_viewport_vertices[vertex_ids[0]];
@@ -164,6 +193,9 @@ fn begin_masked_triangle(
 
     (*triangle).material_slot = instance_uniform.material_and_lightmap_bind_group_slot & 0xffffu;
     (*triangle).packed_ids = (cluster_id << 7u) | triangle_id;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER) {
+        (*triangle).level = level;
+    }
     (*triangle).uv_0 = uv_0;
     (*triangle).uv_1 = uv_1;
     (*triangle).uv_2 = uv_2;
@@ -186,8 +218,8 @@ fn begin_masked_triangle(
     var max_y = ceil(max3(vertex_0.y, vertex_1.y, vertex_2.y));
     min_x = max(min_x, 0.0);
     min_y = max(min_y, 0.0);
-    max_x = min(max_x, view.main_pass_viewport.z - 1.0);
-    max_y = min(max_y, view.main_pass_viewport.w - 1.0);
+    max_x = min(max_x, viewport_size.x - 1.0);
+    max_y = min(max_y, viewport_size.y - 1.0);
     (*triangle).min_x = min_x;
     (*triangle).max_x = max_x;
     (*triangle).max_y = max_y;
@@ -265,7 +297,14 @@ fn next_masked_pixel(triangle: ptr<function, MaskedTriangle>, pixel: ptr<functio
     return false;
 }
 
+/// Writes the pixel's depth into the page under it, if nearer.
+@if(MESHLET_VIRTUAL_SHADOW_RASTER)
+fn write_masked_pixel(triangle: MaskedTriangle, pixel: MaskedPixel) {
+    write_depth(triangle.level, vec2<u32>(pixel.position), pixel.depth);
+}
+
 /// Writes the pixel's depth (and cluster and triangle) to the visibility buffer, if nearer.
+@if(!MESHLET_VIRTUAL_SHADOW_RASTER)
 fn write_masked_pixel(triangle: MaskedTriangle, pixel: MaskedPixel) {
     let depth = bitcast<u32>(pixel.depth);
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)

@@ -369,7 +369,7 @@ const ALLOC_STATE_SIZE: u64 = 116;
 const ALLOC_DISPATCH_OFFSET: u64 = 76;
 const CLEAR_DISPATCH_OFFSET: u64 = 88;
 /// Bytes of raster counters read back after the page statistics.
-const RASTER_STATS_SIZE: u64 = 104;
+const RASTER_STATS_SIZE: u64 = 108;
 /// Bytes of the standard-mesh counters (`vsm_stats` in `mesh_preprocess.wesl`), read back last.
 const STANDARD_STATS_SIZE: u64 = 48;
 /// The meshlet chain's (most cluster slots one frame needed, clusters dropped, LOD threshold in
@@ -869,7 +869,7 @@ impl VirtualShadowMapState {
         &self.gpu.standard_stats
     }
 
-    /// Where the meshlet chain copies its counters (`CullState`, 96 bytes) at the end of its passes.
+    /// Where the meshlet chain copies its counters (`CullState`, 108 bytes) at the end of its passes.
     pub fn raster_stats(&self) -> &Buffer {
         &self.gpu.raster_stats
     }
@@ -923,7 +923,7 @@ fn prepare_virtual_shadow_maps(
 
         // Statistics of an earlier frame, once read back.
         if state.gpu.stats_state.load(Ordering::Acquire) == STATS_MAPPED {
-            let words: Option<[u32; 67]> = state
+            let words: Option<[u32; READBACK_SIZE as usize / 4]> = state
                 .gpu
                 .stats_readback
                 .slice(..)
@@ -935,17 +935,18 @@ fn prepare_virtual_shadow_maps(
             if let Some(w) = words {
                 // The meshlet chain's `CullState` follows the 29 words of `AllocState`, then the
                 // standard-mesh counters.
-                let r = &w[29..];
-                let standard = &w[55..];
+                let r = &w[ALLOC_STATE_SIZE as usize / 4..];
+                let standard = &r[RASTER_STATS_SIZE as usize / 4..];
                 bevy_log::debug!(
                     "virtual shadow pages: requested {} cached {} rendered {} (static {} dynamic-only {}) \
                      allocated {} overflow {}; \
-                     meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {}) dropped {}; \
+                     meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {} masked sw {}) \
+                     dropped {}; \
                      standard: instances tested {} drawn {} dropped {} dynamic instances {} \
                      static draws {} dynamic draws {} split draws {}; \
                      fragments written/discarded: standard {}/{} meshlet hw {}/{}",
                     w[25], w[26], w[1], w[27], w[28], w[0], w[2], r[20], r[21], r[22], r[13], r[17],
-                    r[3], standard[0], standard[1], standard[2], standard[3], standard[4], standard[5],
+                    r[26], r[3], standard[0], standard[1], standard[2], standard[3], standard[4], standard[5],
                     standard[6], standard[8], standard[9], standard[10], standard[11]
                 );
                 // Draws without an output slot left their pages without those casters.

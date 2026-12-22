@@ -87,7 +87,12 @@ fn alpha_masked(slot: u32, uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) ->
         // scales the gradients: 2^bias times longer is `bias` levels further.
         let transform = mat2x2(material.uv_transform[0].xy, material.uv_transform[1].xy);
         let transformed_uv = (material.uv_transform * vec3(uv, 1.0)).xy;
+        @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
         let scale = exp2(view.mip_bias);
+        // A virtual shadow map's pass binds the camera's view, whose bias is not the shadow's (the shadow
+        // views of the standard path have none).
+        @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+        let scale = 1.0;
         alpha *= textureSampleGrad(
             texture,
             sampler_,

@@ -17,6 +17,7 @@ mod raster_bins;
 mod resource_manager;
 mod shadow_changes;
 mod virtual_shadow;
+mod virtual_shadow_bins;
 mod visibility_buffer_raster_node;
 
 pub(crate) use self::{
@@ -164,8 +165,10 @@ impl Plugin for MeshletPlugin {
         load_shader_library!(app, "cull_shared.wesl");
         load_shader_library!(app, "hardware_raster_io.wesl");
         load_shader_library!(app, "masked_software_raster.wesl");
+        load_shader_library!(app, "virtual_shadow_pages.wesl");
         embedded_asset!(app, "clear_visibility_buffer.wesl");
         embedded_asset!(app, "virtual_shadow_cull.wesl");
+        embedded_asset!(app, "virtual_shadow_bins.wesl");
         embedded_asset!(app, "virtual_shadow_raster.wesl");
         embedded_asset!(app, "cull_instances.wesl");
         embedded_asset!(app, "cull_bvh.wesl");
