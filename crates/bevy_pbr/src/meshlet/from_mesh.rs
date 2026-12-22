@@ -38,6 +38,10 @@ const SIMPLIFICATION_FAILURE_PERCENTAGE: f32 = 0.60;
 /// solid mesh may merge (60 degrees). Normals farther apart are a hard edge, which stays.
 const HARD_EDGE_COS: f32 = 0.5;
 
+/// A group of a solid mesh that loses more than this share of its surface in one step has the loss
+/// counted into its error (see [`lost_area_error`]). A closed surface loses a few percent at most.
+const LOST_AREA_SHARE: f32 = 0.1;
+
 /// Default vertex position quantization factor for use with [`MeshletMesh::from_mesh`].
 ///
 /// Snaps vertices to the nearest 1/16th of a centimeter (1/2^4).
@@ -1404,6 +1408,33 @@ fn simplify_across_splits(
     (simplified, error)
 }
 
+/// The error a loss of surface stands for: half the side of a square of the lost area.
+///
+/// meshopt's error is a distance. Twigs and berries thinner than it vanish as a whole, one by one, and
+/// a bush gets see-through long before the distance shows. With this, a group is replaced where
+/// what it loses covers about two by two pixels at most.
+fn lost_area_error(before: f32, after: f32) -> f32 {
+    let lost = before - after;
+    if lost > before * LOST_AREA_SHARE {
+        0.5 * lost.sqrt()
+    } else {
+        0.0
+    }
+}
+
+fn triangle_area(indices: &[u32], vertex_buffer: &[u8], vertex_stride: usize) -> f32 {
+    let position = |v: u32| -> Vec3 {
+        bytemuck::pod_read_unaligned(&vertex_buffer[v as usize * vertex_stride..][..12])
+    };
+    let triangles = indices.as_chunks::<3>().0.iter();
+    triangles
+        .map(|&[a, b, c]| {
+            let a = position(a);
+            (position(b) - a).cross(position(c) - a).length() * 0.5
+        })
+        .sum()
+}
+
 /// `split_flags`: of a solid mesh, `None` for cards.
 fn simplify_meshlet_group(
     group_indices: &[u32],
@@ -1415,7 +1446,11 @@ fn simplify_meshlet_group(
 ) -> Option<(Vec<u32>, f32)> {
     // Simplify the group to ~50% triangle count
     let (simplified_group_indices, error) = if let Some(split_flags) = split_flags {
-        simplify_across_splits(group_indices, vertex_buffer, vertex_stride, split_flags)
+        let (indices, error) =
+            simplify_across_splits(group_indices, vertex_buffer, vertex_stride, split_flags);
+        let before = triangle_area(group_indices, vertex_buffer, vertex_stride);
+        let after = triangle_area(&indices, vertex_buffer, vertex_stride);
+        (indices, error.max(lost_area_error(before, after)))
     } else {
         let mut error = 0.0;
         let indices = simplify_with_attributes_and_locks(
@@ -2785,14 +2820,19 @@ mod tests {
             lost(&cuts) < 0.05,
             "card simplification keeps the area of every cut within 5 %: {cuts:?}"
         );
-        // The cards grew, so the levels that grew them report more error than the plain build.
-        let max_error = |m: &MeshletMesh| {
-            m.meshlet_cull_data
-                .iter()
-                .map(|c| c.aabb.error)
-                .fold(0.0f32, f32::max)
-        };
-        assert!(max_error(&cards) > max_error(&plain));
+        // The cards left at the end hold the area of all: their corners moved that much away from their
+        // centres, and the error says so.
+        let grown = (level_0.2 as f32 / cuts.last().unwrap().2 as f32).sqrt();
+        let moved = CARD * core::f32::consts::FRAC_1_SQRT_2 * (grown - 1.0);
+        let max_error = cards
+            .meshlet_cull_data
+            .iter()
+            .map(|c| c.aabb.error)
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_error > moved * 0.95,
+            "error {max_error}, corners moved {moved}"
+        );
     }
 
     fn attribute3(mesh: &Mesh, attribute: MeshVertexAttribute) -> Vec<Vec3> {
@@ -3324,5 +3364,82 @@ mod tests {
         assert!(!protected(55.0, 0.0));
         assert!(protected(65.0, 0.0));
         assert!(protected(0.0, 0.1));
+    }
+
+    /// Twigs of 40 cm and 4 mm thick, three-sided, in 8 segments, scattered in a cube of 2 m.
+    fn brush(twigs: u32) -> Mesh {
+        let (mut positions, mut normals, mut uvs, mut indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for twig in 0..twigs {
+            let random = |k: u32| {
+                let h = (twig * 7 + k).wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+                (h.wrapping_mul(0x85eb_ca6b) >> 8) as f32 / (1 << 24) as f32
+            };
+            let start = Vec3::new(random(0), random(1), random(2)) * 2.0;
+            let along = (Vec3::new(random(3), random(4), random(5)) - 0.5).normalize();
+            let side = along.any_orthonormal_vector();
+            let first = positions.len() as u32;
+            for ring in 0..=8 {
+                for corner in 0..3 {
+                    let angle = corner as f32 * core::f32::consts::TAU / 3.0;
+                    let out = bevy_math::Quat::from_axis_angle(along, angle) * side;
+                    let at = start + along * (0.05 * ring as f32) + out * 0.002;
+                    positions.push(at.to_array());
+                    normals.push(out.to_array());
+                    uvs.push([corner as f32 / 3.0, ring as f32 / 8.0]);
+                }
+            }
+            for ring in 0..8 {
+                for corner in 0..3 {
+                    let a = first + ring * 3 + corner;
+                    let b = first + ring * 3 + (corner + 1) % 3;
+                    indices.extend([a, b, a + 3, b, b + 3, a + 3]);
+                }
+            }
+        }
+        solid(positions, normals, uvs, indices)
+    }
+
+    #[test]
+    fn a_step_that_loses_surface_has_the_loss_as_its_error() {
+        let simplify = |mesh: &Mesh, indices: &[u32]| {
+            let (buffer, stride, remap, _) = builder_input(mesh);
+            let flags = split_flags(
+                &vec![false; remap.len()],
+                &protected_splits(&buffer, stride, &remap),
+            );
+            let vertices = VertexDataAdapter::new(&buffer, stride, 0).unwrap();
+            let locks = vec![false; remap.len()];
+            let (after, error) =
+                simplify_meshlet_group(indices, &vertices, &buffer, stride, &locks, Some(&flags))
+                    .unwrap();
+            let area = |i: &[u32]| triangle_area(i, &buffer, stride);
+            (area(indices), area(&after), error, after)
+        };
+        // Straight twigs lose no surface at first, then whole twigs.
+        let mesh = brush(20);
+        let mut indices: Vec<u32> = mesh.indices().unwrap().iter().map(|i| i as u32).collect();
+        let mut lossy = 0;
+        while indices.len() > 60 {
+            let (before, after, error, next) = simplify(&mesh, &indices);
+            if after < before * 0.9 {
+                lossy += 1;
+                assert!(
+                    error >= 0.5 * (before - after).sqrt(),
+                    "{before} to {after} m2, error {error}"
+                );
+            }
+            indices = next;
+        }
+        assert!(lossy > 0, "the brush never lost surface");
+
+        // A closed surface keeps its small error.
+        let mesh = hard_edged_box(12);
+        let indices: Vec<u32> = mesh.indices().unwrap().iter().map(|i| i as u32).collect();
+        let (before, after, error, _) = simplify(&mesh, &indices);
+        assert!(
+            (after / before - 1.0).abs() < 0.01 && error < 0.01,
+            "{error}"
+        );
     }
 }
