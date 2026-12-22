@@ -22,6 +22,11 @@ use tracing::debug_span;
 
 // Aim to have 8 meshlets per group
 const TARGET_MESHLETS_PER_GROUP: usize = 8;
+/// Triangles to aim for per meshlet: below the 128 a meshlet holds, as METIS can go over.
+const TRIANGLES_PER_MESHLET: usize = 126;
+/// Cards up to this many triangles stay in one meshlet; larger connected pieces are split by where
+/// their triangles are, so that meshlets fill up.
+const MAX_WHOLE_PIECE: usize = TRIANGLES_PER_MESHLET / 4;
 // Reject groups that keep over 60% of their original triangles. We'd much rather render a few
 // extra triangles than create too many meshlets, increasing cull overhead.
 const SIMPLIFICATION_FAILURE_PERCENTAGE: f32 = 0.60;
@@ -46,6 +51,10 @@ pub struct MeshletBuildOptions {
     /// survive (and touch no locked vertex) grow about their centres so the group's summed triangle
     /// area stays what it was, at most [`MAX_CARD_GROWTH`] per level. The growth is added to the
     /// group's error, so the coarser level is chosen only where the growth is small on screen.
+    ///
+    /// Cards share no vertex, so clusters and groups are formed by where the cards are, not by what
+    /// they share (which would put cards from all over a crown into one cluster). This also makes
+    /// the build deterministic.
     pub preserve_card_area: bool,
 }
 
@@ -144,6 +153,7 @@ impl MeshletMesh {
             &VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap(),
             &position_only_vertex_remap,
             None,
+            options.preserve_card_area,
         );
 
         let mut vertex_locks = vec![false; vertex_count];
@@ -168,18 +178,20 @@ impl MeshletMesh {
             let _e = s.enter();
 
             // For each meshlet build a list of connected meshlets (meshlets that share a vertex)
-            let connected_meshlets_per_meshlet = find_connected_meshlets(
-                &simplification_queue,
-                &meshlets,
-                &position_only_vertex_remap,
-            );
+            let connected_meshlets_per_meshlet = (!options.preserve_card_area).then(|| {
+                find_connected_meshlets(
+                    &simplification_queue,
+                    &meshlets,
+                    &position_only_vertex_remap,
+                )
+            });
 
             // Group meshlets into roughly groups of size TARGET_MESHLETS_PER_GROUP,
-            // grouping meshlets with a high number of shared vertices
+            // grouping meshlets with a high number of shared vertices (cards: near ones)
             let groups = group_meshlets(
                 &simplification_queue,
                 &cull_data,
-                &connected_meshlets_per_meshlet,
+                connected_meshlets_per_meshlet.as_deref(),
             );
             simplification_queue.clear();
 
@@ -232,6 +244,7 @@ impl MeshletMesh {
                         &vertices,
                         &position_only_vertex_remap,
                         Some((group.lod_bounds, group.parent_error)),
+                        false,
                     )
                 });
 
@@ -296,6 +309,7 @@ impl MeshletMesh {
                             &vertices,
                             &position_only_vertex_remap,
                             Some((group.lod_bounds, group.parent_error)),
+                            true,
                         ),
                     ))
                 })
@@ -426,12 +440,9 @@ fn triangles_in_meshlets(meshlets: &Meshlets, ids: impl IntoIterator<Item = u32>
         .sum()
 }
 
-fn compute_meshlets(
-    indices: &[u32],
-    vertices: &VertexDataAdapter,
-    position_only_vertex_remap: &[u32],
-    prev_lod_data: Option<(BoundingSphere, f32)>,
-) -> (Meshlets, Vec<TempMeshletCullData>) {
+/// The meshlet of every triangle and the number of meshlets: triangles that share vertices go
+/// together (METIS over the shared vertices).
+fn connected_partition(indices: &[u32], position_only_vertex_remap: &[u32]) -> (Vec<i32>, usize) {
     // For each vertex, build a list of all triangles that use it
     let mut vertices_to_triangles = vec![Vec::new(); position_only_vertex_remap.len()];
     for (i, index) in indices.iter().enumerate() {
@@ -488,13 +499,171 @@ fn compute_meshlets(
     options[metis::option::UFactor::INDEX] = 1; // Important that there's very little imbalance between partitions
 
     let mut meshlet_per_triangle = vec![0; triangle_count];
-    let partition_count = triangle_count.div_ceil(126); // Need to undershoot to prevent METIS from going over 128 triangles per meshlet
+    let partition_count = triangle_count.div_ceil(TRIANGLES_PER_MESHLET); // Need to undershoot to prevent METIS from going over 128 triangles per meshlet
     Graph::new(1, partition_count as i32, &xadj, &adjncy)
         .unwrap()
         .set_options(&options)
         .set_adjwgt(&adjwgt)
         .part_recursive(&mut meshlet_per_triangle)
         .unwrap();
+
+    (meshlet_per_triangle, partition_count)
+}
+
+/// [`connected_partition`] for cards: triangles that are near go together, and a card (a connected
+/// piece of at most [`MAX_WHOLE_PIECE`] triangles) stays whole.
+fn card_partition(
+    indices: &[u32],
+    position_only_vertex_remap: &[u32],
+    position: impl Fn(&u32) -> Vec3,
+) -> (Vec<i32>, usize) {
+    // Triangles of one connected piece share a root.
+    fn find(parent: &mut [u32], mut v: u32) -> u32 {
+        while parent[v as usize] != v {
+            parent[v as usize] = parent[parent[v as usize] as usize];
+            v = parent[v as usize];
+        }
+        v
+    }
+    let mut parent: Vec<u32> = (0..position_only_vertex_remap.len() as u32).collect();
+    let remapped = |i: u32| position_only_vertex_remap[i as usize];
+    for t in indices.as_chunks::<3>().0 {
+        let root = find(&mut parent, remapped(t[0]));
+        for &other in &t[1..] {
+            let other = find(&mut parent, remapped(other));
+            parent[other as usize] = root;
+        }
+    }
+    let mut piece_of_root = HashMap::<u32, usize>::default();
+    let mut pieces: Vec<Vec<usize>> = Vec::new();
+    for (triangle, t) in indices.as_chunks::<3>().0.iter().enumerate() {
+        let root = find(&mut parent, remapped(t[0]));
+        let piece = *piece_of_root.entry(root).or_insert_with(|| {
+            pieces.push(Vec::new());
+            pieces.len() - 1
+        });
+        pieces[piece].push(triangle);
+    }
+
+    // The pieces to place: whole ones, and the triangles of the large ones.
+    let centre = |triangle: usize| {
+        indices[triangle * 3..][..3]
+            .iter()
+            .map(&position)
+            .sum::<Vec3>()
+            / 3.0
+    };
+    let mut triangles_of: Vec<Vec<usize>> = Vec::new();
+    for piece in pieces {
+        if piece.len() <= MAX_WHOLE_PIECE {
+            triangles_of.push(piece);
+        } else {
+            triangles_of.extend(piece.into_iter().map(|triangle| vec![triangle]));
+        }
+    }
+    let items: Vec<(Vec3, usize)> = triangles_of
+        .iter()
+        .map(|t| {
+            let sum: Vec3 = t.iter().map(|&triangle| centre(triangle)).sum();
+            (sum / t.len() as f32, t.len())
+        })
+        .collect();
+
+    let parts = spatial_partition(&items, TRIANGLES_PER_MESHLET);
+    let mut meshlet_per_triangle = vec![0; indices.len() / 3];
+    for (meshlet, part) in parts.iter().enumerate() {
+        for &item in part {
+            for &triangle in &triangles_of[item] {
+                meshlet_per_triangle[triangle] = meshlet as i32;
+            }
+        }
+    }
+    (meshlet_per_triangle, parts.len())
+}
+
+/// Splits `items` (a centre and a weight of at most `capacity`) into parts of at most `capacity`
+/// summed weight that are compact in space, by cutting across the longest axis again and again, each
+/// time into two sides with their share of the parts. Uses no random numbers: ties go by the items'
+/// order.
+fn spatial_partition(items: &[(Vec3, usize)], capacity: usize) -> Vec<Vec<usize>> {
+    // Items are not divisible: a part holds a multiple of what all weights are a multiple of, and
+    // the cuts need room to miss their mark by up to the largest item. A part that still comes out
+    // too heavy is cut once more below.
+    let largest = items.iter().map(|item| item.1).max().unwrap_or(1);
+    let step = items.iter().fold(0, |a, item| {
+        let (mut a, mut b) = (a, item.1);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    });
+    let step = step.max(1);
+    let fill = (capacity / step * step)
+        .saturating_sub(largest - step)
+        .max(capacity - capacity / 8);
+
+    let total: usize = items.iter().map(|item| item.1).sum();
+    let mut parts = Vec::new();
+    let mut stack = vec![(
+        (0..items.len()).collect::<Vec<usize>>(),
+        total.div_ceil(fill),
+    )];
+    while let Some((mut set, count)) = stack.pop() {
+        let total: usize = set.iter().map(|&i| items[i].1).sum();
+        if (count <= 1 && total <= capacity) || set.len() <= 1 {
+            parts.push(set);
+            continue;
+        }
+        let count = count.max(2);
+        let low = set.iter().fold(Vec3::MAX, |m, &i| m.min(items[i].0));
+        let high = set.iter().fold(Vec3::MIN, |m, &i| m.max(items[i].0));
+        let extent = high - low;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        set.sort_unstable_by(|&a, &b| {
+            items[a].0[axis]
+                .total_cmp(&items[b].0[axis])
+                .then(a.cmp(&b))
+        });
+        // Cut at the item boundary nearest to the left side's share of the weight.
+        let target = total * (count / 2) / count;
+        let mut cut = 0;
+        let mut weight = 0;
+        while cut + 1 < set.len() && weight + items[set[cut]].1 / 2 < target {
+            weight += items[set[cut]].1;
+            cut += 1;
+        }
+        let right = set.split_off(cut.max(1));
+        // The left one comes off the stack first: the parts stay in the order of the cuts.
+        stack.push((right, count - count / 2));
+        stack.push((set, count / 2));
+    }
+    parts
+}
+
+fn compute_meshlets(
+    indices: &[u32],
+    vertices: &VertexDataAdapter,
+    position_only_vertex_remap: &[u32],
+    prev_lod_data: Option<(BoundingSphere, f32)>,
+    cards: bool,
+) -> (Meshlets, Vec<TempMeshletCullData>) {
+    let get_vertex = |&v: &u32| {
+        *bytemuck::from_bytes::<Vec3>(
+            &vertices.reader.get_ref()
+                [vertices.position_offset + v as usize * vertices.vertex_stride..][..12],
+        )
+    };
+    let (meshlet_per_triangle, partition_count) = if cards {
+        card_partition(indices, position_only_vertex_remap, get_vertex)
+    } else {
+        connected_partition(indices, position_only_vertex_remap)
+    };
 
     let mut indices_per_meshlet = vec![Vec::new(); partition_count];
     for (triangle_id, meshlet) in meshlet_per_triangle.into_iter().enumerate() {
@@ -510,12 +679,6 @@ fn compute_meshlets(
         triangles: Vec::new(),
     };
     let mut cull_data = Vec::new();
-    let get_vertex = |&v: &u32| {
-        *bytemuck::from_bytes::<Vec3>(
-            &vertices.reader.get_ref()
-                [vertices.position_offset + v as usize * vertices.vertex_stride..][..12],
-        )
-    };
     for meshlet_indices in &indices_per_meshlet {
         let meshlet = build_meshlets(meshlet_indices, vertices, 256, 128, 0.0);
         for meshlet in meshlet.iter() {
@@ -587,11 +750,12 @@ fn find_connected_meshlets(
 }
 
 // METIS manual: https://github.com/KarypisLab/METIS/blob/e0f1b88b8efcb24ffa0ec55eabb78fbe61e58ae7/manual/manual.pdf
-fn group_meshlets(
+/// The group of every queued meshlet and the number of groups: meshlets that share vertices go
+/// together (METIS over the shared vertices).
+fn connected_group_ids(
     simplification_queue: &[u32],
-    meshlet_cull_data: &[TempMeshletCullData],
     connected_meshlets_per_meshlet: &[Vec<(usize, usize)>],
-) -> Vec<TempMeshletGroup> {
+) -> (Vec<i32>, usize) {
     let mut xadj = Vec::with_capacity(simplification_queue.len() + 1);
     let mut adjncy = Vec::new();
     let mut adjwgt = Vec::new();
@@ -619,6 +783,41 @@ fn group_meshlets(
         .set_adjwgt(&adjwgt)
         .part_recursive(&mut group_per_meshlet)
         .unwrap();
+
+    (group_per_meshlet, partition_count)
+}
+
+/// [`connected_group_ids`] for cards: meshlets that are near go together.
+fn card_group_ids(
+    simplification_queue: &[u32],
+    meshlet_cull_data: &[TempMeshletCullData],
+) -> (Vec<i32>, usize) {
+    let items: Vec<(Vec3, usize)> = simplification_queue
+        .iter()
+        .map(|&id| {
+            let aabb = meshlet_cull_data[id as usize].aabb;
+            (Vec3::from((aabb.min + aabb.max) * 0.5), 1)
+        })
+        .collect();
+    let parts = spatial_partition(&items, TARGET_MESHLETS_PER_GROUP);
+    let mut group_per_meshlet = vec![0; items.len()];
+    for (group, part) in parts.iter().enumerate() {
+        for &i in part {
+            group_per_meshlet[i] = group as i32;
+        }
+    }
+    (group_per_meshlet, parts.len())
+}
+
+fn group_meshlets(
+    simplification_queue: &[u32],
+    meshlet_cull_data: &[TempMeshletCullData],
+    connected_meshlets_per_meshlet: Option<&[Vec<(usize, usize)>]>,
+) -> Vec<TempMeshletGroup> {
+    let (group_per_meshlet, partition_count) = match connected_meshlets_per_meshlet {
+        Some(connected) => connected_group_ids(simplification_queue, connected),
+        None => card_group_ids(simplification_queue, meshlet_cull_data),
+    };
 
     let mut groups = vec![TempMeshletGroup::default(); partition_count];
     for (i, meshlet_group) in group_per_meshlet.into_iter().enumerate() {
@@ -1634,6 +1833,20 @@ mod tests {
             .collect()
     }
 
+    impl MeshletMesh {
+        /// Every error a meshlet of the mesh has, finest first.
+        fn lod_errors_for_test(&self) -> Vec<f32> {
+            let mut errors: Vec<f32> = self
+                .meshlet_cull_data
+                .iter()
+                .map(|c| c.aabb.error)
+                .collect();
+            errors.sort_by(f32::total_cmp);
+            errors.dedup();
+            errors
+        }
+    }
+
     /// The triangles of every meshlet as quantized positions.
     fn triangles_by_meshlet(mesh: &MeshletMesh) -> Vec<Vec<[IVec3; 3]>> {
         let bits = BitVec::<u32, Lsb0>::from_slice(&mesh.vertex_positions);
@@ -1674,6 +1887,201 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    const CROWN_RADIUS: f32 = 4.0;
+
+    /// `count` small folded cards (two quads over one edge: four triangles, six vertices) scattered
+    /// through a ball, as the leaves of a crown: no two share a vertex, and their order says nothing
+    /// about where they are.
+    fn card_crown(count: usize) -> Mesh {
+        let mut state = 1u64;
+        let mut random = move || {
+            state = state * 48271 % 0x7fff_ffff;
+            state as f32 / 0x7fff_ffff as f32 * 2.0 - 1.0
+        };
+        let mut point = move || loop {
+            let p = Vec3::new(random(), random(), random());
+            if p.length_squared() <= 1.0 {
+                break p;
+            }
+        };
+        let (mut positions, mut normals, mut uvs, mut indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..count {
+            let centre = point() * CROWN_RADIUS;
+            let normal = point().normalize_or(Vec3::Y);
+            let (right, up) = normal.any_orthonormal_pair();
+            let first = positions.len() as u32;
+            let fold = right.cross(up) * 0.3;
+            for (u, v) in [
+                (0.0f32, 0.0f32),
+                (0.5, 0.0),
+                (1.0, 0.0),
+                (0.0, 1.0),
+                (0.5, 1.0),
+                (1.0, 1.0),
+            ] {
+                let bent = if u == 0.5 { fold * 0.15 } else { Vec3::ZERO };
+                let corner = centre + (right * (u - 0.5) + up * (v - 0.5)) * 0.15 + bent;
+                positions.push(corner.to_array());
+                normals.push(normal.to_array());
+                uvs.push([u, v]);
+            }
+            indices.extend([0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4].map(|i| first + i));
+        }
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    fn build_cards(mesh: &Mesh) -> MeshletMesh {
+        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        MeshletMesh::from_mesh_with_options(
+            mesh,
+            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+            &[],
+            MeshletBuildOptions {
+                preserve_card_area: true,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn card_clusters_and_groups_stay_compact_at_every_level() {
+        let mesh = build_cards(&card_crown(8000));
+        let volume = |half: Vec3| 8.0 * half.x * half.y * half.z;
+        let crown = volume(Vec3::splat(CROWN_RADIUS));
+        // Parent error and group box per meshlet, from the BVH leaves.
+        let mut group_of = vec![(0, -1.0f32, 0.0f32); mesh.meshlets.len()];
+        let mut groups = 0;
+        for node in mesh.bvh.iter() {
+            for i in 0..8 {
+                let count = node.child_counts[i];
+                if count == 0 || count == u8::MAX {
+                    continue;
+                }
+                let first = node.aabbs[i].child_offset as usize;
+                for g in &mut group_of[first..first + count as usize] {
+                    *g = (
+                        groups,
+                        node.aabbs[i].error,
+                        volume(node.aabbs[i].half_extent),
+                    );
+                }
+                groups += 1;
+            }
+        }
+        // And the clusters are full: a card of four triangles does not divide the 126 they aim for.
+        let finest = mesh
+            .meshlet_cull_data
+            .iter()
+            .filter(|c| c.aabb.error == 0.0)
+            .count();
+        assert!(
+            finest <= (8000usize * 4).div_ceil(124) * 21 / 20,
+            "{finest}"
+        );
+        for t in mesh.lod_errors_for_test() {
+            let cut: Vec<usize> = (0..mesh.meshlets.len())
+                .filter(|&m| mesh.meshlet_cull_data[m].aabb.error <= t && group_of[m].1 > t)
+                .collect();
+            // Random clusters would each span the crown: their boxes would sum to many crowns.
+            let clusters: f32 = cut
+                .iter()
+                .map(|&m| volume(mesh.meshlet_cull_data[m].aabb.half_extent))
+                .sum();
+            assert!(
+                clusters < 2.0 * crown,
+                "{} clusters at error {t} hold {:.1} crowns",
+                cut.len(),
+                clusters / crown
+            );
+            let mut boxes: Vec<(usize, f32)> = cut
+                .iter()
+                .map(|&m| (group_of[m].0, group_of[m].2))
+                .collect();
+            boxes.sort_unstable_by_key(|b| b.0);
+            boxes.dedup_by_key(|b| b.0);
+            let held: f32 = boxes.iter().map(|b| b.1).sum();
+            assert!(
+                held < 3.0 * crown,
+                "{} groups at error {t} hold {:.1} crowns",
+                boxes.len(),
+                held / crown
+            );
+        }
+    }
+
+    #[test]
+    fn card_clusters_stay_full_when_the_cards_differ_in_size() {
+        // Ribbons of 1 to 70 quads: pieces from 2 to 140 triangles.
+        let (mut positions, mut normals, mut uvs, mut indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for ribbon in 0..600u32 {
+            let quads = ribbon * 37 % 70 + 1;
+            let origin = Vec3::new((ribbon % 25) as f32, (ribbon / 25) as f32 * 0.3, 0.0);
+            let first = positions.len() as u32;
+            for i in 0..=quads {
+                for side in [0.0, 0.1] {
+                    let corner = origin + Vec3::new(side, 0.0, i as f32 * 0.02);
+                    positions.push(corner.to_array());
+                    normals.push([0.0, 1.0, 0.0]);
+                    uvs.push([side, i as f32 / quads as f32]);
+                }
+            }
+            for i in 0..quads {
+                indices.extend([0, 2, 1, 1, 2, 3].map(|c| first + i * 2 + c));
+            }
+        }
+        let triangles = indices.len() / 3;
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices));
+        let built = build_cards(&mesh);
+        let finest = built
+            .meshlet_cull_data
+            .iter()
+            .filter(|c| c.aabb.error == 0.0)
+            .count();
+        assert!(
+            finest <= triangles.div_ceil(126) * 5 / 4,
+            "{finest} clusters for {triangles} triangles"
+        );
+    }
+
+    #[test]
+    fn card_meshes_bake_the_same_every_time() {
+        let mesh = card_crown(8000);
+        let bytes = |m: &MeshletMesh| {
+            [
+                bytemuck::cast_slice::<u32, u8>(&m.vertex_positions).to_vec(),
+                bytemuck::cast_slice::<u32, u8>(&m.vertex_normals).to_vec(),
+                bytemuck::cast_slice::<Vec2, u8>(&m.vertex_uvs).to_vec(),
+                m.indices.to_vec(),
+                bytemuck::cast_slice::<BvhNode, u8>(&m.bvh).to_vec(),
+                bytemuck::cast_slice::<Meshlet, u8>(&m.meshlets).to_vec(),
+                bytemuck::cast_slice::<MeshletCullData, u8>(&m.meshlet_cull_data).to_vec(),
+            ]
+        };
+        let first = bytes(&build_cards(&mesh));
+        for again in 1..4 {
+            assert!(
+                bytes(&build_cards(&mesh)) == first,
+                "bake {again} differs from the first"
+            );
+        }
     }
 
     #[test]
