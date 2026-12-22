@@ -66,7 +66,8 @@ pub struct MeshletBuildOptions {
     /// collapse or drop whole cards, so a coarser level covers less area and the foliage thins out
     /// with distance. With this option, after each group is simplified the connected pieces that
     /// survive (and touch no locked vertex) grow about their centres so the group's summed triangle
-    /// area stays what it was, at most [`MAX_CARD_GROWTH`] per level. [`CARD_GROWTH_ERROR_SHARE`] of the
+    /// area stays what it was, at most [`MAX_CARD_GROWTH`] per level. A grown piece is pushed back into
+    /// the bounds the group had, so the outline stays. [`CARD_GROWTH_ERROR_SHARE`] of the
     /// growth is added to the group's error, so the coarser level is chosen only where the growth is
     /// small on screen. A
     /// group whose area cannot be kept gets no coarser level.
@@ -1195,7 +1196,7 @@ struct CardGrowth {
 
 /// [`MeshletBuildOptions::preserve_card_area`] for one group: the pieces of `simplified` (triangles
 /// connected through shared positions) that hold no locked vertex grow about their area-weighted
-/// centres by one factor, so the summed area of `simplified` matches `original` again (the growth
+/// centres by one factor and are pushed back into the bounds of `original`, so the summed area of `simplified` matches `original` again (the growth
 /// capped at [`MAX_CARD_GROWTH`]). `None` when less than [`MIN_CARD_AREA`] of the area can be kept.
 fn grow_cards(
     original: &[u32],
@@ -1277,19 +1278,39 @@ fn grow_cards(
     if scale <= 1.0 {
         return Some(growth);
     }
+    // Where each piece ends up, to push it back into the bounds of the group: a card at the outside
+    // of a crown grows inwards, so the outline stays.
+    let empty = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    let (group_min, group_max) = original
+        .iter()
+        .map(|&v| position(v))
+        .fold(empty, |(min, max), p| (min.min(p), max.max(p)));
+    let mut grown_bounds: HashMap<[u32; 3], (Vec3, Vec3)> = HashMap::default();
     let mut done = HashMap::<u32, ()>::default();
+    let mut moves = Vec::new();
     for &v in simplified {
         if done.insert(v, ()).is_some() {
             continue;
         }
-        let piece = &pieces[&find(&mut parent, key(v))];
+        let root = find(&mut parent, key(v));
+        let piece = &pieces[&root];
         if piece.locked || piece.area <= 0.0 {
             continue;
         }
         let centre = piece.weighted_centre / piece.area;
-        let offset = position(v) - centre;
-        growth.vertices.push((v, centre + offset * scale));
-        let moved = offset.length() * (scale - 1.0);
+        let grown = centre + (position(v) - centre) * scale;
+        let (min, max) = grown_bounds.entry(root).or_insert(empty);
+        (*min, *max) = (min.min(grown), max.max(grown));
+        moves.push((v, root, grown));
+    }
+    for (v, root, grown) in moves {
+        let (min, max) = grown_bounds[&root];
+        let fits = (max - min).cmple(group_max - group_min);
+        let inside = (group_min - min).max(Vec3::ZERO) + (group_max - max).min(Vec3::ZERO);
+        let centred = (group_min + group_max - min - max) * 0.5;
+        let to = grown + Vec3::select(fits, inside, centred);
+        let moved = position(v).distance(to);
+        growth.vertices.push((v, to));
         growth.extra_error = growth.extra_error.max(moved * CARD_GROWTH_ERROR_SHARE);
     }
     Some(growth)
@@ -2772,9 +2793,9 @@ mod tests {
 
     #[test]
     fn card_growth_counts_only_in_part_as_error() {
-        // Two cards, one is dropped: the other grows to the area of both.
-        let (buffer, indices) = quads(&[Vec3::ZERO, Vec3::X], 0.2);
-        let growth = grow_cards(&indices, &indices[..6], &buffer, 32, &[false; 8]).unwrap();
+        // The middle one of three cards is left and grows to the area of all, where it is.
+        let (buffer, indices) = quads(&[Vec3::ZERO, Vec3::X, -Vec3::X], 0.2);
+        let growth = grow_cards(&indices, &indices[..6], &buffer, 32, &[false; 12]).unwrap();
         let moved = growth
             .vertices
             .iter()
@@ -2783,13 +2804,36 @@ mod tests {
                 from.distance(*to)
             })
             .fold(0.0f32, f32::max);
-        let expected = 0.2 * 2.0f32.sqrt() * (2.0f32.sqrt() - 1.0);
+        let expected = 0.2 * 2.0f32.sqrt() * (3.0f32.sqrt() - 1.0);
         assert!((moved - expected).abs() < 1e-5, "{moved}, not {expected}");
         assert!(
             (growth.extra_error - moved * CARD_GROWTH_ERROR_SHARE).abs() < 1e-5,
             "error {}, moved {moved}",
             growth.extra_error
         );
+    }
+
+    #[test]
+    fn grown_cards_stay_within_the_bounds_of_their_group() {
+        // Four cards in a square, the one in a corner is left and grows to the area of all.
+        let centres = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0)];
+        let (buffer, indices) = quads(&centres, 0.2);
+        let growth = grow_cards(&indices, &indices[18..], &buffer, 32, &[false; 16]).unwrap();
+        let (min, max) = growth.vertices.iter().fold(
+            (Vec3::INFINITY, Vec3::NEG_INFINITY),
+            |(min, max), (_, at)| (min.min(*at), max.max(*at)),
+        );
+        // Its outer edges stay where they were, it grows inwards.
+        let near = |a: Vec3, b: Vec3| a.distance(b) < 1e-5;
+        assert!(near(max, Vec3::new(1.2, 1.2, 0.0)), "{max}");
+        assert!(near(min, Vec3::new(0.4, 0.4, 0.0)), "{min}");
+
+        // A card that is larger than the bounds after it grew sticks out as much on both sides.
+        let (buffer, indices) = quads(&[Vec3::ZERO, Vec3::X], 0.2);
+        let growth = grow_cards(&indices, &indices[6..], &buffer, 32, &[false; 8]).unwrap();
+        let y = growth.vertices.iter().map(|(_, at)| at.y);
+        let (low, high) = y.fold((0.0f32, 0.0f32), |(l, h), y| (l.min(y), h.max(y)));
+        assert!((low + high).abs() < 1e-5 && high > 0.28, "{low} to {high}");
     }
 
     #[test]
