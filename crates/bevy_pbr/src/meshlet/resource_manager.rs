@@ -1,6 +1,6 @@
 use super::{
-    assembly_manager::{AssemblyManager, GpuInstanceRange},
     instance_manager::InstanceManager,
+    instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
     meshlet_mesh_manager::MeshletMeshManager,
     raster_bins::MeshletRasterBins,
     NoMeshletRendering,
@@ -646,7 +646,7 @@ impl ResourceManager {
 pub struct MeshletViewResources {
     pub scene_instance_count: u32,
     /// The instances compute passes wrote, culled after the entities'.
-    pub(crate) gpu_instances: Option<GpuInstanceRange>,
+    pub(crate) gpu_instances: Vec<MeshletProducerRange>,
     pub rightmost_slot: u32,
     pub max_bvh_depth: u32,
     instance_visibility: Buffer,
@@ -823,7 +823,8 @@ pub(super) fn instance_visibility_words(
 pub fn prepare_meshlet_per_frame_resources(
     mut resource_manager: ResMut<ResourceManager>,
     mut instance_manager: ResMut<InstanceManager>,
-    assembly_manager: Res<AssemblyManager>,
+    mut producers: ResMut<MeshletInstanceProducers>,
+    pipeline_cache: Res<PipelineCache>,
     views: Query<
         (
             Entity,
@@ -844,6 +845,7 @@ pub fn prepare_meshlet_per_frame_resources(
     render_device: Res<RenderDevice>,
     mut commands: Commands,
 ) {
+    producers.clear_ranges();
     if instance_manager.scene_instance_count == 0 {
         return;
     }
@@ -851,7 +853,14 @@ pub fn prepare_meshlet_per_frame_resources(
     let instance_manager = instance_manager.as_mut();
 
     // Only the slots written since the last frame (`instance_slots.rs`).
+    instance_manager.reserve_gpu_slots(producers.reserved());
     instance_manager.write_buffers(&render_device, &render_queue);
+    producers.prepare_ranges(
+        instance_manager,
+        &pipeline_cache,
+        &render_device,
+        &render_queue,
+    );
 
     // The masked staging queue, once the scene has masked bins: as many slots as the raster
     // cluster queue, so it holds every masked cluster that queue could take.
@@ -868,13 +877,9 @@ pub fn prepare_meshlet_per_frame_resources(
     let raster_bin_count = raster_bins.bin_count();
     let masked_staging_slots = resource_manager.masked_staging_slots();
 
-    // Every instance ID could be a candidate: the slots, or up to the end of the GPU range.
-    let gpu_instances = assembly_manager.range(instance_manager);
-    let instance_ids = gpu_instances
-        .as_ref()
-        .map_or(instance_manager.scene_instance_count, |range| {
-            instance_manager.scene_instance_count + range.reserved
-        });
+    // Every instance could be a candidate: the entities', and those compute passes write.
+    let gpu_instances: Vec<MeshletProducerRange> = producers.ranges().cloned().collect();
+    let instance_ids = instance_manager.scene_instance_count + producers.reserved();
     let needed_buffer_size = 4 * instance_ids as u64;
     let second_pass_candidates = match &mut resource_manager.second_pass_candidates {
         Some(buffer) if buffer.size() >= needed_buffer_size => buffer.clone(),

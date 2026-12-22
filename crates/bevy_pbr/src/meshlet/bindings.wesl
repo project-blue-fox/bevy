@@ -40,7 +40,7 @@ struct MeshletAabb {
 }
 
 /// `MeshletInstanceAabb::visibility_slot` of an instance no view draws itself: assemblies, their
-/// templates, and the unused end of the GPU range (`gpu_instances.rs`).
+/// templates, and the unused end of the GPU range (`instance_producers.rs`).
 const INSTANCE_NOT_DRAWN = 0xffffffffu;
 
 /// An instance's model-space AABB.
