@@ -5,7 +5,7 @@ use alloc::borrow::Cow;
 use bevy_asset::RenderAssetUsages;
 use bevy_math::{ops::log2, IVec3, Isometry3d, Vec2, Vec3, Vec3A, Vec3Swizzles};
 use bevy_mesh::{Indices, Mesh, MeshVertexAttribute};
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::render_resource::PrimitiveTopology;
 use bevy_shape::{Aabb3d, BoundingSphere, BoundingVolume};
 use bevy_tasks::{AsyncComputeTaskPool, ParallelSlice};
@@ -186,6 +186,12 @@ impl MeshletMesh {
             options.preserve_card_area,
         );
 
+        // Cards with a front and a back at the same positions simplify one side at a time
+        let two_sided = options.preserve_card_area
+            && opposite_faces(&indices, &position_only_vertex_remap)
+                .iter()
+                .any(Option::is_some);
+
         // The coarser levels of cards draw welded vertices
         let welded = if options.preserve_card_area {
             weld_card_vertices(
@@ -266,14 +272,28 @@ impl MeshletMesh {
                 let _e = s.enter();
 
                 // Simplify the group to ~50% triangle count
-                let Some((simplified_group_indices, mut group_error)) = simplify_meshlet_group(
-                    &group_indices(&group, &meshlets, &welded),
-                    &vertices,
-                    &vertex_buffer,
-                    vertex_stride,
-                    &vertex_locks,
-                    split_flags.as_deref(),
-                ) else {
+                let simplify = |indices: &[u32]| {
+                    simplify_meshlet_group(
+                        indices,
+                        &vertices,
+                        &vertex_buffer,
+                        vertex_stride,
+                        &vertex_locks,
+                        split_flags.as_deref(),
+                    )
+                };
+                let indices = group_indices(&group, &meshlets, &welded);
+                let simplified = if two_sided {
+                    simplify_one_side(
+                        &indices,
+                        &position_only_vertex_remap,
+                        &vertex_locks,
+                        simplify,
+                    )
+                } else {
+                    simplify(&indices)
+                };
+                let Some((simplified_group_indices, mut group_error)) = simplified else {
                     // Couldn't simplify the group enough
                     return Err(group);
                 };
@@ -1227,6 +1247,169 @@ fn group_indices(group: &TempMeshletGroup, meshlets: &Meshlets, welded: &[u32]) 
                 .map(|vertex| *welded.get(vertex as usize).unwrap_or(&vertex))
         })
         .collect()
+}
+
+/// `simplify` for cards that have a front and a back at the same positions.
+///
+/// meshopt cannot move a position where two surfaces meet, so such cards would get no coarser level.
+/// Only one side is simplified, and the other side made from the result: both stay the same surface.
+/// `positions` is the position remap.
+fn simplify_one_side(
+    indices: &[u32],
+    positions: &[u32],
+    vertex_locks: &[bool],
+    simplify: impl Fn(&[u32]) -> Option<(Vec<u32>, f32)>,
+) -> Option<(Vec<u32>, f32)> {
+    let sides = split_sides(indices, positions, vertex_locks);
+    let (mut simplified, error) = simplify(&sides.fronts)?;
+    for i in (0..simplified.len()).step_by(3) {
+        let [a, b, c] = [simplified[i], simplified[i + 1], simplified[i + 2]];
+        if sides.single.contains(&smallest_first([a, b, c])) {
+            continue;
+        }
+        let behind = [b, a, c].map(|vertex| sides.back_of.get(&vertex).copied());
+        if let [Some(a), Some(b), Some(c)] = behind {
+            simplified.extend([a, b, c]);
+        }
+    }
+    Some((simplified, error))
+}
+
+/// The two sides of the faces of an index buffer, see [`split_sides`].
+struct Sides {
+    /// The triangles to simplify.
+    fronts: Vec<u32>,
+    /// The faces of two-sided cards in `fronts` without a back, each from its smallest vertex on.
+    single: HashSet<[u32; 3]>,
+    /// For every vertex of a front with a back, the vertex behind it.
+    back_of: HashMap<u32, u32>,
+}
+
+/// The corners of a triangle from its smallest one on: the same for every corner it starts with, and
+/// another for the triangle turned over.
+fn smallest_first([a, b, c]: [u32; 3]) -> [u32; 3] {
+    [a, b, c].min([b, c, a]).min([c, a, b])
+}
+
+/// For every triangle, the one at the same positions that faces the other way, one to one.
+fn opposite_faces(indices: &[u32], positions: &[u32]) -> Vec<Option<usize>> {
+    let triangles = indices.as_chunks::<3>().0;
+    let mut opposite = vec![None; triangles.len()];
+    let mut unpaired = HashMap::<[u32; 3], SmallVec<[usize; 1]>>::default();
+    for (t, triangle) in triangles.iter().enumerate() {
+        let [a, b, c] = triangle.map(|v| positions[v as usize]);
+        // A degenerate triangle has no side.
+        if a == b || b == c || c == a {
+            continue;
+        }
+        match unpaired
+            .get_mut(&smallest_first([b, a, c]))
+            .and_then(SmallVec::pop)
+        {
+            Some(u) => {
+                opposite[t] = Some(u);
+                opposite[u] = Some(t);
+            }
+            None => unpaired
+                .entry(smallest_first([a, b, c]))
+                .or_default()
+                .push(t),
+        }
+    }
+    opposite
+}
+
+/// Takes one face of each pair of [`opposite_faces`] as the front, the same side all over a connected
+/// surface.
+///
+/// A card (triangles connected through positions) keeps both sides as they are when a face that can
+/// still change has no back, or a front vertex has two different vertices behind it.
+fn split_sides(indices: &[u32], positions: &[u32], vertex_locks: &[bool]) -> Sides {
+    let triangles = indices.as_chunks::<3>().0;
+    let corners = |t: usize| triangles[t].map(|v| positions[v as usize]);
+    let edges = |[a, b, c]: [u32; 3]| [(a, b), (b, c), (c, a)];
+    let opposite = opposite_faces(indices, positions);
+
+    // A front's neighbour on its own side runs along their edge the other way. So does the front's own
+    // back, which is taken by then.
+    let mut along = HashMap::<(u32, u32), SmallVec<[usize; 2]>>::default();
+    for t in (0..triangles.len()).filter(|&t| opposite[t].is_some()) {
+        for edge in edges(corners(t)) {
+            along.entry(edge).or_default().push(t);
+        }
+    }
+    let mut is_front = vec![None; triangles.len()];
+    let mut stack = Vec::new();
+    for seed in 0..triangles.len() {
+        stack.push(seed);
+        while let Some(t) = stack.pop() {
+            let Some(back) = opposite[t] else {
+                continue;
+            };
+            if is_front[t].is_some() {
+                continue;
+            }
+            is_front[t] = Some(true);
+            is_front[back] = Some(false);
+            for (a, b) in edges(corners(t)) {
+                stack.extend(along.get(&(b, a)).into_iter().flatten());
+            }
+        }
+    }
+
+    let cards = connected_pieces(triangles.len(), positions.len(), |t, visit| {
+        corners(t).into_iter().for_each(visit);
+    });
+    let mut keep = vec![true; triangles.len()];
+    let mut single = HashSet::<[u32; 3]>::default();
+    let mut back_of = HashMap::<u32, u32>::default();
+    'cards: for card in &cards {
+        let mut behind = SmallVec::<[(u32, u32); 24]>::new();
+        for &t in card {
+            let Some(back) = opposite[t] else {
+                // Locked corners (shared with another group) keep it as it is.
+                let [a, b, c] = corners(t);
+                let free = triangles[t].iter().any(|&v| !vertex_locks[v as usize]);
+                if free && a != b && b != c && c != a {
+                    continue 'cards;
+                }
+                continue;
+            };
+            if is_front[t] == Some(true) {
+                for vertex in triangles[t] {
+                    let at = positions[vertex as usize];
+                    let twin = triangles[back]
+                        .into_iter()
+                        .find(|&v| positions[v as usize] == at);
+                    behind.extend(twin.map(|twin| (vertex, twin)));
+                }
+            }
+        }
+        behind.sort_unstable();
+        behind.dedup();
+        if behind.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            continue;
+        }
+        back_of.extend(behind);
+        for &t in card {
+            match opposite[t] {
+                None => drop(single.insert(smallest_first(triangles[t]))),
+                Some(_) => keep[t] = is_front[t] == Some(true),
+            }
+        }
+    }
+
+    let fronts = triangles
+        .iter()
+        .zip(keep)
+        .filter(|&(_, keep)| keep)
+        .flat_map(|(&triangle, _)| triangle)
+        .collect();
+    Sides {
+        fronts,
+        single,
+        back_of,
+    }
 }
 
 /// What [`grow_cards`] does to a simplified group.
@@ -2893,13 +3076,94 @@ mod tests {
                         built.vertex_normals
                             [meshlet.start_vertex_attribute_id as usize + vertex as usize],
                     ));
+                    // Simplified faces tilt against their normals, up to about a right angle. A
+                    // normal of the other side would point straight away.
                     assert!(
-                        normal.dot(face.normalize()) > 0.3,
+                        normal.dot(face.normalize()) > -0.5,
                         "normal {normal} on a face towards {}",
                         face.normalize()
                     );
                 }
             }
+        }
+    }
+
+    /// The triangles of the cut at error `t`, each in one rotation, and the same turned over;
+    /// both sorted. Equal where every face has its back.
+    fn faces_and_backs(mesh: &MeshletMesh, t: f32) -> [Vec<[[i32; 3]; 3]>; 2] {
+        let parent = parent_errors(mesh);
+        let turn = |[a, b, c]: [[i32; 3]; 3]| [a, b, c].min([b, c, a]).min([c, a, b]);
+        let mut faces = [Vec::new(), Vec::new()];
+        for (m, triangles) in triangles_by_meshlet(mesh).iter().enumerate() {
+            if mesh.meshlet_cull_data[m].aabb.error <= t && parent[m] > t {
+                for triangle in triangles {
+                    let [a, b, c] = triangle.map(|p| p.to_array());
+                    faces[0].push(turn([a, b, c]));
+                    faces[1].push(turn([b, a, c]));
+                }
+            }
+        }
+        faces.iter_mut().for_each(|f| f.sort_unstable());
+        faces
+    }
+
+    /// Bakes `mesh` alone and with backs: the backs must not keep it from getting coarser, and every
+    /// level keeps the area and has a back behind every face.
+    fn check_two_sided(mesh: &Mesh) {
+        let single = cut_areas(&build_cards(mesh));
+        let built = build_cards(&with_backs(mesh));
+        let cuts = cut_areas(&built);
+        assert_eq!(cuts[0].2, 2 * single[0].2, "the finest cut is the input");
+        let (coarsest, single) = (cuts.last().unwrap().2, single.last().unwrap().2);
+        assert!(
+            coarsest * 4 <= 2 * single * 5,
+            "{coarsest} triangles with backs, {single} without"
+        );
+        let errors = built.lod_errors_for_test();
+        for &(error, area, triangles) in &cuts {
+            assert!(
+                (area / cuts[0].1 - 1.0).abs() < 0.05,
+                "{triangles} triangles at error {error} cover {:.3} of the area",
+                area / cuts[0].1
+            );
+        }
+        // Looking at every error is slow: every fiftieth and the last.
+        for &error in errors.iter().step_by(50).chain(errors.last()) {
+            let [faces, backs] = faces_and_backs(&built, error);
+            assert!(faces == backs, "a face without a back at error {error}");
+        }
+    }
+
+    #[test]
+    fn two_sided_cards_get_as_coarse_as_single_sided_ones() {
+        check_two_sided(&leaf_crown(1500, |card| 6 + card * 7 % 5));
+        check_two_sided(&leaf_crown(200, |_| 61));
+        check_two_sided(&card_crown(8000));
+        check_two_sided(&card_field());
+    }
+
+    #[test]
+    fn a_two_sided_sheet_larger_than_a_group_simplifies() {
+        check_two_sided(&grid());
+    }
+
+    #[test]
+    fn two_sided_and_single_sided_cards_simplify_in_one_mesh() {
+        let mut mesh = with_backs(&leaf_crown(750, |_| 8));
+        mesh.merge(&moved(&card_crown(4000), 1.0, Vec3::X * 3.0))
+            .unwrap();
+        let cuts = cut_areas(&build_cards(&mesh));
+        assert!(
+            cuts.last().unwrap().2 * 100 < cuts[0].2,
+            "{:?}",
+            cuts.last()
+        );
+        for (error, area, triangles) in &cuts {
+            assert!(
+                (area / cuts[0].1 - 1.0).abs() < 0.05,
+                "{triangles} triangles at error {error} cover {:.3} of the area",
+                area / cuts[0].1
+            );
         }
     }
 
@@ -2941,6 +3205,14 @@ mod tests {
             assert!(
                 baked_bytes(&build_cards(&mesh)) == first,
                 "bake {again} differs from the first"
+            );
+        }
+        let mesh = with_backs(&mesh);
+        let first = baked_bytes(&build_cards(&mesh));
+        for again in 1..4 {
+            assert!(
+                baked_bytes(&build_cards(&mesh)) == first,
+                "bake {again} with backs differs from the first"
             );
         }
     }
