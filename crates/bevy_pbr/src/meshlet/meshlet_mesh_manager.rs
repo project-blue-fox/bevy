@@ -8,7 +8,7 @@ use bevy_ecs::{
     system::{Commands, Res, ResMut},
 };
 use bevy_math::Vec2;
-use bevy_platform::collections::HashMap;
+use bevy_platform::{collections::HashMap, sync::Mutex};
 use bevy_render::{
     render_resource::BufferAddress,
     renderer::{RenderDevice, RenderQueue},
@@ -27,9 +27,44 @@ pub struct MeshletMeshManager {
     pub meshlet_cull_data: PersistentGpuBuffer<Arc<[MeshletCullData]>>,
     meshlet_mesh_slices:
         HashMap<AssetId<MeshletMesh>, ([Range<BufferAddress>; 7], MeshletAabb, u32)>,
+    uploaded_bounds: UploadedMeshletBounds,
 }
 
-pub fn init_meshlet_mesh_manager(mut commands: Commands, render_device: Res<RenderDevice>) {
+/// The boxes of the uploaded meshes, whose assets left the main world. Shared by both worlds: the
+/// main world reports the boxes of shadow casters (`shadow_changes.rs`).
+#[derive(Resource, Clone, Default)]
+pub(crate) struct UploadedMeshletBounds(Arc<Mutex<HashMap<AssetId<MeshletMesh>, MeshletAabb>>>);
+
+impl UploadedMeshletBounds {
+    /// Takes a mesh out of the main world for its upload, and keeps its box.
+    pub(crate) fn take_mesh(
+        &self,
+        asset_id: AssetId<MeshletMesh>,
+        assets: &mut Assets<MeshletMesh>,
+    ) -> Option<MeshletMesh> {
+        let mesh = assets.remove_untracked(asset_id)?;
+        self.0.lock().unwrap().insert(asset_id, mesh.aabb);
+        Some(mesh)
+    }
+
+    /// The box of a mesh, uploaded or not, or `None` while it is loading.
+    pub(crate) fn get(
+        &self,
+        asset_id: AssetId<MeshletMesh>,
+        assets: &Assets<MeshletMesh>,
+    ) -> Option<MeshletAabb> {
+        match assets.get(asset_id) {
+            Some(mesh) => Some(mesh.aabb),
+            None => self.0.lock().unwrap().get(&asset_id).copied(),
+        }
+    }
+}
+
+pub fn init_meshlet_mesh_manager(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    uploaded_bounds: Res<UploadedMeshletBounds>,
+) {
     commands.insert_resource(MeshletMeshManager {
         vertex_positions: PersistentGpuBuffer::new("meshlet_vertex_positions", &render_device),
         vertex_normals: PersistentGpuBuffer::new("meshlet_vertex_normals", &render_device),
@@ -39,6 +74,7 @@ pub fn init_meshlet_mesh_manager(mut commands: Commands, render_device: Res<Rend
         meshlets: PersistentGpuBuffer::new("meshlets", &render_device),
         meshlet_cull_data: PersistentGpuBuffer::new("meshlet_cull_data", &render_device),
         meshlet_mesh_slices: HashMap::default(),
+        uploaded_bounds: uploaded_bounds.clone(),
     });
 }
 
@@ -50,7 +86,7 @@ impl MeshletMeshManager {
         assets: &mut Assets<MeshletMesh>,
     ) -> (u32, MeshletAabb, u32) {
         let queue_meshlet_mesh = |asset_id: &AssetId<MeshletMesh>| {
-            let meshlet_mesh = assets.remove_untracked(*asset_id).expect(
+            let meshlet_mesh = self.uploaded_bounds.take_mesh(*asset_id, assets).expect(
                 "MeshletMesh asset was already unloaded but is not registered with MeshletMeshManager",
             );
 
@@ -112,6 +148,7 @@ impl MeshletMeshManager {
     }
 
     pub fn remove(&mut self, asset_id: &AssetId<MeshletMesh>) {
+        self.uploaded_bounds.0.lock().unwrap().remove(asset_id);
         if let Some((
             [vertex_positions_slice, vertex_normals_slice, vertex_uvs_slice, indices_slice, bvh_node_slice, meshlets_slice, meshlet_cull_data_slice],
             _,

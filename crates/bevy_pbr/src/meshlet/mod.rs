@@ -78,7 +78,10 @@ use self::{
     visibility_buffer_raster_node::meshlet_visibility_buffer_raster,
 };
 use crate::render::{per_view_shadow_pass, EARLY_SHADOW_PASS};
-use crate::{meshlet::meshlet_mesh_manager::init_meshlet_mesh_manager, PreviousGlobalTransform};
+use crate::{
+    meshlet::meshlet_mesh_manager::{init_meshlet_mesh_manager, UploadedMeshletBounds},
+    PreviousGlobalTransform,
+};
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, AssetApp, AssetId, Handle};
 use bevy_camera::{
@@ -205,10 +208,12 @@ impl Plugin for MeshletPlugin {
 
         let capacity_report = MeshletCapacityReport::default();
         let assembly_bounds = MeshletAssemblyBounds::default();
+        let uploaded_bounds = UploadedMeshletBounds::default();
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
             .insert_resource(capacity_report.clone())
             .insert_resource(assembly_bounds.clone())
+            .insert_resource(uploaded_bounds.clone())
             .init_resource::<MeshletLodError>()
             .init_resource::<MeshletGpuInstanceBudget>()
             .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
@@ -248,6 +253,7 @@ impl Plugin for MeshletPlugin {
             .insert_resource(AssemblyManager::new(assembly_producer))
             .insert_resource(producers)
             .insert_resource(assembly_bounds)
+            .insert_resource(uploaded_bounds)
             .init_resource::<MeshletGpuInstanceBudget>()
             .init_resource::<MeshletRasterBins>()
             .init_resource::<MeshletLodError>()
