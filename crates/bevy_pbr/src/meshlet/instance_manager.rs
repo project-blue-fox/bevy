@@ -182,6 +182,8 @@ struct SlotState {
     material: Option<UntypedAssetId>,
     /// The world box while the instance casts a meshlet shadow.
     caster_box: Option<WorldBox>,
+    /// How often the material changed the shape of its shadow in place ([`ShadowCutoutChanges`]).
+    cutout_changes: u32,
 }
 
 impl SlotState {
@@ -194,6 +196,7 @@ impl SlotState {
         flags: 0,
         material: None,
         caster_box: None,
+        cutout_changes: 0,
     };
 }
 
@@ -233,6 +236,8 @@ pub(crate) struct DrawnTemplate {
     /// Where a masked material's bindings are, 0 for an opaque one: with other bindings the mask, and
     /// so the shadow, can be another one.
     mask_binding_slot: u32,
+    /// Counts the changes of its cutoff or alpha texture in place, with the same bindings.
+    cutout_changes: u32,
     flags: u32,
 }
 
@@ -353,6 +358,7 @@ impl InstanceManager {
             flags: flags.bits(),
             material: state.material,
             caster_box,
+            cutout_changes: state.cutout_changes,
         };
         self.instances[index].0 = entity;
         self.extracted_slots.push(slot);
@@ -397,6 +403,7 @@ impl InstanceManager {
             material_id: material.id?,
             raster_bin,
             mask_binding_slot: if raster_bin == 0 { 0 } else { binding_slot },
+            cutout_changes: state.cutout_changes,
             flags: self.instance_uniforms.get(slot).flags,
         })
     }
@@ -678,6 +685,13 @@ impl InstanceManager {
         let index = slot as usize;
         if self.slots.entity(slot).is_none() {
             return;
+        }
+        let state = &mut self.slot_states[index];
+        if state
+            .material
+            .is_some_and(|material| cutout_changes.contains(&material))
+        {
+            state.cutout_changes = state.cutout_changes.wrapping_add(1);
         }
         let state = &self.slot_states[index];
         let mut layers = if state.hidden {
@@ -1278,7 +1292,7 @@ mod tests {
                 last_change_tick: Default::default(),
             },
         );
-        let mut drawn = |bin: Option<u32>, slot: u32| {
+        let mut drawn = |bin: Option<u32>, slot: u32, prepared_again: &[UntypedAssetId]| {
             manager.track_materials(&materials);
             manager.get_material_id(material);
             manager.finish_extraction(true);
@@ -1294,16 +1308,27 @@ mod tests {
                     slot: bevy_render::material_bind_groups::MaterialBindGroupSlot(slot),
                 },
             );
-            manager.refresh_materials(&bins, &bindings);
+            manager.refresh_materials(&bins, &bindings, &prepared_again.iter().copied().collect());
             manager.template(entity(0)).expect("a loaded template")
         };
-        assert_eq!(drawn(None, 1), drawn(None, 2), "opaque: the same shape");
-        assert_eq!(drawn(Some(1), 1), drawn(Some(1), 1));
+        assert_eq!(
+            drawn(None, 1, &[]),
+            drawn(None, 2, &[]),
+            "opaque: the same shape"
+        );
+        assert_eq!(drawn(Some(1), 1, &[]), drawn(Some(1), 1, &[]));
         assert_ne!(
-            drawn(Some(1), 1),
-            drawn(Some(1), 2),
+            drawn(Some(1), 1, &[]),
+            drawn(Some(1), 2, &[]),
             "its mask may be another one: shadows of its parts are redrawn"
         );
+        // Another cutoff or alpha texture in place: the bin and the bind group slot stay.
+        assert_ne!(
+            drawn(Some(1), 2, &[]),
+            drawn(Some(1), 2, &[material]),
+            "prepared again"
+        );
+        assert_eq!(drawn(Some(1), 2, &[]), drawn(Some(1), 2, &[]));
     }
 
     #[test]
