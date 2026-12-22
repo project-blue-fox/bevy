@@ -38,12 +38,12 @@ fn linear_workgroup(workgroup_id: vec3<u32>, num_workgroups: vec3<u32>) -> u32 {
 fn lod_error_is_imperceptible(lod_sphere: vec4<f32>, simplification_error: f32, instance_id: u32, max_error_pixels: f32) -> bool {
     let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
     let world_scale = max(length(world_from_local[0]), max(length(world_from_local[1]), length(world_from_local[2])));
+    let world_error = simplification_error * world_scale;
     let camera_pos = view.world_position;
 
     let projection = view.clip_from_view;
     if projection[3][3] == 1.0 {
         // Orthographic
-        let world_error = simplification_error * world_scale;
         let proj = projection[1][1];
         let height = 2.0 / proj;
         let norm_error = world_error / height;
@@ -55,7 +55,7 @@ fn lod_error_is_imperceptible(lod_sphere: vec4<f32>, simplification_error: f32, 
         let world_sphere_radius = lod_sphere.w * world_scale;
         let d_pos = world_sphere_center - camera_pos;
         let d = sqrt(dot(d_pos, d_pos)) - world_sphere_radius;
-        let norm_error = simplification_error / max(d, near) * projection[1][1] * 0.5;
+        let norm_error = world_error / max(d, near) * projection[1][1] * 0.5;
         return norm_error * view.main_pass_viewport.w < max_error_pixels;
     }
 }
