@@ -1285,6 +1285,7 @@ mod tests {
     /// `cargo test --release -p bevy_pbr --lib --features meshlet,meshlet_processor instance_timings -- --ignored --nocapture`
     #[test]
     #[ignore = "a timing, not a check"]
+    #[expect(clippy::print_stdout, reason = "its numbers are read")]
     fn instance_timings() {
         use std::time::Instant;
         const FRAMES: usize = 201;
@@ -1355,7 +1356,7 @@ mod tests {
     /// Uploads the bits as the GPU gets them: into `gpu`, a buffer of `capacity` words.
     fn upload(bits: &mut InstanceVisibilityBits, gpu: &mut Vec<u32>) {
         let values = bits.words.values().to_vec();
-        let capacity = (!gpu.is_empty()).then(|| gpu.len() as u32);
+        let capacity = (!gpu.is_empty()).then_some(gpu.len() as u32);
         match plan_upload(values.len() as u32, capacity, bits.words.dirty_mut()) {
             UploadPlan::Nothing => {}
             UploadPlan::Grow { capacity } => {
