@@ -1,8 +1,9 @@
 //! Rasterizes the clusters chosen by `virtual_shadow_cull.wesl` into the physical pages of a virtual
 //! shadow map: in each cluster's clipmap level, every texel looks up its page and writes its depth with
-//! `textureAtomicMax` only where the page's static casters are rendered this frame. Meshlet casters are
-//! static: with static separation they also write the static layer of pages under dynamic casters
-//! (`ENTRY_STATIC_VALID`), which then render only their dynamic casters over that depth.
+//! `textureAtomicMax` only where the page's static casters are rendered this frame
+//! (`virtual_shadow_pages.wesl`). Meshlet casters are static: with static separation they also write the
+//! static layer of pages under dynamic casters (`ENTRY_STATIC_VALID`), which then render only their
+//! dynamic casters over that depth. Masked clusters have their own rasters (`virtual_shadow_bins.wesl`).
 //!
 //! A hardware-rasterized cluster is clipped to the pages it has to cover (`raster_rects`, from the cull)
 //! with clip distances where the device has them (`VSM_CLIP_DISTANCES`, vertex stage only: a fragment
@@ -16,66 +17,26 @@ import package::meshlet::bindings::{
     meshlet_instance_uniforms,
     meshlet_raster_clusters,
     meshlet_software_raster_cluster_count,
-    meshlet_visibility_buffer,
     get_meshlet_vertex_count,
     get_meshlet_triangle_count,
     get_meshlet_vertex_id,
     get_meshlet_vertex_position,
 };
 import package::render::mesh_functions::mesh_position_local_to_world;
-import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_STATIC_RENDER, ENTRY_STATIC_VALID, VirtualShadowUniform,
-    page_slot, entry_index, pool_page_origin, FLAG_COUNT_FRAGMENTS,
+import package::meshlet::virtual_shadow_pages::{
+    LEVEL_SHIFT, INSTANCE_MASK, vsm, write_depth, write_fragment_depth,
 };
+import package::virtual_shadows::types::PAGE_SIZE;
 import bevy_render::maths::affine3_to_square;
 
 @if(VSM_CLIP_DISTANCES)
 enable clip_distances;
 
-const LEVEL_SHIFT: u32 = 28u;
-const INSTANCE_MASK: u32 = 0x0FFFFFFFu;
-
-@group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
-@group(1) @binding(1) var<storage, read> page_table: array<u32>;
 /// The pages each hardware-rasterized cluster covers (`pack_rect` in `virtual_shadow_cull.wesl`), by
 /// its draw instance.
 @group(1) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
-/// The virtual shadow map's raster counters: with `FLAG_COUNT_FRAGMENTS`, words 10 and 11 count the
-/// hardware raster's fragments that wrote a page and those whose page was not to be rendered.
-@group(1) @binding(3) var<storage, read_write> raster_stats: array<atomic<u32>, 12>;
 
 var<immediate> rightmost_slot: u32;
-
-/// The physical texel (combined layer) of virtual texel `texel` of `level` in `xy`, and whether its
-/// page keeps a static layer in `z` (1 or 0); `x` is `u32::MAX` when its page's static casters are not
-/// rendered this frame.
-fn physical_texel(level: u32, texel: vec2<u32>) -> vec3<u32> {
-    let n = vsm.pages_per_side;
-    let page = vsm.levels[level].origin_page + vec2<i32>(texel / PAGE_SIZE);
-    let entry = page_table[entry_index(level, page_slot(page, n), n)];
-    if (entry & ENTRY_STATIC_RENDER) == 0u {
-        return vec3(0xFFFFFFFFu);
-    }
-    return vec3(
-        pool_page_origin(entry & ENTRY_PHYS_MASK, vsm.pool_columns) + texel % PAGE_SIZE,
-        select(0u, 1u, (entry & ENTRY_STATIC_VALID) != 0u),
-    );
-}
-
-/// Whether the texel's page was rendered (and written).
-fn write_depth(level: u32, texel: vec2<u32>, depth: f32) -> bool {
-    let physical = physical_texel(level, texel);
-    if physical.x == 0xFFFFFFFFu { return false; }
-    let bits = bitcast<u32>(clamp(depth, 0.0, 1.0));
-    textureAtomicMax(meshlet_visibility_buffer, physical.xy, bits);
-    if physical.z != 0u {
-        // A named coordinate: naga's MSL output of an atomic's coordinate expression lost its
-        // parentheses.
-        let static_texel = physical.xy + vec2(0u, vsm.static_row_offset);
-        textureAtomicMax(meshlet_visibility_buffer, static_texel, bits);
-    }
-    return true;
-}
 
 var<workgroup> viewport_vertices: array<vec3f, 256>;
 
@@ -213,10 +174,7 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
 
 @fragment
 fn fragment(in: FragmentInput) {
-    let written = write_depth(in.level, vec2<u32>(in.position.xy), in.depth);
-    if (vsm.flags & FLAG_COUNT_FRAGMENTS) != 0u {
-        atomicAdd(&raster_stats[select(11u, 10u, written)], 1u);
-    }
+    write_fragment_depth(in.level, in.position.xy, in.depth);
 }
 
 fn edge_function(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {

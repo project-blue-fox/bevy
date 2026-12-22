@@ -106,6 +106,13 @@ impl ResourceManager {
             .map_or(0, |b| (b.size() / (2 * size_of::<u32>()) as u64) as u32)
     }
 
+    /// The masked cluster staging queue, or its one-slot stand-in while there is none.
+    pub(crate) fn masked_staging(&self) -> &Buffer {
+        self.masked_staging
+            .as_ref()
+            .unwrap_or(&self.masked_staging_dummy)
+    }
+
     /// Slots of the second-pass instance candidate queue.
     pub(crate) fn second_pass_candidate_slots(&self) -> u32 {
         self.second_pass_candidates
@@ -129,7 +136,8 @@ impl ResourceManager {
             visibility_buffer_raster_cluster_prev_counts: render_device.create_buffer(
                 &BufferDescriptor {
                     label: Some("meshlet_visibility_buffer_raster_cluster_prev_counts"),
-                    size: size_of::<u32>() as u64 * 2,
+                    // Software and hardware clusters, and the slots asked for (`fill_counts.wesl`).
+                    size: size_of::<u32>() as u64 * 3,
                     usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 },
@@ -759,11 +767,9 @@ pub struct MeshletViewBindGroups {
 /// In which shadow views an instance casts (`InstanceManager::instances`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadowCasting {
-    /// Every shadow view.
+    /// Every shadow view: the per-view chain's (directional cascades, point and spot lights) and the
+    /// virtual shadow map's batched chain. Masked instances draw through their raster bins in both.
     All,
-    /// The shadow views of the per-view chain (directional cascades, point and spot lights), not the
-    /// virtual shadow map's batched chain, which has no masked raster bins yet: masked instances.
-    NotVirtual,
     /// No shadow view (`NotShadowCaster`, free slots, hidden instances).
     None,
 }
@@ -772,10 +778,9 @@ pub enum ShadowCasting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstanceView {
     Camera,
-    /// A shadow view of the per-view chain (cascade, point or spot light).
+    /// A shadow view of the per-view chain (cascade, point or spot light), or a virtual shadow map's
+    /// batched chain (`virtual_shadow.rs`).
     Shadow,
-    /// A virtual shadow map's batched chain (`virtual_shadow.rs`).
-    VirtualShadow,
 }
 
 impl InstanceView {
@@ -784,7 +789,6 @@ impl InstanceView {
         match self {
             InstanceView::Camera => true,
             InstanceView::Shadow => casting != ShadowCasting::None,
-            InstanceView::VirtualShadow => casting == ShadowCasting::All,
         }
     }
 }
@@ -1289,10 +1293,7 @@ pub fn prepare_meshlet_view_bind_groups(
     };
 
     // Bound to the cluster culls; views without masked bins never write it.
-    let masked_staging = resource_manager
-        .masked_staging
-        .as_ref()
-        .unwrap_or(&resource_manager.masked_staging_dummy);
+    let masked_staging = resource_manager.masked_staging();
 
     // TODO: Some of these bind groups can be reused across multiple views
     for (view_entity, view_resources) in &views {

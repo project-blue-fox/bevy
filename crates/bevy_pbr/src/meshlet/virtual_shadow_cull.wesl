@@ -8,7 +8,7 @@
 
 import package::meshlet::bindings::{
     BvhNode, MeshletCullData, MeshletAabb, MeshletAabbErrorOffset, InstancedOffset, get_aabb,
-    get_aabb_error, get_aabb_child_offset,
+    get_aabb_error, get_aabb_child_offset, MeshletRasterBins, MASKED_SOFTWARE_RASTER_BIT,
 };
 import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
@@ -45,11 +45,12 @@ struct CullState {
     // Statistics, read back with the page statistics.
     instance_entries: atomic<u32>,        // [80] (instance, level) pairs that enter the BVH
     bvh_nodes: atomic<u32>,               // [84] BVH children kept
-    clusters: atomic<u32>,                // [88] clusters rasterized
+    clusters: atomic<u32>,                // [88] clusters rasterized, masked ones included
     lod_threshold_texels: f32,            // [92] the threshold these numbers were made with
     // Since the last readback, which a frame's own counters would miss; the CPU clears both.
     window_dropped: atomic<u32>,          // [96] clusters and nodes dropped
     window_needed: atomic<u32>,           // [100] most cluster slots one frame needed
+    masked_software: u32,                 // [104] masked clusters in the software raster (`virtual_shadow_bins.wesl`)
 }
 
 struct Constants {
@@ -82,6 +83,12 @@ var<immediate> constants: Constants;
 /// draw has to cover (`pack_rect`), for the raster's clip distances. Clusters past its length are drawn
 /// unclipped.
 @group(0) @binding(15) var<storage, read_write> raster_rects: array<vec2<u32>>;
+
+// `cull_clusters` only: the raster bin of each instance (0: opaque), the map's bins and the masked clusters
+// waiting for their bin (`virtual_shadow_bins.wesl`).
+@group(1) @binding(0) var<storage, read> instance_raster_bins: array<u32>;
+@group(1) @binding(1) var<storage, read_write> masked_bins: MeshletRasterBins;
+@group(1) @binding(2) var<storage, read_write> masked_staging: array<InstancedOffset>;
 
 /// Resets the counters and the indirect arguments.
 @compute
@@ -116,6 +123,7 @@ fn cull_begin() {
         atomicStore(&state.window_needed, 0u);
     }
     state.lod_threshold_texels = constants.lod_threshold_texels;
+    state.masked_software = 0u;
 }
 
 /// Whether the static casters of any page of `level_index` in the region-relative page rectangle
@@ -503,6 +511,11 @@ fn cull_clusters(
     // Small clusters go to the software rasterizer, large ones to the hardware one.
     let bounds = light_bounds(aabb, transform);
     let texels = (bounds.zw - bounds.xy) / vsm.levels[level].texel_size;
+    let raster_bin = instance_raster_bins[instance_id];
+    if raster_bin != 0u {
+        queue_masked_cluster(raster_bin, entry, all(texels <= vec2(64.0)));
+        return;
+    }
     var slot: u32;
     if all(texels <= vec2(64.0)) {
         slot = atomicAdd(&sw_count, 1u);
@@ -536,6 +549,25 @@ fn cull_clusters(
     }
     raster_clusters[slot] = entry;
     atomicAdd(&state.clusters, 1u);
+}
+
+/// Queues a cluster of a masked material for its bin's software or hardware raster. The clipmap level has
+/// the top bits of `instance_id`, so the flag goes into `offset` (meshlet indices stay far below 2^31).
+/// The hardware raster draws it over its whole footprint (no `raster_rects`): the fragments of pages that
+/// are not rendered write nothing.
+fn queue_masked_cluster(bin: u32, entry: InstancedOffset, software: bool) {
+    let slot = atomicAdd(&masked_bins.staging_count, 1u);
+    if slot >= arrayLength(&masked_staging) {
+        atomicAdd(&state.dropped, 1u);
+        return;
+    }
+    let flag = select(0u, MASKED_SOFTWARE_RASTER_BIT, software);
+    masked_staging[slot] = InstancedOffset(entry.instance_id, entry.offset | flag);
+    if software {
+        atomicAdd(&masked_bins.bins[bin].software_count, 1u);
+    } else {
+        atomicAdd(&masked_bins.bins[bin].count, 1u);
+    }
 }
 
 /// The software raster's dispatch: one workgroup per cluster, in two dimensions past the limit.

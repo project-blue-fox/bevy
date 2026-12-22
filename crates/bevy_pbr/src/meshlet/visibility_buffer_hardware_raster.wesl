@@ -3,7 +3,8 @@
 //! With `MESHLET_MASKED_RASTER` the vertex shader draws one masked raster bin (its range of
 //! `meshlet_raster_clusters`, see `raster_bins.wesl`) and passes UV0 on; the bin's fragment shader
 //! is the material's mask shader (`Material::meshlet_mesh_mask_shader`), which tests the alpha
-//! before it writes the visibility buffer.
+//! before it writes the visibility buffer. With `MESHLET_VIRTUAL_SHADOW_RASTER` too, the bin's clusters
+//! are those of a virtual shadow map, each drawn in the clipmap level it carries.
 
 import package::{
     meshlet::{
@@ -26,6 +27,8 @@ import package::{
 };
 @if(MESHLET_MASKED_RASTER)
 import package::meshlet::bindings::{meshlet_raster_bins, get_meshlet_vertex_uv};
+@if(MESHLET_VIRTUAL_SHADOW_RASTER)
+import package::meshlet::virtual_shadow_pages::{LEVEL_SHIFT, INSTANCE_MASK, vsm};
 import bevy_render::maths::affine3_to_square;
 
 @if(MESHLET_MASKED_RASTER)
@@ -45,7 +48,7 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     let rightmost_slot = meshlet_raster_cluster_rightmost_slot;
     @if(!MESHLET_MASKED_RASTER)
     let cluster_in_draw = meshlet_previous_raster_counts[1] + instance_index;
-    // Clusters past the buffer's capacity were not written (`queue_write_fits`).
+    // Never past the buffer's capacity (`raster_slot_left` in the cluster cull); kept as a guard.
     if cluster_in_draw > rightmost_slot { return dummy_vertex(); }
     let cluster_id = rightmost_slot - cluster_in_draw;
     let instanced_offset = meshlet_raster_clusters[cluster_id];
@@ -56,11 +59,23 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     let index_id = vertex_index;
     let vertex_id = get_meshlet_vertex_id(meshlet.start_index_id + index_id);
 
-    let instance_uniform = meshlet_instance_uniforms[instanced_offset.instance_id];
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let instance_id = instanced_offset.instance_id & INSTANCE_MASK;
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
+    let instance_id = instanced_offset.instance_id;
+    let instance_uniform = meshlet_instance_uniforms[instance_id];
 
     let vertex_position = get_meshlet_vertex_position(&meshlet, vertex_id);
     let world_from_local = affine3_to_square(instance_uniform.world_from_local);
     let world_position = mesh_position_local_to_world(world_from_local, vec4(vertex_position, 1.0));
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let level = instanced_offset.instance_id >> LEVEL_SHIFT;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let level_position = vsm.levels[level].clip_from_world * vec4(world_position.xyz, 1.0);
+    // Orthographic; the depth goes beside the position (`VertexOutput::depth`).
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let clip_position = vec4(level_position.xy, 0.5, 1.0);
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
     let clip_position = view.clip_from_world * vec4(world_position.xyz, 1.0);
 
     let face_flags = instance_uniform.flags & (MESH_FLAGS_MESHLET_TWO_SIDED_BIT | MESH_FLAGS_MESHLET_CULL_FRONT_BIT);
@@ -73,6 +88,10 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     out.uv = get_meshlet_vertex_uv(&meshlet, vertex_id);
     @if(MESHLET_MASKED_RASTER)
     out.material_slot = instance_uniform.material_and_lightmap_bind_group_slot & 0xffffu;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    out.level = level;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    out.depth = level_position.z;
     return out;
 }
 
@@ -94,6 +113,10 @@ fn dummy_vertex() -> VertexOutput {
     out.uv = vec2(0.0);
     @if(MESHLET_MASKED_RASTER)
     out.material_slot = 0u;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    out.level = 0u;
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    out.depth = 0.0;
     return out;
 }
 

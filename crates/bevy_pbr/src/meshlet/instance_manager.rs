@@ -561,21 +561,23 @@ impl InstanceManager {
         } else {
             state.layers.clone()
         };
-        let mut casting = if state.not_shadow_caster {
+        let casting = if state.not_shadow_caster {
             ShadowCasting::None
         } else {
             ShadowCasting::All
         };
         let mut raster_bin = 0;
+        let mut masked = false;
         let mut material_id = 0;
         let mut binding_slot = 0;
         let mut flags = state.flags;
         if let Some(material) = state.material {
-            // Masked materials rasterize through their bin (`raster_bins.rs`), in the camera and
-            // the per-view shadow views; not yet in a virtual shadow map. One whose bin is not
-            // ready is not drawn at all (no render layer), rather than drawn without its mask.
+            // Masked materials rasterize through their bin (`raster_bins.rs`), in every view. One
+            // whose bin is not ready is not drawn at all (no render layer), rather than drawn
+            // without its mask.
             if let Some(bin) = raster_bins.material_bins.get(&material) {
-                raster_bin = masked_instance_state(*bin, &mut layers, &mut casting);
+                raster_bin = masked_instance_state(*bin, &mut layers);
+                masked = true;
             }
             if let Some(binding) = render_material_bindings.get(&material) {
                 binding_slot = u32::from(binding.slot);
@@ -586,6 +588,23 @@ impl InstanceManager {
                 flags |= face_flags.bits();
             }
             material_id = self.material_id_lookup.get(&material).copied().unwrap_or(0);
+        }
+
+        // The bin and the material decide the shape of a masked instance's shadow: virtual shadow map
+        // pages drawn while the bin was not ready (no shadow), before the material was prepared (an
+        // opaque shadow) or with its old binding are drawn again.
+        let old_bin = *self.instance_raster_bins.get(slot);
+        let old_binding_slot = self
+            .instance_uniforms
+            .get(slot)
+            .material_and_lightmap_bind_group_slot
+            & 0xffff;
+        if let Some(caster_box) = state.caster_box
+            && (raster_bin != old_bin
+                || masked
+                    && (self.instances[index].1 != layers || binding_slot != old_binding_slot))
+        {
+            self.shadow_box_changes.push(caster_box);
         }
 
         let effective = &mut self.instances[index];
@@ -613,18 +632,10 @@ impl InstanceManager {
     }
 }
 
-/// The raster bin of an instance whose material has a masked bin (`None` while it is not ready),
-/// and its visibility: a caster casts in the per-view shadow views (cascades, point and spot lights,
-/// through the bins' depth-only rasters) but not in a virtual shadow map, whose batched chain has no
-/// masked bins yet; no render layer while the bin is not ready.
-fn masked_instance_state(
-    bin: Option<u32>,
-    layers: &mut RenderLayers,
-    casting: &mut ShadowCasting,
-) -> u32 {
-    if *casting == ShadowCasting::All {
-        *casting = ShadowCasting::NotVirtual;
-    }
+/// The raster bin of an instance whose material has a masked bin (`None` while it is not ready); no
+/// render layer while the bin is not ready. It casts as an opaque instance does: the bins have rasters
+/// for the per-view shadow views and for the virtual shadow map's chain.
+fn masked_instance_state(bin: Option<u32>, layers: &mut RenderLayers) -> u32 {
     match bin {
         Some(bin) => bin,
         None => {
@@ -879,55 +890,65 @@ mod tests {
     }
 
     #[test]
-    fn a_masked_caster_draws_in_the_camera_and_the_per_view_shadow_views_but_not_the_vsm() {
+    fn a_masked_caster_draws_in_every_view_through_its_bin() {
         let mut layers = RenderLayers::default();
-        let mut casting = ShadowCasting::All;
-        assert_eq!(masked_instance_state(Some(2), &mut layers, &mut casting), 2);
-        assert_eq!(casting, ShadowCasting::NotVirtual);
-        assert!(visible(
-            &words(layers.clone(), casting, InstanceView::Camera),
-            0
-        ));
-        assert!(
-            visible(&words(layers.clone(), casting, InstanceView::Shadow), 0),
-            "cascades, point and spot lights draw it through its bin's depth-only rasters"
-        );
-        assert!(
-            !visible(&words(layers, casting, InstanceView::VirtualShadow), 0),
-            "the virtual shadow map's chain has no masked bins: it would draw it without its mask"
-        );
-    }
-
-    #[test]
-    fn a_masked_instance_that_casts_no_shadow_stays_out_of_every_shadow_view() {
-        let mut layers = RenderLayers::default();
-        let mut casting = ShadowCasting::None;
-        masked_instance_state(Some(1), &mut layers, &mut casting);
-        assert_eq!(casting, ShadowCasting::None);
-        assert!(!visible(&words(layers, casting, InstanceView::Shadow), 0));
-    }
-
-    #[test]
-    fn an_opaque_caster_draws_in_every_shadow_view() {
-        for view in [InstanceView::Shadow, InstanceView::VirtualShadow] {
-            assert!(visible(
-                &words(RenderLayers::default(), ShadowCasting::All, view),
-                0
-            ));
+        assert_eq!(masked_instance_state(Some(2), &mut layers), 2);
+        for view in [InstanceView::Camera, InstanceView::Shadow] {
+            assert!(visible(&words(layers.clone(), ShadowCasting::All, view), 0));
         }
+        assert!(
+            !visible(&words(layers, ShadowCasting::None, InstanceView::Shadow), 0),
+            "NotShadowCaster"
+        );
     }
 
     #[test]
     fn a_masked_instance_whose_bin_is_not_ready_is_not_drawn() {
         let mut layers = RenderLayers::default();
-        let mut casting = ShadowCasting::All;
-        assert_eq!(masked_instance_state(None, &mut layers, &mut casting), 0);
+        assert_eq!(masked_instance_state(None, &mut layers), 0);
         for view in [InstanceView::Camera, InstanceView::Shadow] {
             assert!(
-                !visible(&words(layers.clone(), casting, view), 0),
+                !visible(&words(layers.clone(), ShadowCasting::All, view), 0),
                 "drawn without its mask"
             );
         }
+    }
+
+    /// Pages of a virtual shadow map are cached: what was drawn before the mask was ready must not stay.
+    #[test]
+    fn a_bin_that_becomes_ready_redraws_the_shadow_pages_under_its_instances() {
+        let material = UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(3),
+        };
+        let mut manager = InstanceManager::new();
+        manager.set_instance(entity(0), instance(0.0, 0.0));
+        manager.set_instance(entity(1), instance(4.0, 4.0));
+        let mut materials = RenderMaterialInstances::default();
+        materials.instances.insert(
+            entity(0),
+            crate::RenderMaterialInstance {
+                asset_id: material,
+                last_change_tick: Default::default(),
+            },
+        );
+        let mut redrawn = |bin: Option<Option<u32>>| {
+            manager.track_materials(&materials);
+            manager.finish_extraction(true);
+            manager.shadow_box_changes.clear();
+            let mut bins = MeshletRasterBins::default();
+            if let Some(bin) = bin {
+                bins.material_bins.insert(material, bin);
+            }
+            manager.refresh_materials(&bins, &RenderMaterialBindings::default());
+            manager.shadow_box_changes.len()
+        };
+        assert_eq!(redrawn(None), 0, "not prepared: drawn as opaque");
+        assert_eq!(redrawn(Some(None)), 1, "hidden while its bin compiles");
+        assert_eq!(redrawn(Some(None)), 0);
+        assert_eq!(redrawn(Some(Some(1))), 1, "ready");
+        assert_eq!(redrawn(Some(Some(1))), 0, "still frames keep their pages");
+        assert_eq!(redrawn(Some(Some(2))), 1, "another bin");
     }
 
     fn entity(index: u32) -> MainEntity {

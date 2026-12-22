@@ -4,7 +4,11 @@
 use super::{
     instance_manager::{InstanceManager, InstanceVisibilityBits},
     meshlet_mesh_manager::MeshletMeshManager,
+    raster_bins::MeshletRasterBins,
     resource_manager::{InstanceView, ResourceManager},
+    virtual_shadow_bins::{
+        VirtualShadowBinInputs, VirtualShadowBinPipelines, VirtualShadowBinResources,
+    },
     MeshletLodError,
 };
 use crate::virtual_shadows::{ViewVirtualShadowMap, VirtualShadowMapState};
@@ -21,7 +25,7 @@ use bevy_render::{
 use bevy_utils::default;
 
 /// Byte offsets into `CullState` (`virtual_shadow_cull.wesl`).
-const STATE_SIZE: u64 = 104;
+const STATE_SIZE: u64 = 108;
 /// `window_dropped` and `window_needed` of the state: the numbers since the last readback.
 const STATS_WINDOW: u64 = 96;
 const BVH_COUNT: [u64; 2] = [0, 4];
@@ -33,7 +37,8 @@ const HW_DRAW: u64 = 64;
 #[derive(Resource)]
 pub(crate) struct MeshletVirtualShadowPipelines {
     cull_layout: BindGroupLayoutDescriptor,
-    raster_vsm_layout: BindGroupLayoutDescriptor,
+    /// The map's bindings of the rasters: group 1 of the opaque ones, group 2 of the masked bins'.
+    pub(crate) raster_vsm_layout: BindGroupLayoutDescriptor,
     raster_layout: BindGroupLayoutDescriptor,
     cull_begin: CachedComputePipelineId,
     cull_instances: CachedComputePipelineId,
@@ -42,6 +47,7 @@ pub(crate) struct MeshletVirtualShadowPipelines {
     prepare_raster: CachedComputePipelineId,
     software_raster: CachedComputePipelineId,
     hardware_raster: CachedRenderPipelineId,
+    masked_bins: VirtualShadowBinPipelines,
 }
 
 pub(crate) fn init_meshlet_virtual_shadow_pipelines(
@@ -95,10 +101,15 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
     let raster_layout = resource_manager
         .visibility_buffer_raster_shadow_view_bind_group_layout
         .clone();
+    let masked_bins = VirtualShadowBinPipelines::new(&asset_server, &pipeline_cache);
     let compute = |entry: &'static str| {
+        let mut layout = vec![cull_layout.clone()];
+        if entry == "cull_clusters" {
+            layout.push(masked_bins.cull_layout.clone());
+        }
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(format!("meshlet_virtual_shadow_{entry}").into()),
-            layout: vec![cull_layout.clone()],
+            layout,
             // [instance_count, rightmost_slot, read_from_a, lod_threshold_texels, dispatch_width]
             immediate_size: 20,
             shader: cull.clone(),
@@ -156,6 +167,7 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
         cull_layout,
         raster_vsm_layout,
         raster_layout,
+        masked_bins,
     });
 }
 
@@ -209,6 +221,7 @@ pub(crate) struct MeshletVirtualShadowResources {
     cull_bind_group: BindGroup,
     raster_bind_group: BindGroup,
     raster_vsm_bind_group: BindGroup,
+    masked_bins: VirtualShadowBinResources,
     dummy_target: CachedTexture,
     virtual_size: u32,
 }
@@ -247,6 +260,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
     mesh_manager: Res<MeshletMeshManager>,
+    raster_bins: Res<MeshletRasterBins>,
     view_uniforms: Res<ViewUniforms>,
     mut texture_cache: ResMut<TextureCache>,
     mut visibility: Local<bevy_platform::collections::HashMap<Entity, InstanceVisibilityBits>>,
@@ -277,7 +291,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
         let instance_visibility = visibility.entry(entity).or_default().update(
             &instance_manager,
             &layers,
-            InstanceView::VirtualShadow,
+            InstanceView::Shadow,
             &device,
             &queue,
         );
@@ -380,6 +394,22 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 state.standard_stats().as_entire_binding(),
             )),
         );
+        let masked_bins = VirtualShadowBinResources::new(
+            &device,
+            &pipeline_cache,
+            &pipelines.masked_bins,
+            &raster_bins,
+            &resource_manager,
+            &instance_manager,
+            &mesh_manager,
+            VirtualShadowBinInputs {
+                state: &state_buffer,
+                software_count: &sw_count,
+                raster_clusters: &raster_clusters,
+                pool_view: state.pool_view(),
+                view: view_binding.clone(),
+            },
+        );
         let virtual_size = state.settings().virtual_size;
         // The hardware raster needs a target as large as its viewport (a level's virtual size). It is
         // never stored: memoryless on Apple GPUs.
@@ -408,6 +438,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 cull_bind_group,
                 raster_bind_group,
                 raster_vsm_bind_group,
+                masked_bins,
                 dummy_target,
                 virtual_size,
             });
@@ -427,6 +458,7 @@ pub fn meshlet_virtual_shadow_raster(
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
     lod_error: Res<MeshletLodError>,
+    raster_bins: Res<MeshletRasterBins>,
     timers: Option<Res<crate::virtual_shadows::VirtualShadowTimerState>>,
     mut ctx: RenderContext,
 ) {
@@ -465,6 +497,16 @@ pub fn meshlet_virtual_shadow_raster(
         .render_device()
         .limits()
         .max_compute_workgroups_per_dimension;
+    let Ok(masked_bins) = resources.masked_bins.passes(
+        &pipelines.masked_bins,
+        &raster_bins,
+        &pipeline_cache,
+        rightmost_slot,
+        dispatch_width,
+    ) else {
+        vsm_state.mark_incomplete();
+        return;
+    };
     let constants = |read_from_a: bool| {
         let mut bytes = [0u8; 20];
         bytes[0..4].copy_from_slice(&instance_manager.scene_instance_count.to_le_bytes());
@@ -524,10 +566,16 @@ pub fn meshlet_virtual_shadow_raster(
         });
         pass.set_pipeline(cull_clusters);
         pass.set_bind_group(0, &resources.cull_bind_group, &[]);
+        pass.set_bind_group(1, &resources.masked_bins.cull_bind_group, &[]);
         pass.set_immediates(0, &constants(true));
         pass.dispatch_workgroups_indirect(&resources.indirect, CLUSTER_DISPATCH);
         pass.set_pipeline(prepare_raster);
+        // Again: wgpu zeroes them for a pipeline with another layout (`cull_clusters` has one more group).
+        pass.set_immediates(0, &constants(true));
         pass.dispatch_workgroups(1, 1, 1);
+        if let Some(masked_bins) = &masked_bins {
+            masked_bins.reserve_and_scatter(&mut pass);
+        }
     }
     {
         encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
@@ -540,6 +588,13 @@ pub fn meshlet_virtual_shadow_raster(
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
         pass.dispatch_workgroups_indirect(&resources.indirect, SW_DISPATCH);
+        if let Some(masked_bins) = &masked_bins {
+            masked_bins.software_raster(
+                &mut pass,
+                &resources.raster_vsm_bind_group,
+                view_offset.offset,
+            );
+        }
     }
     {
         encoder.copy_buffer_to_buffer(&resources.state, 0, &resources.indirect, 0, STATE_SIZE);
@@ -566,6 +621,16 @@ pub fn meshlet_virtual_shadow_raster(
         pass.set_bind_group(1, &resources.raster_vsm_bind_group, &[]);
         pass.set_immediates(0, &rightmost_slot.to_le_bytes());
         pass.draw_indirect(&resources.indirect, HW_DRAW);
+        if let Some(masked_bins) = &masked_bins {
+            for draw in masked_bins.hardware_draws() {
+                pass.set_pipeline(draw.pipeline);
+                pass.set_bind_group(0, draw.raster_bind_group, &[view_offset.offset]);
+                pass.set_bind_group(1, draw.material_bind_group, &[]);
+                pass.set_bind_group(2, &resources.raster_vsm_bind_group, &[]);
+                pass.set_immediates(0, bytemuck::cast_slice(&draw.immediates));
+                pass.draw_indirect(draw.args, draw.args_offset);
+            }
+        }
     }
     encoder.copy_buffer_to_buffer(&resources.state, 0, vsm_state.raster_stats(), 0, STATE_SIZE);
     encoder.pop_debug_group();

@@ -32,7 +32,8 @@ const STATS_SIZE: u64 = (STATS * size_of::<u32>()) as u64;
 /// How much of each meshlet culling queue the busiest view of a frame needed, against its capacity.
 ///
 /// The queues that hold clusters have [`MeshletPlugin::cluster_buffer_slots`](super::MeshletPlugin)
-/// slots each and are filled from both ends; a sum over that capacity means the two ends met. When
+/// slots each and are filled from both ends; a sum over that capacity means the two ends met (the
+/// raster list refuses the excess instead). When
 /// [`Self::refused_writes`] is not zero, some clusters or instances were not drawn that frame: raise
 /// `cluster_buffer_slots`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
@@ -47,7 +48,8 @@ pub struct MeshletCapacity {
     pub bvh_nodes: u32,
     /// Clusters queued for culling, early and late together.
     pub cluster_candidates: u32,
-    /// Clusters queued for rasterization, software and hardware together.
+    /// Clusters that asked for a rasterization slot, software and hardware together (past
+    /// [`Self::cluster_slots`], the excess was refused).
     pub raster_clusters: u32,
     /// Slots of the queue the masked clusters wait in for their raster bin (0 while no instance
     /// has a masked material).
@@ -81,7 +83,7 @@ impl MeshletCapacity {
             instance_candidates: stats[1],
             bvh_nodes: stats[2].saturating_add(stats[3]),
             cluster_candidates: stats[4].saturating_add(stats[5]),
-            raster_clusters: stats[6].saturating_add(stats[7]),
+            raster_clusters: stats[6],
             refused_writes: stats[0],
             lod_error_pixels: f32::from_bits(stats[STAT_LOD_ERROR]),
             readback: 0,
@@ -270,11 +272,11 @@ mod tests {
 
     #[test]
     fn both_ends_of_a_queue_add_up() {
-        let stats = [0, 10, 300, 200, 700, 400, 50, 60, 0, 0, 0];
+        let stats = [0, 10, 300, 200, 700, 400, 110, 0, 0, 0, 0];
         let numbers = MeshletCapacity::from_stats(&stats, 1024, 64, 0);
         assert_eq!(numbers.bvh_nodes, 500);
         assert_eq!(numbers.cluster_candidates, 1100);
-        assert_eq!(numbers.raster_clusters, 110);
+        assert_eq!(numbers.raster_clusters, 110, "one count over both ends");
         assert!(numbers.exceeded(), "the cluster cull queue's ends met");
         let fine = MeshletCapacity::from_stats(&[0, 10, 1, 1, 1, 1, 1, 1, 0, 0, 0], 1024, 64, 0);
         assert!(!fine.exceeded());

@@ -20,6 +20,7 @@ struct MeshletRasterBinsHead {
     staging_count: u32,
     masked_total: u32,
     masked_software_total: u32,
+    raster_requests: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> meshlet_software_raster_indirect_args: DispatchIndirectArgs;
@@ -47,4 +48,7 @@ fn fill_counts() {
     meshlet_hardware_raster_indirect_args.instance_count = 0;
     meshlet_raster_bins.masked_total = 0;
     meshlet_raster_bins.masked_software_total = 0;
+    // Slots asked for, refused ones included (`raster_slot_left` in `cull_clusters.wesl`).
+    meshlet_previous_raster_counts[2] += meshlet_raster_bins.raster_requests;
+    meshlet_raster_bins.raster_requests = 0;
 }

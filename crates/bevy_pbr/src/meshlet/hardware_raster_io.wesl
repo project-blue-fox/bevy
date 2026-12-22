@@ -1,12 +1,17 @@
 //! What the hardware raster's vertex stage hands its fragment stage, and the fragment stage's face
 //! test and visibility buffer write. Shared by the opaque fragment shader
 //! (`visibility_buffer_hardware_raster.wesl`) and the mask shaders of the masked raster bins
-//! (`MESHLET_MASKED_RASTER`, see `Material::meshlet_mesh_mask_shader`).
+//! (`MESHLET_MASKED_RASTER`, see `Material::meshlet_mesh_mask_shader`). With
+//! `MESHLET_VIRTUAL_SHADOW_RASTER` (masked bins only) the clusters are those of a virtual shadow map:
+//! each lies in its clipmap level, and the write goes into the level's page under the fragment.
 
 import package::{
     meshlet::bindings::meshlet_visibility_buffer,
     render::mesh_types::{MESH_FLAGS_MESHLET_CULL_FRONT_BIT, MESH_FLAGS_MESHLET_TWO_SIDED_BIT},
 };
+
+@if(MESHLET_VIRTUAL_SHADOW_RASTER)
+import package::meshlet::virtual_shadow_pages::write_fragment_depth;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -19,6 +24,12 @@ struct VertexOutput {
     @location(2) uv: vec2<f32>,
     @if(MESHLET_MASKED_RASTER)
     @location(3) @interpolate(flat) material_slot: u32,
+    // Virtual shadow maps: the clipmap level, and the depth, outside the clip volume's z so that no
+    // caster is clipped towards the light.
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    @location(4) @interpolate(flat) level: u32,
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    @location(5) depth: f32,
 }
 
 /// Face culling as the material's pipeline would cull on the standard path (the pipeline itself
@@ -29,7 +40,14 @@ fn keeps_face(face_flags: u32, is_front: bool) -> bool {
         || is_front != ((face_flags & MESH_FLAGS_MESHLET_CULL_FRONT_BIT) != 0u);
 }
 
+/// Writes the fragment's depth into the page under it, if nearer.
+@if(MESHLET_VIRTUAL_SHADOW_RASTER)
+fn write_visibility(vertex_output: VertexOutput) {
+    write_fragment_depth(vertex_output.level, vertex_output.position.xy, vertex_output.depth);
+}
+
 /// Writes the fragment's depth (and cluster and triangle) to the visibility buffer, if nearer.
+@if(!MESHLET_VIRTUAL_SHADOW_RASTER)
 fn write_visibility(vertex_output: VertexOutput) {
     // Unclipped (directional shadow) views also rasterize beyond the far plane: a negative depth
     // would win `textureAtomicMax` as a huge u32, so it is clamped to 0 (empty), as the depth
