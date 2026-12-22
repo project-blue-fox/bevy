@@ -1,6 +1,5 @@
-//! The GPU range of the meshlet instances: slots behind the entities' own in the per-instance buffers
-//! that compute passes write every frame. The only producer so far is the expansion of assemblies
-//! (`assembly_manager.rs`, `expand_assemblies.wesl`).
+//! How many instances the parts of the assemblies take (`assembly_manager.rs`): their budget, and the
+//! size of their range (`instance_producers.rs`).
 
 use bevy_ecs::{
     reflect::ReflectResource,

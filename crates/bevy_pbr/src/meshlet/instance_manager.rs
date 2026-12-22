@@ -72,7 +72,7 @@ pub(crate) enum SlotKind {
 /// changed uploads no instance data. Free slots and hidden instances are hidden in every view by
 /// their visibility bit.
 ///
-/// Behind the slots, the buffers can have a range compute passes write (`gpu_instances.rs`).
+/// Behind the slots, the buffers can have a range compute passes write (`instance_producers.rs`).
 #[derive(Resource)]
 pub struct InstanceManager {
     /// Instance slots up to the highest one in use, free ones included: the instance count of the

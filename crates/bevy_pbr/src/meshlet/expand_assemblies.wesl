@@ -1,5 +1,5 @@
 //! Writes the parts of all assemblies (`MeshletAssembly3d`) as meshlet instances into the GPU range,
-//! the slots behind the entities' own in the per-instance buffers (`gpu_instances.rs`). Runs once per
+//! the slots behind the entities' own in the per-instance buffers (`instance_producers.rs`). Runs once per
 //! frame, before every view, as the dispatches below in this order:
 //!
 //! 1. `measure`: how large each assembly's far error is on screen, and a histogram of the parts the
@@ -13,14 +13,10 @@
 //! camera give the same decisions every frame, and the smallest assemblies go far first. The
 //! decision is mirrored in Rust, with its tests (`gpu_instances.rs`).
 
-import package::meshlet::bindings::{MeshletInstanceAabb, INSTANCE_NOT_DRAWN};
-import package::render::mesh_types::{
-    Mesh,
-    MESH_FLAGS_MESHLET_CULL_FRONT_BIT,
-    MESH_FLAGS_MESHLET_TWO_SIDED_BIT,
-    MESH_FLAGS_SHADOW_RECEIVER_BIT,
-    MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT,
+import package::meshlet::instance_producers::{
+    hide_meshlet_instance, meshlet_dispatch_args, producer_instance_uniforms, write_meshlet_instance_of,
 };
+import package::render::mesh_types::Mesh;
 
 const NO_PROTOTYPE: u32 = 0xffffffffu;
 /// Histogram buckets, [`BUCKETS_PER_OCTAVE`] per doubling of the size on screen.
@@ -36,8 +32,6 @@ struct Camera {
 }
 
 struct Params {
-    /// The first slot of the GPU range.
-    first_instance: u32,
     /// Slots of the GPU range.
     reserved: u32,
     /// How many of them this frame may use.
@@ -118,12 +112,6 @@ struct WorkItem {
 @group(0) @binding(3) var<storage, read> parts: array<Part>;
 @group(0) @binding(4) var<storage, read> work_items: array<WorkItem>;
 @group(0) @binding(5) var<storage, read> instance_count: u32;
-@group(0) @binding(6) var<storage, read_write> instance_uniforms: array<Mesh>;
-@group(0) @binding(7) var<storage, read_write> instance_aabbs: array<MeshletInstanceAabb>;
-@group(0) @binding(8) var<storage, read_write> instance_material_ids: array<u32>;
-@group(0) @binding(9) var<storage, read_write> instance_raster_bins: array<u32>;
-@group(0) @binding(10) var<storage, read_write> instance_stand_in_groups: array<u32>;
-@group(0) @binding(11) var<storage, read_write> instance_bvh_root_nodes: array<u32>;
 
 /// The index of the calling thread in a dispatch of `threads`-wide workgroups, in rows past the
 /// workgroup limit (`cull_shared.wesl`).
@@ -241,10 +229,8 @@ fn decide(
 fn write_args() {
     let count = min(atomicLoad(&state.instance_count), params.reserved);
     atomicStore(&state.instance_count, count);
-    let workgroups = (count + 127u) / 128u;
-    dispatch_args.x = min(workgroups, params.dispatch_width);
-    dispatch_args.y = (workgroups + params.dispatch_width - 1u) / params.dispatch_width;
-    dispatch_args.z = 1u;
+    let args = meshlet_dispatch_args(count, params.dispatch_width);
+    dispatch_args = DispatchArgs(args.x, args.y, args.z);
 }
 
 /// `a * b` for affine transforms stored as the transposed 3x4 of `Mesh::world_from_local`: each vector
@@ -265,55 +251,21 @@ fn expand(
     @builtin(local_invocation_index) local: u32,
 ) {
     let index = thread_index(workgroup_id, num_workgroups, local, 128u);
-    if index >= params.reserved { return; }
-    let slot = params.first_instance + index;
-    // The instance culls dispatch the same workgroups: the slots past the last instance hold older
-    // ones.
     if index >= instance_count {
-        instance_aabbs[slot].visibility_slot = INSTANCE_NOT_DRAWN;
+        hide_meshlet_instance(index);
         return;
     }
 
     let item = work_items[index];
     let part = parts[item.part];
     let assembly_slot = assemblies[item.assembly].instance_slot;
-    let template_slot = part.template_slot;
-
-    // The material slot, the face flags and the rest are the template's.
-    var mesh = instance_uniforms[template_slot];
-    let assembly = instance_uniforms[assembly_slot];
-    let m = affine_mul(assembly.world_from_local, part.assembly_from_part);
-    mesh.world_from_local = m;
-    mesh.previous_world_from_local = affine_mul(assembly.previous_world_from_local, part.assembly_from_part);
-
-    // The inverse transpose: the cofactors (by rows, as `m`) over the determinant.
-    let c0 = cross(m[1].xyz, m[2].xyz);
-    let c1 = cross(m[2].xyz, m[0].xyz);
-    let c2 = cross(m[0].xyz, m[1].xyz);
-    let determinant = dot(m[0].xyz, c0);
-    let r0 = c0 / determinant;
-    let r1 = c1 / determinant;
-    let r2 = c2 / determinant;
-    mesh.local_from_world_transpose_a = mat2x4(
-        vec4(r0.x, r1.x, r2.x, r0.y),
-        vec4(r1.y, r2.y, r0.z, r1.z),
+    let world_from_assembly = producer_instance_uniforms[assembly_slot].world_from_local;
+    let previous_world_from_assembly = producer_instance_uniforms[assembly_slot].previous_world_from_local;
+    write_meshlet_instance_of(
+        index,
+        part.template_slot,
+        assembly_slot,
+        affine_mul(world_from_assembly, part.assembly_from_part),
+        affine_mul(previous_world_from_assembly, part.assembly_from_part),
     );
-    mesh.local_from_world_transpose_b = r2.z;
-
-    var flags = mesh.flags & (MESH_FLAGS_MESHLET_CULL_FRONT_BIT | MESH_FLAGS_MESHLET_TWO_SIDED_BIT);
-    flags |= mesh.flags & assembly.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT;
-    if determinant > 0.0 {
-        flags |= MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT;
-    }
-    mesh.flags = flags;
-    instance_uniforms[slot] = mesh;
-
-    var aabb = instance_aabbs[template_slot];
-    aabb.visibility_slot = assembly_slot;
-    instance_aabbs[slot] = aabb;
-    instance_material_ids[slot] = instance_material_ids[template_slot];
-    instance_raster_bins[slot] = instance_raster_bins[template_slot];
-    instance_bvh_root_nodes[slot] = instance_bvh_root_nodes[template_slot];
-    let own_group = instance_stand_in_groups[assembly_slot];
-    instance_stand_in_groups[slot] = select(instance_stand_in_groups[template_slot], own_group, own_group != 0u);
 }
