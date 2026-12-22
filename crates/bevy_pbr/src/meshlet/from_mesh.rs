@@ -1576,8 +1576,10 @@ fn build_and_compress_per_meshlet_vertex_data(
         // Compress normal
         vertex_normals.push(pack2x16snorm(octahedral_encode(normal)));
 
-        // Quantize position to a fixed-point IVec3
-        let quantized_position = (position * quantization_factor + 0.5).as_ivec3();
+        // Quantize position to a fixed-point IVec3, to the nearest step on either side of zero.
+        // `as_ivec3` alone cuts towards zero, which moved negative positions by up to a whole step:
+        // two meshes with a shared edge on different sides of their origins parted there.
+        let quantized_position = (position * quantization_factor + 0.5).floor().as_ivec3();
         quantized_positions[i] = quantized_position;
 
         // Compute per X/Y/Z-channel quantized position min/max for this meshlet
