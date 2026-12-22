@@ -76,8 +76,11 @@ pub(crate) enum SlotKind {
 #[derive(Resource)]
 pub struct InstanceManager {
     /// Instance slots up to the highest one in use, free ones included: the instance count of the
-    /// GPU passes.
+    /// GPU passes. Zero, which skips them, until the first mesh is uploaded: an assembly has its slot
+    /// while its parts are still loading, and a bind group of empty mesh buffers is invalid.
     pub scene_instance_count: u32,
+    /// Some mesh was uploaded. It stays set: the mesh buffers never shrink.
+    mesh_uploaded: bool,
     /// The max BVH depth of any instance in the scene. This is used to control the number of
     /// dependent dispatches emitted for BVH traversal.
     pub max_bvh_depth: u32,
@@ -247,6 +250,7 @@ impl InstanceManager {
     pub fn new() -> Self {
         Self {
             scene_instance_count: 0,
+            mesh_uploaded: false,
             max_bvh_depth: 0,
 
             instances: Vec::new(),
@@ -281,6 +285,8 @@ impl InstanceManager {
     /// Writes a visible instance into its slot (a new one if it has none).
     pub(crate) fn set_instance(&mut self, entity: MainEntity, instance: ExtractedInstance) {
         self.pending.remove(&entity);
+        // All other kinds come with a mesh, uploaded before.
+        self.mesh_uploaded |= instance.kind != SlotKind::Assembly;
         let slot = self.slots.insert(entity);
         let index = slot as usize;
         let new_slot = index == self.slot_states.len();
@@ -487,7 +493,11 @@ impl InstanceManager {
 
     /// After extraction: the slot count, and the deepest BVH when something changed.
     pub(crate) fn finish_extraction(&mut self, changed: bool) {
-        self.scene_instance_count = self.slots.len();
+        self.scene_instance_count = if self.mesh_uploaded {
+            self.slots.len()
+        } else {
+            0
+        };
         if changed {
             self.max_bvh_depth = self
                 .slot_states
@@ -1281,6 +1291,28 @@ mod tests {
             !manager.shadow_box_changes.is_empty(),
             "the light may not see it any more"
         );
+    }
+
+    #[test]
+    fn assemblies_alone_draw_nothing_before_the_first_mesh_is_uploaded() {
+        let mut manager = InstanceManager::new();
+        let of_kind = |kind| ExtractedInstance {
+            kind,
+            ..instance(0.0, 0.0)
+        };
+        manager.set_instance(entity(0), of_kind(SlotKind::Assembly));
+        manager.finish_extraction(true);
+        assert_eq!(
+            manager.scene_instance_count, 0,
+            "the mesh buffers are still empty, a bind group of them is invalid"
+        );
+        manager.set_instance(entity(1), of_kind(SlotKind::Template));
+        manager.finish_extraction(true);
+        assert_eq!(manager.scene_instance_count, 2);
+        // The buffers keep their size.
+        manager.remove_instance(entity(1));
+        manager.finish_extraction(true);
+        assert_eq!(manager.scene_instance_count, 1);
     }
 
     #[test]
