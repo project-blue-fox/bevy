@@ -1,6 +1,7 @@
 use super::{
     instance_manager::InstanceManager,
     instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
+    instance_slots::SlotBuffer,
     meshlet_mesh_manager::MeshletMeshManager,
     raster_bins::MeshletRasterBins,
     NoMeshletRendering,
@@ -811,12 +812,58 @@ pub(super) fn instance_visibility_words(
     view: InstanceView,
 ) -> Vec<u32> {
     let mut words = vec![0u32; instances.len().div_ceil(32).max(1)];
-    for (index, (_, layers, casting)) in instances.iter().enumerate() {
-        if !view_layers.intersects(layers) || !view.draws(*casting) {
+    for (index, instance) in instances.iter().enumerate() {
+        if hidden_in(instance, view_layers, view) {
             words[index / 32] |= 1 << (index % 32);
         }
     }
     words
+}
+
+/// Whether an instance's bit is set in the view (see [`instance_visibility_words`]).
+fn hidden_in(
+    (_, layers, casting): &(MainEntity, RenderLayers, ShadowCasting),
+    view_layers: &RenderLayers,
+    view: InstanceView,
+) -> bool {
+    !view_layers.intersects(layers) || !view.draws(*casting)
+}
+
+/// Brings [`instance_visibility_words`] up to date after the `changed` slots (new and freed ones
+/// included), reading no other instance. Only words that differ are marked for upload.
+pub(super) fn follow_instance_visibility_words(
+    words: &mut SlotBuffer<u32>,
+    instances: &[(MainEntity, RenderLayers, ShadowCasting)],
+    changed: &[u32],
+    view_layers: &RenderLayers,
+    view: InstanceView,
+) {
+    let len = instances.len().div_ceil(32).max(1) as u32;
+    words.truncate(len);
+    while words.len() < len {
+        words.set(words.len(), 0);
+    }
+    // The bits past the last instance are clear.
+    let used = instances.len() - (len as usize - 1) * 32;
+    let mask = u32::MAX.checked_shr(32 - used as u32).unwrap_or(0);
+    if *words.get(len - 1) & !mask != 0 {
+        *words.get_mut(len - 1) &= mask;
+    }
+    for &slot in changed {
+        let Some(instance) = instances.get(slot as usize) else {
+            continue;
+        };
+        let (word, bit) = (slot / 32, 1 << (slot % 32));
+        let old = *words.get(word);
+        let new = if hidden_in(instance, view_layers, view) {
+            old | bit
+        } else {
+            old & !bit
+        };
+        if new != old {
+            words.set(word, new);
+        }
+    }
 }
 
 // TODO: Cache things per-view and skip running this system / optimize this system
@@ -931,7 +978,7 @@ pub fn prepare_meshlet_per_frame_resources(
         // resolution, DLSS): the visibility buffer and everything sized after it follow.
         let view_size = resolution_override.map_or(view.viewport.zw(), |o| o.0);
 
-        // Rebuilt only when an instance's visibility or the slot count changed.
+        // Follows the instances whose visibility changed since this view's last frame.
         let mut bits = instance_manager
             .view_instance_visibility
             .remove(&view_entity)

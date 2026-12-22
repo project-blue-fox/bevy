@@ -639,7 +639,7 @@ pub(crate) fn extract_meshlet_assemblies(
         );
     }
     if touched {
-        instances.finish_extraction(true);
+        instances.finish_extraction();
     }
 }
 

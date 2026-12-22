@@ -79,6 +79,73 @@ impl SlotTable {
     }
 }
 
+/// The slots whose visibility changed, in order, so a view's bits can follow them without looking
+/// at the others. A view remembers the generation it is at.
+#[derive(Default)]
+pub(crate) struct SlotChanges {
+    /// Changes dropped from the front of the log.
+    dropped: u64,
+    slots: Vec<u32>,
+}
+
+impl SlotChanges {
+    pub(crate) fn push(&mut self, slot: u32) {
+        self.slots.push(slot);
+    }
+
+    /// The changes ever pushed.
+    pub(crate) fn generation(&self) -> u64 {
+        self.dropped + self.slots.len() as u64
+    }
+
+    /// The slots changed after `generation`, `None` when the log no longer reaches back that far.
+    pub(crate) fn since(&self, generation: u64) -> Option<&[u32]> {
+        let skip = generation.checked_sub(self.dropped)?;
+        self.slots.get(skip as usize..)
+    }
+
+    /// Drops the log once it holds more than `max` changes. A view that is up to date stays so.
+    pub(crate) fn trim(&mut self, max: usize) {
+        if self.slots.len() > max {
+            self.dropped = self.generation();
+            self.slots.clear();
+        }
+    }
+}
+
+/// The slots per BVH depth, so the deepest one is known without looking at every slot.
+#[derive(Default)]
+pub(crate) struct DepthCounts(
+    /// Slots of depth 1, 2 and so on; the last count is not zero.
+    Vec<u32>,
+);
+
+impl DepthCounts {
+    /// A slot's depth changed from `old` to `new` (0: none).
+    pub(crate) fn replace(&mut self, old: u32, new: u32) {
+        if old == new {
+            return;
+        }
+        if new > 0 {
+            if self.0.len() < new as usize {
+                self.0.resize(new as usize, 0);
+            }
+            self.0[new as usize - 1] += 1;
+        }
+        if old > 0 {
+            self.0[old as usize - 1] -= 1;
+            while self.0.last() == Some(&0) {
+                self.0.pop();
+            }
+        }
+    }
+
+    /// The deepest slot's depth.
+    pub(crate) fn max(&self) -> u32 {
+        self.0.len() as u32
+    }
+}
+
 /// What a [`SlotBuffer`] uploads next.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UploadPlan {
@@ -183,6 +250,19 @@ impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
         &mut self.values[slot as usize]
     }
 
+    /// Writes all slots, marking only those that differ for upload.
+    pub(crate) fn replace(&mut self, values: Vec<T>)
+    where
+        T: PartialEq,
+    {
+        self.truncate(values.len() as u32);
+        for (slot, value) in (0..).zip(values) {
+            if slot >= self.len() || *self.get(slot) != value {
+                self.set(slot, value);
+            }
+        }
+    }
+
     pub(crate) fn truncate(&mut self, len: u32) {
         self.values.truncate(len as usize);
     }
@@ -249,6 +329,16 @@ impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
     #[cfg(test)]
     pub(crate) fn dirty_mut(&mut self) -> &mut Vec<u32> {
         &mut self.dirty
+    }
+
+    /// The GPU buffer, once something was uploaded.
+    pub(crate) fn buffer(&self) -> Option<&Buffer> {
+        self.buffer.as_ref().map(|(buffer, _)| buffer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn values(&self) -> &[T] {
+        &self.values
     }
 
     pub fn binding(&self) -> Option<BindingResource<'_>> {
@@ -338,6 +428,43 @@ mod tests {
             UploadPlan::Grow { capacity: 64 },
             "without a range the buffer holds the CPU's slots only"
         );
+    }
+
+    #[test]
+    fn the_change_log_answers_what_changed_since_a_generation() {
+        let mut changes = SlotChanges::default();
+        assert_eq!(changes.since(0), Some(&[][..]));
+        changes.push(4);
+        changes.push(2);
+        assert_eq!(changes.generation(), 2);
+        assert_eq!(changes.since(1), Some(&[2][..]));
+        changes.trim(2);
+        assert_eq!(changes.since(0), Some(&[4, 2][..]), "not over the limit");
+        changes.trim(1);
+        assert_eq!(changes.generation(), 2, "dropping is no change");
+        assert_eq!(changes.since(2), Some(&[][..]), "up to date stays so");
+        assert_eq!(changes.since(1), None, "dropped");
+        changes.push(7);
+        assert_eq!(changes.since(2), Some(&[7][..]));
+    }
+
+    #[test]
+    fn the_deepest_slot_is_known_from_counts() {
+        let mut depths = DepthCounts::default();
+        assert_eq!(depths.max(), 0);
+        depths.replace(0, 3);
+        depths.replace(0, 7);
+        depths.replace(0, 7);
+        assert_eq!(depths.max(), 7);
+        depths.replace(7, 0);
+        assert_eq!(depths.max(), 7, "one of them is left");
+        depths.replace(7, 1);
+        assert_eq!(depths.max(), 3);
+        depths.replace(3, 3);
+        depths.replace(3, 0);
+        assert_eq!(depths.max(), 1);
+        depths.replace(1, 0);
+        assert_eq!(depths.max(), 0);
     }
 
     #[test]
