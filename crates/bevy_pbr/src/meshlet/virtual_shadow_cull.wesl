@@ -8,7 +8,8 @@
 
 import package::meshlet::bindings::{
     BvhNode, MeshletCullData, MeshletAabb, MeshletAabbErrorOffset, InstancedOffset, get_aabb,
-    get_aabb_error, get_aabb_child_offset, MeshletRasterBins, MASKED_SOFTWARE_RASTER_BIT,
+    get_aabb_error, get_aabb_child_offset, MeshletInstanceAabb, INSTANCE_NOT_DRAWN, MeshletRasterBins,
+    MASKED_SOFTWARE_RASTER_BIT,
 };
 import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
@@ -61,6 +62,8 @@ struct Constants {
     lod_threshold_texels: f32,
     /// The device's `max_compute_workgroups_per_dimension`: the row width of the 2D dispatches.
     dispatch_width: u32,
+    /// `cull_instances`: 0 for the entities' slots, the start of the GPU range for assemblies' parts.
+    first_instance: u32,
 }
 var<immediate> constants: Constants;
 
@@ -69,7 +72,7 @@ var<immediate> constants: Constants;
 @group(0) @binding(2) var<storage, read> render_mask: array<u32>;
 @group(0) @binding(3) var<storage, read> instance_uniforms: array<Mesh>;
 @group(0) @binding(4) var<storage, read> instance_visibility: array<u32>;
-@group(0) @binding(5) var<storage, read> instance_aabbs: array<MeshletAabb>;
+@group(0) @binding(5) var<storage, read> instance_aabbs: array<MeshletInstanceAabb>;
 @group(0) @binding(6) var<storage, read> instance_bvh_root_nodes: array<u32>;
 @group(0) @binding(7) var<storage, read> bvh_nodes: array<BvhNode>;
 @group(0) @binding(8) var<storage, read> cull_data: array<MeshletCullData>;
@@ -415,11 +418,15 @@ fn cull_instances(
     @builtin(num_workgroups) num_workgroups: vec3<u32>,
     @builtin(local_invocation_index) local_invocation_index: u32,
 ) {
-    let instance_id = dispatch_index(workgroup_id, num_workgroups, local_invocation_index);
-    if instance_id >= constants.instance_count { return; }
+    let index = dispatch_index(workgroup_id, num_workgroups, local_invocation_index);
+    if index >= constants.instance_count { return; }
+    let instance_id = constants.first_instance + index;
+    let instance_aabb = instance_aabbs[instance_id];
     // A set bit hides the instance from this view (render layers, `NotShadowCaster`).
-    if extractBits(instance_visibility[instance_id >> 5u], instance_id & 31u, 1u) != 0u { return; }
-    let aabb = instance_aabbs[instance_id];
+    let visibility_slot = instance_aabb.visibility_slot;
+    if visibility_slot == INSTANCE_NOT_DRAWN { return; }
+    if extractBits(instance_visibility[visibility_slot >> 5u], visibility_slot & 31u, 1u) != 0u { return; }
+    let aabb = MeshletAabb(instance_aabb.center, instance_aabb.half_extent);
     let transform = world_from_local(instance_id);
     let root = instance_bvh_root_nodes[instance_id];
     for (var level = 0u; level < vsm.level_count; level += 1u) {

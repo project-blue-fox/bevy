@@ -1,10 +1,10 @@
 use super::{
     capacity::{MeshletCapacityReport, MeshletInstanceStats},
-    instance_slots::{SlotBuffer, SlotTable},
+    instance_slots::{SlotBuffer, SlotCapacity, SlotTable},
     meshlet_mesh_manager::MeshletMeshManager,
     raster_bins::MeshletRasterBins,
     resource_manager::{instance_visibility_words, InstanceView, ShadowCasting},
-    MeshletMesh, MeshletMesh3d,
+    MeshletInstanceTemplate, MeshletMesh, MeshletMesh3d,
 };
 use crate::{
     meshlet::asset::MeshletAabb, virtual_shadows::material_changes::ShadowCutoutChanges, MeshFlags,
@@ -21,11 +21,11 @@ use bevy_ecs::{
     system::{Local, Query, Res, ResMut, SystemState},
 };
 use bevy_light::{NotShadowCaster, NotShadowReceiver, WorldBox};
-use bevy_math::Affine3A;
+use bevy_math::{Affine3A, Vec3};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     material_bind_groups::RenderMaterialBindings,
-    render_resource::{Buffer, Face, StorageBuffer},
+    render_resource::{Buffer, Face, ShaderType, StorageBuffer},
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, MainEntityHashSet},
     MainWorld,
@@ -36,6 +36,34 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// A [`MeshletInstanceAabb::visibility_slot`] of an instance no view draws itself
+/// (`INSTANCE_NOT_DRAWN` in `bindings.wesl`).
+const NOT_DRAWN: u32 = u32::MAX;
+
+/// An instance's model-space AABB, as the instance culls read it (`bindings.wesl`).
+#[derive(ShaderType, Clone, Copy, Debug, PartialEq)]
+pub struct MeshletInstanceAabb {
+    center: Vec3,
+    /// Whose visibility bit the instance has: its own slot, or [`NOT_DRAWN`]. The parts the GPU
+    /// writes have their assembly's (`expand_assemblies.wesl`).
+    visibility_slot: u32,
+    half_extent: Vec3,
+    padding: u32,
+}
+
+/// What a slot is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SlotKind {
+    /// An instance of its own.
+    #[default]
+    Instance,
+    /// A [`MeshletInstanceTemplate`]: drawn by the assemblies that use it only.
+    Template,
+    /// A [`MeshletAssembly3d`](super::MeshletAssembly3d): its transform, visibility and shadow flags
+    /// are those of its parts, which the GPU writes.
+    Assembly,
+}
+
 /// Manages data for each entity with a [`MeshletMesh`].
 ///
 /// Every instance keeps one slot (its instance ID on the GPU) while it is in the scene, and the
@@ -43,6 +71,8 @@ use core::{
 /// changed, and only the slots written are uploaded (`instance_slots.rs`). A frame in which nothing
 /// changed uploads no instance data. Free slots and hidden instances are hidden in every view by
 /// their visibility bit.
+///
+/// Behind the slots, the buffers can have a range compute passes write (`gpu_instances.rs`).
 #[derive(Resource)]
 pub struct InstanceManager {
     /// Instance slots up to the highest one in use, free ones included: the instance count of the
@@ -58,7 +88,7 @@ pub struct InstanceManager {
     /// Per-instance [`MeshUniform`].
     pub instance_uniforms: SlotBuffer<MeshUniform>,
     /// Per-instance model-space AABB.
-    pub instance_aabbs: SlotBuffer<MeshletAabb>,
+    pub instance_aabbs: SlotBuffer<MeshletInstanceAabb>,
     /// Per-instance material ID.
     pub instance_material_ids: SlotBuffer<u32>,
     /// Per-instance raster bin (0: opaque, see `raster_bins.rs`).
@@ -142,6 +172,7 @@ impl InstanceVisibilityBits {
 
 #[derive(Clone)]
 struct SlotState {
+    kind: SlotKind,
     layers: RenderLayers,
     not_shadow_caster: bool,
     hidden: bool,
@@ -151,10 +182,13 @@ struct SlotState {
     material: Option<UntypedAssetId>,
     /// The world box while the instance casts a meshlet shadow.
     caster_box: Option<WorldBox>,
+    /// How often the material changed the shape of its shadow in place ([`ShadowCutoutChanges`]).
+    cutout_changes: u32,
 }
 
 impl SlotState {
     const FREE: Self = Self {
+        kind: SlotKind::Instance,
         layers: RenderLayers::none(),
         not_shadow_caster: true,
         hidden: true,
@@ -162,6 +196,7 @@ impl SlotState {
         flags: 0,
         material: None,
         caster_box: None,
+        cutout_changes: 0,
     };
 }
 
@@ -175,16 +210,35 @@ struct MaterialSlotState {
 
 /// What extraction takes from an instance.
 pub(crate) struct ExtractedInstance {
+    pub(crate) kind: SlotKind,
     pub(crate) root_bvh_node: u32,
     pub(crate) aabb: MeshletAabb,
     pub(crate) bvh_depth: u32,
     pub(crate) transform: Affine3A,
     pub(crate) previous_transform: Affine3A,
-    pub(crate) world_box: WorldBox,
+    /// `None` while the instance draws nothing that casts a shadow (templates always).
+    pub(crate) world_box: Option<WorldBox>,
     pub(crate) layers: RenderLayers,
     pub(crate) not_shadow_receiver: bool,
     pub(crate) not_shadow_caster: bool,
     pub(crate) stand_in_group: u32,
+}
+
+/// What the parts drawn from a template look like (see [`InstanceManager::template`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DrawnTemplate {
+    pub(crate) slot: u32,
+    root_bvh_node: u32,
+    pub(crate) center: Vec3,
+    pub(crate) half_extent: Vec3,
+    material_id: u32,
+    raster_bin: u32,
+    /// Where a masked material's bindings are, 0 for an opaque one: with other bindings the mask, and
+    /// so the shadow, can be another one.
+    mask_binding_slot: u32,
+    /// Counts the changes of its cutoff or alpha texture in place, with the same bindings.
+    cutout_changes: u32,
+    flags: u32,
 }
 
 impl InstanceManager {
@@ -249,7 +303,7 @@ impl InstanceManager {
             world_from_local: instance.transform.into(),
             previous_world_from_local: instance.previous_transform.into(),
             flags: flags.bits(),
-            visibility_range_center: bevy_math::Vec3::ZERO,
+            visibility_range_center: Vec3::ZERO,
         };
         // The material slot, the face flags and the material ID are the queue systems' part.
         let mut uniform = MeshUniform::new(
@@ -269,7 +323,16 @@ impl InstanceManager {
             uniform.flags = old.flags;
         }
         self.instance_uniforms.set(slot, uniform);
-        self.instance_aabbs.set(slot, instance.aabb);
+        let aabb = MeshletInstanceAabb {
+            center: instance.aabb.center,
+            visibility_slot: match instance.kind {
+                SlotKind::Instance => slot,
+                SlotKind::Template | SlotKind::Assembly => NOT_DRAWN,
+            },
+            half_extent: instance.aabb.half_extent,
+            padding: 0,
+        };
+        self.instance_aabbs.set(slot, aabb);
         self.instance_bvh_root_nodes
             .set(slot, instance.root_bvh_node);
         self.instance_stand_in_groups
@@ -279,13 +342,15 @@ impl InstanceManager {
             self.instance_raster_bins.set(slot, 0);
         }
 
-        let caster_box = (!instance.not_shadow_caster).then_some(instance.world_box);
+        let caster_box = instance.world_box.filter(|_| !instance.not_shadow_caster);
         let state = &mut self.slot_states[index];
-        if state.caster_box != caster_box {
+        // On other render layers other lights see it.
+        if state.caster_box != caster_box || state.layers != instance.layers {
             self.shadow_box_changes
                 .extend(state.caster_box.iter().chain(caster_box.iter()));
         }
         *state = SlotState {
+            kind: instance.kind,
             layers: instance.layers,
             not_shadow_caster: instance.not_shadow_caster,
             hidden: false,
@@ -293,9 +358,71 @@ impl InstanceManager {
             flags: flags.bits(),
             material: state.material,
             caster_box,
+            cutout_changes: state.cutout_changes,
         };
         self.instances[index].0 = entity;
         self.extracted_slots.push(slot);
+    }
+
+    /// The slot of an entity's instance and what it is for.
+    pub(crate) fn slot(&self, entity: MainEntity) -> Option<(u32, SlotKind)> {
+        let slot = self.slots.get(entity)?;
+        Some((slot, self.slot_states[slot as usize].kind))
+    }
+
+    /// An assembly's parts changed (its prototype was built or changed): its caster box is `now`, and
+    /// shadows cached under the old and the new one are stale even if the box is the same.
+    pub(crate) fn assembly_parts_changed(&mut self, slot: u32, now: Option<WorldBox>) {
+        let state = &mut self.slot_states[slot as usize];
+        let now = now.filter(|_| !state.not_shadow_caster && !state.hidden);
+        self.shadow_box_changes.extend(
+            mem::replace(&mut state.caster_box, now)
+                .into_iter()
+                .chain(now),
+        );
+    }
+
+    /// A template as its parts will be drawn, or `None` while it is not ready: hidden, or its mesh,
+    /// material or raster bin is still loading. Call it after [`queue_material_meshlet_meshes`].
+    pub(crate) fn template(&self, entity: MainEntity) -> Option<DrawnTemplate> {
+        let slot = self.slots.get(entity)?;
+        let state = &self.slot_states[slot as usize];
+        let layers = &self.instances[slot as usize].1;
+        if state.kind != SlotKind::Template || *layers == RenderLayers::none() {
+            return None;
+        }
+        let material = self.material_states.get(state.material.as_ref()?)?;
+        let binding_slot = material.binding_slot?;
+        let aabb = self.instance_aabbs.get(slot);
+        let raster_bin = *self.instance_raster_bins.get(slot);
+        Some(DrawnTemplate {
+            slot,
+            root_bvh_node: *self.instance_bvh_root_nodes.get(slot),
+            center: aabb.center,
+            half_extent: aabb.half_extent,
+            material_id: material.id?,
+            raster_bin,
+            mask_binding_slot: if raster_bin == 0 { 0 } else { binding_slot },
+            cutout_changes: state.cutout_changes,
+            flags: self.instance_uniforms.get(slot).flags,
+        })
+    }
+
+    /// The first slot of the GPU range and its slots, once the buffers have one.
+    pub(crate) fn gpu_range(&self) -> Option<SlotCapacity> {
+        self.instance_uniforms
+            .capacity()
+            .filter(|capacity| capacity.gpu > 0)
+    }
+
+    /// Slots of the GPU range from this frame's upload on.
+    pub(crate) fn reserve_gpu_slots(&mut self, slots: u32) {
+        self.instance_uniforms.reserve_gpu_slots(slots);
+        self.instance_aabbs.reserve_gpu_slots(slots);
+        self.instance_material_ids.reserve_gpu_slots(slots);
+        self.instance_raster_bins.reserve_gpu_slots(slots);
+        self.instance_stand_in_groups.reserve_gpu_slots(slots);
+        self.instance_bvh_root_nodes.reserve_gpu_slots(slots);
     }
 
     /// Hides an instance, keeping its slot.
@@ -352,7 +479,7 @@ impl InstanceManager {
     }
 
     /// After extraction: the slot count, and the deepest BVH when something changed.
-    fn finish_extraction(&mut self, changed: bool) {
+    pub(crate) fn finish_extraction(&mut self, changed: bool) {
         self.scene_instance_count = self.slots.len();
         if changed {
             self.max_bvh_depth = self
@@ -559,6 +686,13 @@ impl InstanceManager {
         if self.slots.entity(slot).is_none() {
             return;
         }
+        let state = &mut self.slot_states[index];
+        if state
+            .material
+            .is_some_and(|material| cutout_changes.contains(&material))
+        {
+            state.cutout_changes = state.cutout_changes.wrapping_add(1);
+        }
         let state = &self.slot_states[index];
         let mut layers = if state.hidden {
             RenderLayers::none()
@@ -692,6 +826,7 @@ type ChangedInstance = Or<(
     Added<NotShadowReceiver>,
     Added<NotShadowCaster>,
     Changed<StandInGroup>,
+    Added<MeshletInstanceTemplate>,
 )>;
 
 type InstanceData = (
@@ -704,6 +839,7 @@ type InstanceData = (
     Has<NotShadowReceiver>,
     Has<NotShadowCaster>,
     Option<&'static StandInGroup>,
+    Has<MeshletInstanceTemplate>,
 );
 
 type ExtractState = SystemState<(
@@ -781,6 +917,10 @@ pub fn extract_meshlet_mesh_entities(
             .collect();
         gone.extend(
             (0..instance_manager.slots.len())
+                // Assemblies are extracted on their own (`assembly_manager.rs`).
+                .filter(|slot| {
+                    instance_manager.slot_states[*slot as usize].kind != SlotKind::Assembly
+                })
                 .filter_map(|slot| instance_manager.slots.entity(slot))
                 .chain(instance_manager.pending.iter().copied())
                 .filter(|entity| !present.contains(entity)),
@@ -815,6 +955,7 @@ pub fn extract_meshlet_mesh_entities(
         not_shadow_receiver,
         not_shadow_caster,
         stand_in_group,
+        template,
     ): (
         Entity,
         &MeshletMesh3d,
@@ -825,6 +966,7 @@ pub fn extract_meshlet_mesh_entities(
         bool,
         bool,
         Option<&StandInGroup>,
+        bool,
     )| {
         let entity = MainEntity::from(entity);
         changed = true;
@@ -855,12 +997,17 @@ pub fn extract_meshlet_mesh_entities(
         instance_manager.set_instance(
             entity,
             ExtractedInstance {
+                kind: if template {
+                    SlotKind::Template
+                } else {
+                    SlotKind::Instance
+                },
                 root_bvh_node,
                 aabb,
                 bvh_depth,
                 transform: affine,
                 previous_transform: previous_transform.map_or(affine, |t| t.0),
-                world_box,
+                world_box: (!template).then_some(world_box),
                 layers: render_layers.cloned().unwrap_or_default(),
                 not_shadow_receiver,
                 not_shadow_caster,
@@ -984,25 +1131,26 @@ mod tests {
     }
 
     fn instance(x: f32, previous_x: f32) -> ExtractedInstance {
-        let transform = Affine3A::from_translation(bevy_math::Vec3::X * x);
-        let previous_transform = Affine3A::from_translation(bevy_math::Vec3::X * previous_x);
+        let transform = Affine3A::from_translation(Vec3::X * x);
+        let previous_transform = Affine3A::from_translation(Vec3::X * previous_x);
         let aabb = MeshletAabb {
-            center: bevy_math::Vec3::ZERO,
-            half_extent: bevy_math::Vec3::ONE,
+            center: Vec3::ZERO,
+            half_extent: Vec3::ONE,
         };
         ExtractedInstance {
+            kind: SlotKind::Instance,
             root_bvh_node: 0,
             aabb,
             bvh_depth: 1,
             transform,
             previous_transform,
-            world_box: WorldBox::from_aabb(
+            world_box: Some(WorldBox::from_aabb(
                 &bevy_camera::primitives::Aabb {
                     center: aabb.center.into(),
                     half_extents: aabb.half_extent.into(),
                 },
                 &GlobalTransform::from(transform),
-            ),
+            )),
             layers: RenderLayers::default(),
             not_shadow_receiver: false,
             not_shadow_caster: false,
@@ -1105,6 +1253,130 @@ mod tests {
         frame(&mut manager);
         assert_eq!(manager.scene_instance_count, 2);
         assert_eq!(manager.instances.len(), 2);
+    }
+
+    #[test]
+    fn a_caster_on_other_render_layers_invalidates_its_shadow() {
+        let mut manager = InstanceManager::new();
+        let on = |layer| {
+            let mut extracted = instance(0.0, 0.0);
+            extracted.layers = RenderLayers::layer(layer);
+            extracted
+        };
+        manager.set_instance(entity(0), on(0));
+        manager.shadow_box_changes.clear();
+        manager.set_instance(entity(0), on(0));
+        assert!(manager.shadow_box_changes.is_empty(), "nothing changed");
+        manager.set_instance(entity(0), on(3));
+        assert!(
+            !manager.shadow_box_changes.is_empty(),
+            "the light may not see it any more"
+        );
+    }
+
+    #[test]
+    fn a_masked_template_with_another_binding_looks_different() {
+        let material = UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(3),
+        };
+        let mut manager = InstanceManager::new();
+        let mut extracted = instance(0.0, 0.0);
+        extracted.kind = SlotKind::Template;
+        manager.set_instance(entity(0), extracted);
+        let mut materials = RenderMaterialInstances::default();
+        materials.instances.insert(
+            entity(0),
+            crate::RenderMaterialInstance {
+                asset_id: material,
+                last_change_tick: Default::default(),
+            },
+        );
+        let mut drawn = |bin: Option<u32>, slot: u32, prepared_again: &[UntypedAssetId]| {
+            manager.track_materials(&materials);
+            manager.get_material_id(material);
+            manager.finish_extraction(true);
+            let mut bins = MeshletRasterBins::default();
+            if let Some(bin) = bin {
+                bins.material_bins.insert(material, Some(bin));
+            }
+            let mut bindings = RenderMaterialBindings::default();
+            bindings.insert(
+                material,
+                bevy_render::material_bind_groups::MaterialBindingId {
+                    group: bevy_render::material_bind_groups::MaterialBindGroupIndex(0),
+                    slot: bevy_render::material_bind_groups::MaterialBindGroupSlot(slot),
+                },
+            );
+            manager.refresh_materials(&bins, &bindings, &prepared_again.iter().copied().collect());
+            manager.template(entity(0)).expect("a loaded template")
+        };
+        assert_eq!(
+            drawn(None, 1, &[]),
+            drawn(None, 2, &[]),
+            "opaque: the same shape"
+        );
+        assert_eq!(drawn(Some(1), 1, &[]), drawn(Some(1), 1, &[]));
+        assert_ne!(
+            drawn(Some(1), 1, &[]),
+            drawn(Some(1), 2, &[]),
+            "its mask may be another one: shadows of its parts are redrawn"
+        );
+        // Another cutoff or alpha texture in place: the bin and the bind group slot stay.
+        assert_ne!(
+            drawn(Some(1), 2, &[]),
+            drawn(Some(1), 2, &[material]),
+            "prepared again"
+        );
+        assert_eq!(drawn(Some(1), 2, &[]), drawn(Some(1), 2, &[]));
+    }
+
+    #[test]
+    fn templates_and_assemblies_are_not_drawn_themselves() {
+        let mut manager = InstanceManager::new();
+        for (i, kind) in [SlotKind::Instance, SlotKind::Template, SlotKind::Assembly]
+            .into_iter()
+            .enumerate()
+        {
+            let mut extracted = instance(0.0, 0.0);
+            extracted.kind = kind;
+            manager.set_instance(entity(i as u32), extracted);
+        }
+        frame(&mut manager);
+        let visibility_slots: Vec<u32> = (0..3)
+            .map(|slot| manager.instance_aabbs.get(slot).visibility_slot)
+            .collect();
+        assert_eq!(visibility_slots, [0, NOT_DRAWN, NOT_DRAWN]);
+        assert_eq!(manager.slot(entity(2)), Some((2, SlotKind::Assembly)));
+    }
+
+    #[test]
+    fn new_parts_invalidate_the_shadows_of_an_assembly_that_casts() {
+        let mut manager = InstanceManager::new();
+        let assembly = |not_shadow_caster| {
+            let mut extracted = instance(0.0, 0.0);
+            extracted.kind = SlotKind::Assembly;
+            extracted.not_shadow_caster = not_shadow_caster;
+            extracted
+        };
+        let parts = assembly(false).world_box;
+        manager.set_instance(entity(0), assembly(false));
+        manager.set_instance(entity(1), assembly(true));
+        manager.shadow_box_changes.clear();
+        manager.assembly_parts_changed(0, parts);
+        assert_eq!(
+            manager.shadow_box_changes.len(),
+            2,
+            "the parts inside the box changed, so the box is stale even if it stayed the same"
+        );
+        manager.assembly_parts_changed(1, parts);
+        manager.hide_instance(entity(0));
+        manager.shadow_box_changes.clear();
+        manager.assembly_parts_changed(0, parts);
+        assert!(
+            manager.shadow_box_changes.is_empty(),
+            "neither a hidden assembly nor one that casts no shadow has anything to invalidate"
+        );
     }
 
     #[test]

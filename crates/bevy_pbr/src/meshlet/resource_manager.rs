@@ -1,6 +1,9 @@
 use super::{
-    instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager,
-    raster_bins::MeshletRasterBins, NoMeshletRendering,
+    assembly_manager::{AssemblyManager, GpuInstanceRange},
+    instance_manager::InstanceManager,
+    meshlet_mesh_manager::MeshletMeshManager,
+    raster_bins::MeshletRasterBins,
+    NoMeshletRendering,
 };
 use crate::{
     CachedShadowView, LightEntity, RequestStandInGroups, ShadowView, ViewLightEntities,
@@ -642,6 +645,8 @@ impl ResourceManager {
 #[derive(Component)]
 pub struct MeshletViewResources {
     pub scene_instance_count: u32,
+    /// The instances compute passes wrote, culled after the entities'.
+    pub(crate) gpu_instances: Option<GpuInstanceRange>,
     pub rightmost_slot: u32,
     pub max_bvh_depth: u32,
     instance_visibility: Buffer,
@@ -818,6 +823,7 @@ pub(super) fn instance_visibility_words(
 pub fn prepare_meshlet_per_frame_resources(
     mut resource_manager: ResMut<ResourceManager>,
     mut instance_manager: ResMut<InstanceManager>,
+    assembly_manager: Res<AssemblyManager>,
     views: Query<
         (
             Entity,
@@ -862,7 +868,14 @@ pub fn prepare_meshlet_per_frame_resources(
     let raster_bin_count = raster_bins.bin_count();
     let masked_staging_slots = resource_manager.masked_staging_slots();
 
-    let needed_buffer_size = 4 * instance_manager.scene_instance_count as u64;
+    // Every instance ID could be a candidate: the slots, or up to the end of the GPU range.
+    let gpu_instances = assembly_manager.range(instance_manager);
+    let instance_ids = gpu_instances
+        .as_ref()
+        .map_or(instance_manager.scene_instance_count, |range| {
+            instance_manager.scene_instance_count + range.reserved
+        });
+    let needed_buffer_size = 4 * instance_ids as u64;
     let second_pass_candidates = match &mut resource_manager.second_pass_candidates {
         Some(buffer) if buffer.size() >= needed_buffer_size => buffer.clone(),
         slot => {
@@ -1231,6 +1244,7 @@ pub fn prepare_meshlet_per_frame_resources(
 
         commands.entity(view_entity).insert(MeshletViewResources {
             scene_instance_count: instance_manager.scene_instance_count,
+            gpu_instances: gpu_instances.clone(),
             rightmost_slot: resource_manager.cull_queue_rightmost_slot,
             max_bvh_depth: instance_manager.max_bvh_depth,
             instance_visibility,

@@ -602,6 +602,7 @@ fn first_cull(
         &[
             meshlet_view_resources.scene_instance_count,
             max_compute_workgroups_per_dimension,
+            0,
         ],
     );
     let (x, y) = cull_dispatch_2d(
@@ -609,6 +610,18 @@ fn first_cull(
         max_compute_workgroups_per_dimension,
     );
     pass.dispatch_workgroups(x, y, 1);
+    // The assemblies' parts, behind the entities' slots (`gpu_instances.rs`).
+    if let Some(range) = &meshlet_view_resources.gpu_instances {
+        pass.set_immediates(
+            0,
+            bytemuck::cast_slice(&[
+                range.reserved,
+                max_compute_workgroups_per_dimension,
+                range.first_instance,
+            ]),
+        );
+        pass.dispatch_workgroups_indirect(&range.dispatch_args, 0);
+    }
     pass.pop_debug_group();
 
     pass.push_debug_group("meshlet_first_bvh_cull");
@@ -691,6 +704,7 @@ fn second_cull(
         &[
             meshlet_view_resources.scene_instance_count,
             max_compute_workgroups_per_dimension,
+            0,
         ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.second_pass_dispatch, 0);

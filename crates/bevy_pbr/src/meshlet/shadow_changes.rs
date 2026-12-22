@@ -2,7 +2,10 @@
 //! ([`bevy_light::StaggeredCascades`]): `bevy_light` sees standard meshes through their [`Aabb`],
 //! but a meshlet mesh's bounds live in its asset, and its mesh can be swapped or finish loading.
 
-use super::{MeshletMesh, MeshletMesh3d};
+use super::{
+    assembly_manager::MeshletAssemblyBounds, MeshletAssembly3d, MeshletInstanceTemplate,
+    MeshletMesh, MeshletMesh3d,
+};
 use bevy_asset::Assets;
 use bevy_camera::{primitives::Aabb, visibility::InheritedVisibility};
 use bevy_ecs::{
@@ -31,6 +34,7 @@ pub fn collect_meshlet_shadow_caster_changes(
         Entity,
         (
             With<MeshletMesh3d>,
+            Without<MeshletInstanceTemplate>,
             Or<(
                 Changed<MeshletMesh3d>,
                 Changed<GlobalTransform>,
@@ -39,12 +43,15 @@ pub fn collect_meshlet_shadow_caster_changes(
             )>,
         ),
     >,
-    entities: Query<(
-        &MeshletMesh3d,
-        &GlobalTransform,
-        Option<&InheritedVisibility>,
-        Has<NotShadowCaster>,
-    )>,
+    entities: Query<
+        (
+            &MeshletMesh3d,
+            &GlobalTransform,
+            Option<&InheritedVisibility>,
+            Has<NotShadowCaster>,
+        ),
+        Without<MeshletInstanceTemplate>,
+    >,
     mut removed: RemovedComponents<MeshletMesh3d>,
     mut stopped_hiding: RemovedComponents<NotShadowCaster>,
 ) {
@@ -79,5 +86,124 @@ pub fn collect_meshlet_shadow_caster_changes(
             changes.boxes.extend(before);
             changes.boxes.extend(now);
         }
+    }
+}
+
+/// Adds the assemblies ([`MeshletAssembly3d`]) that changed since the last frame, or whose prototype
+/// did, to [`ShadowCasterChanges`]. Their bounds come from the render world, a frame or more after
+/// it first drew them.
+pub(crate) fn collect_meshlet_assembly_shadow_changes(
+    mut changes: ResMut<ShadowCasterChanges>,
+    mut casting: Local<EntityHashMap<(u32, WorldBox)>>,
+    mut seen: Local<EntityHashMap<u32>>,
+    bounds: Res<MeshletAssemblyBounds>,
+    changed: Query<
+        Entity,
+        (
+            With<MeshletAssembly3d>,
+            Or<(
+                Changed<MeshletAssembly3d>,
+                Changed<GlobalTransform>,
+                Changed<InheritedVisibility>,
+                Added<NotShadowCaster>,
+            )>,
+        ),
+    >,
+    assemblies: Query<(
+        Entity,
+        &MeshletAssembly3d,
+        &GlobalTransform,
+        &InheritedVisibility,
+        Has<NotShadowCaster>,
+    )>,
+    mut removed: RemovedComponents<MeshletAssembly3d>,
+    mut stopped_hiding: RemovedComponents<NotShadowCaster>,
+) {
+    let bounds = bounds.0.lock().unwrap();
+    let mut todo: EntityHashSet = changed.iter().collect();
+    todo.extend(removed.read());
+    todo.extend(stopped_hiding.read());
+    // Prototypes that were built, rebuilt or dropped since the last frame.
+    let now: EntityHashMap<u32> = bounds.iter().map(|(e, (built, _))| (*e, *built)).collect();
+    if *seen != now {
+        todo.extend(
+            assemblies
+                .iter()
+                .filter(|(_, assembly, ..)| seen.get(&assembly.0) != now.get(&assembly.0))
+                .map(|(entity, ..)| entity),
+        );
+        *seen = now;
+    }
+    for entity in todo {
+        let now = match assemblies.get(entity) {
+            Ok((_, assembly, transform, visibility, not_caster))
+                if visibility.get() && !not_caster =>
+            {
+                bounds
+                    .get(&assembly.0)
+                    .map(|(built, aabb)| (*built, WorldBox::from_aabb(aabb, transform)))
+            }
+            _ => None,
+        };
+        let before = match now {
+            Some(now) => casting.insert(entity, now),
+            None => casting.remove(&entity),
+        };
+        if before != now {
+            changes.boxes.extend(before.map(|(_, world_box)| world_box));
+            changes.boxes.extend(now.map(|(_, world_box)| world_box));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::{App, Update};
+    use bevy_camera::visibility::Visibility;
+    use core::mem;
+
+    #[test]
+    fn an_assembly_reports_its_box_when_its_prototype_is_built_or_it_moves() {
+        let mut app = App::new();
+        let bounds = MeshletAssemblyBounds::default();
+        app.init_resource::<ShadowCasterChanges>()
+            .insert_resource(bounds.clone())
+            .add_systems(Update, collect_meshlet_assembly_shadow_changes);
+        let prototype = app.world_mut().spawn_empty().id();
+        let assembly = app
+            .world_mut()
+            .spawn((MeshletAssembly3d(prototype), InheritedVisibility::VISIBLE))
+            .id();
+        let frame = |app: &mut App| {
+            app.update();
+            mem::take(&mut app.world_mut().resource_mut::<ShadowCasterChanges>().boxes)
+        };
+        assert!(frame(&mut app).is_empty(), "not drawn yet");
+
+        let unit = Aabb::from_min_max(bevy_math::Vec3::NEG_ONE, bevy_math::Vec3::ONE);
+        bounds.0.lock().unwrap().insert(prototype, (1, unit));
+        let boxes = frame(&mut app);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].max, Vec3A::ONE);
+        assert!(frame(&mut app).is_empty(), "a still frame");
+
+        // The same box, but other parts in it.
+        bounds.0.lock().unwrap().insert(prototype, (2, unit));
+        assert_eq!(frame(&mut app).len(), 2);
+
+        app.world_mut()
+            .entity_mut(assembly)
+            .insert(GlobalTransform::from_xyz(5.0, 0.0, 0.0));
+        let boxes = frame(&mut app);
+        assert_eq!(boxes.len(), 2, "the old and the new box");
+        assert_eq!(boxes[1].max.x, 6.0);
+
+        app.world_mut().entity_mut(assembly).insert(NotShadowCaster);
+        assert_eq!(frame(&mut app).len(), 1, "it stopped casting");
+        app.world_mut()
+            .entity_mut(assembly)
+            .insert(Visibility::Hidden);
+        assert!(frame(&mut app).is_empty());
     }
 }

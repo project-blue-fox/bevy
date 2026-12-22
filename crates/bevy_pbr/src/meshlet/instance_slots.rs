@@ -125,12 +125,30 @@ pub(crate) fn plan_upload(len: u32, capacity: Option<u32>, dirty: &mut Vec<u32>)
     }
 }
 
-/// One value per slot, kept on the CPU and in a GPU buffer that only receives written slots.
+/// A [`SlotBuffer`]'s size on the GPU: the slots the CPU writes, then those compute passes do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotCapacity {
+    pub(crate) cpu: u32,
+    pub(crate) gpu: u32,
+}
+
+impl SlotCapacity {
+    /// The CPU slots a buffer of this size (`None`: no buffer yet) can take, `None` when it has to be
+    /// made again anyway because its GPU range should be `gpu` slots.
+    fn usable(this: Option<Self>, gpu: u32) -> Option<u32> {
+        this.filter(|capacity| capacity.gpu == gpu)
+            .map(|capacity| capacity.cpu)
+    }
+}
+
+/// One value per slot, kept on the CPU and in a GPU buffer that only receives written slots. Behind
+/// the CPU's slots the buffer can have a range only the GPU writes ([`Self::reserve_gpu_slots`]).
 pub struct SlotBuffer<T> {
     label: &'static str,
     values: Vec<T>,
     dirty: Vec<u32>,
-    buffer: Option<(Buffer, u32)>,
+    buffer: Option<(Buffer, SlotCapacity)>,
+    gpu_slots: u32,
 }
 
 impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
@@ -140,6 +158,7 @@ impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
             values: Vec::new(),
             dirty: Vec::new(),
             buffer: None,
+            gpu_slots: 0,
         }
     }
 
@@ -172,12 +191,24 @@ impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
         self.values.len() as u32
     }
 
+    /// Slots the GPU gets for itself behind the CPU's, from the next upload on. A change makes the
+    /// buffer again and uploads every slot. The range moves when the CPU's slots outgrow theirs; its
+    /// contents do not survive that.
+    pub(crate) fn reserve_gpu_slots(&mut self, slots: u32) {
+        self.gpu_slots = slots;
+    }
+
+    /// The buffer's size: the GPU range starts at `cpu`.
+    pub(crate) fn capacity(&self) -> Option<SlotCapacity> {
+        self.buffer.as_ref().map(|(_, capacity)| *capacity)
+    }
+
     /// Uploads the written slots; returns the bytes uploaded.
     pub(crate) fn write_buffer(&mut self, device: &RenderDevice, queue: &RenderQueue) -> u64 {
         let stride = T::SHADER_SIZE.get();
         let plan = plan_upload(
             self.len(),
-            self.buffer.as_ref().map(|(_, capacity)| *capacity),
+            SlotCapacity::usable(self.capacity(), self.gpu_slots),
             &mut self.dirty,
         );
         let ranges = match plan {
@@ -185,10 +216,14 @@ impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
             UploadPlan::Grow { capacity } => {
                 let buffer = device.create_buffer(&BufferDescriptor {
                     label: Some(self.label),
-                    size: u64::from(capacity) * stride,
+                    size: (u64::from(capacity) + u64::from(self.gpu_slots)) * stride,
                     usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
+                let capacity = SlotCapacity {
+                    cpu: capacity,
+                    gpu: self.gpu_slots,
+                };
                 self.buffer = Some((buffer, capacity));
                 vec![0..self.len()]
             }
@@ -288,6 +323,21 @@ mod tests {
             UploadPlan::Ranges(vec![3..6, 40..41])
         );
         assert!(dirty.is_empty(), "slot 100 is past the end and dropped");
+    }
+
+    #[test]
+    fn the_buffer_is_made_again_when_its_gpu_range_changes() {
+        let built = Some(SlotCapacity { cpu: 64, gpu: 128 });
+        let mut dirty = vec![2];
+        let plan =
+            |gpu, dirty: &mut Vec<u32>| plan_upload(3, SlotCapacity::usable(built, gpu), dirty);
+        assert_eq!(plan(128, &mut dirty), UploadPlan::Ranges(vec![2..3]));
+        assert_eq!(plan(256, &mut dirty), UploadPlan::Grow { capacity: 64 });
+        assert_eq!(
+            plan(0, &mut dirty),
+            UploadPlan::Grow { capacity: 64 },
+            "without a range the buffer holds the CPU's slots only"
+        );
     }
 
     #[test]
