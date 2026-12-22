@@ -42,6 +42,10 @@ const HARD_EDGE_COS: f32 = 0.5;
 /// counted into its error (see [`lost_area_error`]). A closed surface loses a few percent at most.
 const LOST_AREA_SHARE: f32 = 0.1;
 
+/// A solid mesh with at most this share of its positions on open edges has an outline, which is kept at
+/// every level (see [`lock_outline`]). With more, it is made of strips and loose pieces.
+const OUTLINE_SHARE: f32 = 0.5;
+
 /// Default vertex position quantization factor for use with [`MeshletMesh::from_mesh`].
 ///
 /// Snaps vertices to the nearest 1/16th of a centimeter (1/2^4).
@@ -84,7 +88,8 @@ impl MeshletMesh {
     /// Process a [`Mesh`] to generate a [`MeshletMesh`].
     ///
     /// Coarser levels merge vertices at one position whose normals are less than 60 degrees apart. UV
-    /// seams and harder edges stay.
+    /// seams and harder edges stay, and so does the outline of a mesh that is not closed, so that tiles
+    /// that share an edge do not part.
     ///
     /// This process is very slow, and should be done ahead of time, and not at runtime. It uses no
     /// random numbers: the same build of the program makes the same bytes from the same input.
@@ -123,12 +128,12 @@ impl MeshletMesh {
     /// vertex of `mesh`, or empty for none) are kept at every level of detail: simplification never
     /// moves or removes them, nor any vertex at the same position.
     ///
-    /// Bevy only locks the borders between the meshlet groups of one mesh. The open borders of a
-    /// mesh simplify along themselves, so two meshes that meet along a shared edge (terrain tiles,
-    /// modular pieces) crack apart as soon as either draws a coarser level. Locking the shared edge's
-    /// vertices in both meshes (with the same quantization and transforms as described on
-    /// [`MeshletMesh::from_mesh`]) keeps the edge identical at every level, like Nanite does with open
-    /// boundaries. Locked vertices cost triangles at the coarse levels, so lock only what must match.
+    /// Two meshes that meet along a shared edge (terrain tiles, modular pieces) crack apart if either
+    /// simplifies that edge. The outline of a mesh, its edges with a single triangle, stays without the
+    /// caller's locks, unless more than half of the mesh's positions are on such edges (strips and loose
+    /// pieces). Lock other vertices that must match in both meshes, with the same quantization and
+    /// transforms as described on [`MeshletMesh::from_mesh`]. Locked vertices cost triangles at the
+    /// coarse levels, so lock only what must match.
     pub fn from_mesh_with_locks(
         mesh: &Mesh,
         vertex_position_quantization_factor: u8,
@@ -207,6 +212,13 @@ impl MeshletMesh {
             .filter(|(_, locked)| **locked)
         {
             position_user_locks[position_only_vertex_remap[vertex_id] as usize] = true;
+        }
+        if !options.preserve_card_area {
+            lock_outline(
+                &indices,
+                &position_only_vertex_remap,
+                &mut position_user_locks,
+            );
         }
 
         // Build further LODs
@@ -1048,6 +1060,42 @@ fn group_meshlets(
         group.meshlets.push(meshlet_id);
     }
     groups
+}
+
+/// Locks the outline of a solid mesh: the positions on edges that only one triangle uses.
+///
+/// Two tiles that share an edge choose their levels on their own, so each has to keep that edge as it
+/// is, else they part. A closed mesh has no such edge. In strips and loose pieces nearly every vertex is
+/// on one: locked, they would have no coarser level, so they stay free.
+fn lock_outline(
+    indices: &[u32],
+    position_only_vertex_remap: &[u32],
+    position_user_locks: &mut [bool],
+) {
+    let mut edges = HashMap::<(u32, u32), u32>::default();
+    let mut used = vec![false; position_user_locks.len()];
+    for triangle in indices.as_chunks::<3>().0 {
+        let [a, b, c] = triangle.map(|v| position_only_vertex_remap[v as usize]);
+        for (a, b) in [(a, b), (b, c), (c, a)] {
+            used[a as usize] = true;
+            if a != b {
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut outline = vec![false; position_user_locks.len()];
+    for ((a, b), triangles) in edges {
+        if triangles == 1 {
+            outline[a as usize] = true;
+            outline[b as usize] = true;
+        }
+    }
+    let count = |flags: &[bool]| flags.iter().filter(|&&flag| flag).count() as f32;
+    if count(&outline) <= count(&used) * OUTLINE_SHARE {
+        for (lock, outline) in position_user_locks.iter_mut().zip(outline) {
+            *lock |= outline;
+        }
+    }
 }
 
 fn lock_group_borders(
@@ -2059,6 +2107,7 @@ pub enum MeshToMeshletMeshConversionError {
 mod tests {
     use super::*;
     use bevy_mesh::VertexAttributeValues;
+    use std::collections::BTreeSet;
 
     const SPACING: f32 = 0.5;
     const SIDE: usize = 65;
@@ -2116,34 +2165,122 @@ mod tests {
     }
 
     #[test]
-    fn locked_border_vertices_survive_every_level() {
-        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+    fn locked_vertices_survive_every_level() {
+        // A row in the middle: the grid's outline stays without the caller's locks.
         let mesh = grid();
-        let locks: Vec<bool> = (0..SIDE * SIDE)
-            .map(|k| border(k % SIDE, k / SIDE))
-            .collect();
-        let free =
-            MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                .unwrap();
-        let locked = MeshletMesh::from_mesh_with_locks(
-            &mesh,
-            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
-            &locks,
-        )
-        .unwrap();
+        let row = SIDE / 2;
+        let locks: Vec<bool> = (0..SIDE * SIDE).map(|k| k / SIDE == row).collect();
+        let kept = |meshlets: &MeshletMesh| {
+            let z = row as f32 * SPACING;
+            let row_at = |error| {
+                let positions =
+                    attribute3(&meshlets.coarse_mesh(error).0, Mesh::ATTRIBUTE_POSITION);
+                let row = positions.into_iter().filter(|p| p.z == z);
+                row.map(|p| p.x.to_bits()).collect::<BTreeSet<_>>().len()
+            };
+            meshlets.lod_errors().into_iter().map(row_at).min().unwrap()
+        };
+        let (free, locked) = (build_solid(&mesh, &[]), build_solid(&mesh, &locks));
         let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
         assert!(
             free.meshlets.len() > level_0 && locked.meshlets.len() > level_0,
             "the grid simplifies into coarser levels, locked or not"
         );
-        assert!(
-            longest_border_edge(&free) > 1.0,
-            "without locks the open border simplifies along itself"
+        assert!(kept(&free) < SIDE / 2, "without locks the row simplifies");
+        assert_eq!(kept(&locked), SIDE, "with locks every level keeps the row");
+        for meshlets in [&free, &locked] {
+            assert_eq!(
+                longest_border_edge(meshlets),
+                1.0,
+                "every level keeps the outline"
+            );
+        }
+    }
+
+    /// The part of [`grid`] between two columns, as a mesh of its own.
+    fn tile(first: usize, last: usize) -> Mesh {
+        let mut mesh = grid();
+        let column = |v: usize| v % SIDE;
+        let indices: Vec<u32> = mesh
+            .indices()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|t| t.iter().all(|&v| (first..=last).contains(&column(v))))
+            .flatten()
+            .map(|&v| v as u32)
+            .collect();
+        mesh.insert_indices(Indices::U32(indices));
+        mesh
+    }
+
+    #[test]
+    fn neighbouring_tiles_keep_their_shared_edge() {
+        let middle = SIDE / 2;
+        let edge = |mesh: &Mesh| {
+            let x = middle as f32 * SPACING;
+            let mut edges: Vec<[[u32; 3]; 2]> = open_edges(mesh)
+                .into_iter()
+                .filter(|(a, b)| a.x == x && b.x == x)
+                .map(|(a, b)| {
+                    let mut edge = [a, b].map(|p| p.to_array().map(f32::to_bits));
+                    edge.sort();
+                    edge
+                })
+                .collect();
+            edges.sort();
+            edges
+        };
+        let [left, right] = [tile(0, middle), tile(middle, SIDE - 1)].map(|t| build_solid(&t, &[]));
+        let finest = edge(&left.coarse_mesh(0.0).0);
+        assert_eq!(finest.len(), SIDE - 1);
+        for tile in [&left, &right] {
+            let coarsest = triangle_count(&tile.coarse_mesh(f32::MAX).0);
+            assert!(
+                coarsest * 3 < triangle_count(&tile.coarse_mesh(0.0).0),
+                "the tile gets coarser levels: {coarsest} triangles"
+            );
+            for error in tile.lod_errors() {
+                assert!(
+                    edge(&tile.coarse_mesh(error).0) == finest,
+                    "the shared edge moved at error {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loose_strips_are_not_locked() {
+        // Every vertex of a strip is on its open edges: locked, it would have no coarser level.
+        let strips = 40;
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        for strip in 0..strips {
+            let first = positions.len() as u32;
+            for step in 0..=60 {
+                for side in 0..2 {
+                    positions.push([step as f32 * 0.1, 0.0, strip as f32 + side as f32 * 0.3]);
+                }
+            }
+            for a in (0..60).map(|step| first + step * 2) {
+                indices.extend([a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            }
+        }
+        let count = positions.len();
+        let mesh = solid(
+            positions,
+            vec![[0.0, 1.0, 0.0]; count],
+            vec![[0.0, 0.0]; count],
+            indices,
         );
-        assert_eq!(
-            longest_border_edge(&locked),
-            1.0,
-            "with locks every level keeps every border vertex"
+        let coarsest = build_solid(&mesh, &[]).coarse_mesh(f32::MAX).0;
+        assert!(
+            triangle_count(&coarsest) * 4 < triangle_count(&mesh),
+            "{} of {} triangles",
+            triangle_count(&coarsest),
+            triangle_count(&mesh)
         );
     }
 
