@@ -1,9 +1,11 @@
 use super::{
     capacity::{MeshletCapacityReport, MeshletInstanceStats},
-    instance_slots::{SlotBuffer, SlotCapacity, SlotTable},
+    instance_slots::{DepthCounts, SlotBuffer, SlotCapacity, SlotChanges, SlotTable},
     meshlet_mesh_manager::MeshletMeshManager,
     raster_bins::MeshletRasterBins,
-    resource_manager::{instance_visibility_words, InstanceView, ShadowCasting},
+    resource_manager::{
+        follow_instance_visibility_words, instance_visibility_words, InstanceView, ShadowCasting,
+    },
     MeshletInstanceTemplate, MeshletMesh, MeshletMesh3d,
 };
 use crate::{
@@ -25,7 +27,7 @@ use bevy_math::{Affine3A, Vec3};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     material_bind_groups::RenderMaterialBindings,
-    render_resource::{Buffer, Face, ShaderType, StorageBuffer},
+    render_resource::{Buffer, Face, ShaderType},
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, MainEntityHashSet},
     MainWorld,
@@ -111,9 +113,11 @@ pub struct InstanceManager {
     pending: MainEntityHashSet,
     /// Slots extraction wrote: their material state is refreshed in the queue systems.
     extracted_slots: Vec<u32>,
-    /// Bumped when an effective visibility (layers, shadow flag, free or hidden) changed or the slot
-    /// count did: the per-view visibility bits are rebuilt then only.
-    visibility_generation: u64,
+    /// Slots whose effective visibility (layers, shadow flag, free or hidden) changed, and new and
+    /// freed ones: the per-view visibility bits follow them.
+    visibility_changes: SlotChanges,
+    /// Slots per BVH depth, for `max_bvh_depth`.
+    bvh_depths: DepthCounts,
     /// World boxes of meshlet shadow casters that changed in the last extraction (the old and the
     /// new box), for invalidating virtual shadow map pages.
     pub(crate) shadow_box_changes: Vec<WorldBox>,
@@ -141,16 +145,57 @@ pub struct InstanceManager {
     material_face_flags: HashMap<UntypedAssetId, MeshFlags>,
 }
 
-/// A view's instance visibility bits, rebuilt only when the instances' visibility or the view's
-/// layers changed.
-#[derive(Default)]
+/// A view's instance visibility bits. They follow the slots that changed since the view was last
+/// drawn; a new view, one with other layers or one that missed too many changes is built whole.
 pub struct InstanceVisibilityBits {
-    words: StorageBuffer<Vec<u32>>,
+    words: SlotBuffer<u32>,
+    /// The generation the bits are at, and the view they are for.
     built_for: Option<(u64, RenderLayers, InstanceView)>,
 }
 
+impl Default for InstanceVisibilityBits {
+    fn default() -> Self {
+        Self {
+            words: SlotBuffer::new("meshlet_view_instance_visibility"),
+            built_for: None,
+        }
+    }
+}
+
 impl InstanceVisibilityBits {
-    /// The bits for `layers` in a `view`, uploaded if they changed.
+    /// Brings the CPU's words up to date for `layers` in a `view`.
+    fn follow(
+        &mut self,
+        instance_manager: &InstanceManager,
+        layers: &RenderLayers,
+        view: InstanceView,
+    ) {
+        let changes = &instance_manager.visibility_changes;
+        let instances = &instance_manager.instances;
+        let generation = changes.generation();
+        let changed = match &self.built_for {
+            Some((seen, seen_layers, seen_view)) if seen_layers == layers && *seen_view == view => {
+                if *seen == generation {
+                    return;
+                }
+                changes
+                    .since(*seen)
+                    .filter(|changed| changed.len() <= follow_limit(instances.len()))
+            }
+            _ => None,
+        };
+        match changed {
+            Some(changed) => {
+                follow_instance_visibility_words(&mut self.words, instances, changed, layers, view);
+            }
+            None => self
+                .words
+                .replace(instance_visibility_words(instances, layers, view)),
+        }
+        self.built_for = Some((generation, layers.clone(), view));
+    }
+
+    /// The bits for `layers` in a `view`, the words that changed uploaded.
     pub(crate) fn update(
         &mut self,
         instance_manager: &InstanceManager,
@@ -159,16 +204,8 @@ impl InstanceVisibilityBits {
         device: &RenderDevice,
         queue: &RenderQueue,
     ) -> Buffer {
-        let key = (instance_manager.visibility_generation, layers.clone(), view);
-        if self.built_for.as_ref() != Some(&key) || self.words.buffer().is_none() {
-            self.words
-                .set_label(Some("meshlet_view_instance_visibility"));
-            *self.words.get_mut() =
-                instance_visibility_words(&instance_manager.instances, layers, view);
-            self.words.write_buffer(device, queue);
-            instance_manager.add_upload_bytes(4 * self.words.get().len() as u64);
-            self.built_for = Some(key);
-        }
+        self.follow(instance_manager, layers, view);
+        instance_manager.add_upload_bytes(self.words.write_buffer(device, queue));
         self.words.buffer().unwrap().clone()
     }
 }
@@ -266,7 +303,8 @@ impl InstanceManager {
             slot_states: Vec::new(),
             pending: MainEntityHashSet::default(),
             extracted_slots: Vec::new(),
-            visibility_generation: 0,
+            visibility_changes: SlotChanges::default(),
+            bvh_depths: DepthCounts::default(),
             shadow_box_changes: Vec::new(),
             frame_upload_bytes: AtomicU64::new(0),
 
@@ -297,7 +335,7 @@ impl InstanceManager {
                 RenderLayers::none(),
                 ShadowCasting::None,
             ));
-            self.visibility_generation += 1;
+            self.visibility_changes.push(slot);
         }
         let mut flags = if instance.not_shadow_receiver {
             MeshFlags::empty()
@@ -362,6 +400,7 @@ impl InstanceManager {
             self.shadow_box_changes
                 .extend(state.caster_box.iter().chain(caster_box.iter()));
         }
+        self.bvh_depths.replace(state.bvh_depth, instance.bvh_depth);
         *state = SlotState {
             kind: instance.kind,
             layers: instance.layers,
@@ -460,6 +499,7 @@ impl InstanceManager {
         };
         let state = mem::replace(&mut self.slot_states[slot as usize], SlotState::FREE);
         self.shadow_box_changes.extend(state.caster_box);
+        self.bvh_depths.replace(state.bvh_depth, 0);
         if let Some(material) = state.material {
             self.forget_material_slot(material);
         }
@@ -468,7 +508,7 @@ impl InstanceManager {
             RenderLayers::none(),
             ShadowCasting::None,
         );
-        self.visibility_generation += 1;
+        self.visibility_changes.push(slot);
         let len = self.slots.len();
         if (len as usize) < self.slot_states.len() {
             self.slot_states.truncate(len as usize);
@@ -491,21 +531,22 @@ impl InstanceManager {
         }
     }
 
-    /// After extraction: the slot count, and the deepest BVH when something changed.
-    pub(crate) fn finish_extraction(&mut self, changed: bool) {
+    /// Before extraction: forgets last frame's changes. A view that missed more of the visibility
+    /// ones than are worth following is built whole anyway.
+    pub(crate) fn begin_extraction(&mut self) {
+        self.shadow_box_changes.clear();
+        self.visibility_changes
+            .trim(follow_limit(self.instances.len()));
+    }
+
+    /// After extraction: the slot count and the deepest BVH.
+    pub(crate) fn finish_extraction(&mut self) {
         self.scene_instance_count = if self.mesh_uploaded {
             self.slots.len()
         } else {
             0
         };
-        if changed {
-            self.max_bvh_depth = self
-                .slot_states
-                .iter()
-                .map(|state| state.bvh_depth)
-                .max()
-                .unwrap_or(0);
-        }
+        self.max_bvh_depth = self.bvh_depths.max();
     }
 
     /// Get the material ID for a [`crate::Material`]. A material keeps its ID while a meshlet
@@ -769,7 +810,7 @@ impl InstanceManager {
         if effective.1 != layers || effective.2 != casting {
             effective.1 = layers;
             effective.2 = casting;
-            self.visibility_generation += 1;
+            self.visibility_changes.push(slot);
         }
         if *self.instance_raster_bins.get(slot) != raster_bin {
             self.instance_raster_bins.set(slot, raster_bin);
@@ -788,6 +829,11 @@ impl InstanceManager {
             uniform.flags = flags;
         }
     }
+}
+
+/// Changes a view follows one by one; with more, building its bits whole is cheaper.
+fn follow_limit(slots: usize) -> usize {
+    slots / 4 + 64
 }
 
 /// The raster bin of an instance whose material has a masked bin (`None` while it is not ready); no
@@ -885,7 +931,7 @@ pub fn extract_meshlet_mesh_entities(
 ) {
     let instance_manager = instance_manager.as_mut();
     report.set_instances(instance_manager.take_stats());
-    instance_manager.shadow_box_changes.clear();
+    instance_manager.begin_extraction();
     instance_manager
         .view_instance_visibility
         .retain(|view_entity, _| render_entities.contains(*view_entity));
@@ -960,8 +1006,6 @@ pub fn extract_meshlet_mesh_entities(
         again.sort_unstable();
         again.dedup();
     }
-    let mut changed = !gone.is_empty();
-
     let mut extract = |(
         entity,
         meshlet_mesh,
@@ -986,7 +1030,6 @@ pub fn extract_meshlet_mesh_entities(
         bool,
     )| {
         let entity = MainEntity::from(entity);
-        changed = true;
         // Hidden instances keep their slot; without one they need none.
         if !visibility.get() {
             instance_manager.hide_instance(entity);
@@ -1049,7 +1092,7 @@ pub fn extract_meshlet_mesh_entities(
     for entity in gone {
         instance_manager.remove_instance(entity);
     }
-    instance_manager.finish_extraction(changed || full_rescan);
+    instance_manager.finish_extraction();
 }
 
 #[cfg(test)]
@@ -1115,7 +1158,7 @@ mod tests {
         );
         let mut redrawn = |bin: Option<Option<u32>>, prepared_again: &[UntypedAssetId]| {
             manager.track_materials(&materials);
-            manager.finish_extraction(true);
+            manager.finish_extraction();
             manager.shadow_box_changes.clear();
             let mut bins = MeshletRasterBins::default();
             if let Some(bin) = bin {
@@ -1156,7 +1199,7 @@ mod tests {
         let mut bins = MeshletRasterBins::default();
         let mut redrawn = |materials: &RenderMaterialInstances, bins: &MeshletRasterBins| {
             manager.track_materials(materials);
-            manager.finish_extraction(true);
+            manager.finish_extraction();
             manager.shadow_box_changes.clear();
             manager.refresh_materials(
                 bins,
@@ -1214,7 +1257,7 @@ mod tests {
     /// One frame after extraction: the queue refresh, then the slots each buffer uploads (as if into
     /// large enough buffers).
     fn frame(manager: &mut InstanceManager) -> u32 {
-        manager.finish_extraction(true);
+        manager.finish_extraction();
         manager.refresh_materials(
             &MeshletRasterBins::default(),
             &RenderMaterialBindings::default(),
@@ -1258,9 +1301,12 @@ mod tests {
                     manager.set_instance(entity(i), of(i));
                 }
                 frame(&mut manager);
-                let mut built = manager.visibility_generation;
+                let mut view = InstanceVisibilityBits::default();
+                view.follow(&manager, &layers, InstanceView::Camera);
+                view.words.dirty_mut().clear();
                 let (mut depth, mut bits) = (Vec::new(), Vec::new());
                 for n in 0..FRAMES {
+                    manager.begin_extraction();
                     for i in (0..changed).map(|j| j * (total / changed.max(1))) {
                         if n % 2 == 0 {
                             manager.hide_instance(entity(i));
@@ -1269,26 +1315,29 @@ mod tests {
                         }
                     }
                     let start = Instant::now();
-                    manager.finish_extraction(changed > 0);
+                    manager.finish_extraction();
                     depth.push(start.elapsed());
                     manager.refresh_materials(
                         &MeshletRasterBins::default(),
                         &RenderMaterialBindings::default(),
                         &HashSet::default(),
                     );
+                    // The words and what is encoded for the upload, without the queue's copy.
                     let start = Instant::now();
-                    if built != manager.visibility_generation {
-                        built = manager.visibility_generation;
-                        let words = instance_visibility_words(
-                            &manager.instances,
-                            &layers,
-                            InstanceView::Camera,
-                        );
-                        let mut data = bevy_render::render_resource::encase::StorageBuffer::new(
-                            Vec::<u8>::new(),
-                        );
-                        data.write(&words).unwrap();
-                        core::hint::black_box(data);
+                    view.follow(&manager, &layers, InstanceView::Camera);
+                    let len = view.words.values().len() as u32;
+                    if let UploadPlan::Ranges(ranges) =
+                        plan_upload(len, Some(len), view.words.dirty_mut())
+                    {
+                        for range in ranges {
+                            let words =
+                                &view.words.values()[range.start as usize..range.end as usize];
+                            let mut data = bevy_render::render_resource::encase::StorageBuffer::new(
+                                Vec::<u8>::new(),
+                            );
+                            data.write(&words.to_vec()).unwrap();
+                            core::hint::black_box(data);
+                        }
                     }
                     bits.push(start.elapsed());
                 }
@@ -1301,6 +1350,192 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Uploads the bits as the GPU gets them: into `gpu`, a buffer of `capacity` words.
+    fn upload(bits: &mut InstanceVisibilityBits, gpu: &mut Vec<u32>) {
+        let values = bits.words.values().to_vec();
+        let capacity = (!gpu.is_empty()).then(|| gpu.len() as u32);
+        match plan_upload(values.len() as u32, capacity, bits.words.dirty_mut()) {
+            UploadPlan::Nothing => {}
+            UploadPlan::Grow { capacity } => {
+                *gpu = values.clone();
+                gpu.resize(capacity as usize, 0);
+            }
+            UploadPlan::Ranges(ranges) => {
+                for range in ranges {
+                    let range = range.start as usize..range.end as usize;
+                    gpu[range.clone()].copy_from_slice(&values[range]);
+                }
+            }
+        }
+    }
+
+    /// Random shows, hides, removals, layer, caster, kind, depth and material bin changes over many
+    /// frames: what each view's buffer holds equals a full rebuild, and the deepest BVH is the
+    /// deepest of all slots. The views are drawn every frame, rarely, or from a later frame on; one
+    /// changes its layers.
+    #[test]
+    fn view_bits_follow_random_changes_like_a_rebuild() {
+        let material = UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(9),
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(below)) as u32
+        };
+        let mut manager = InstanceManager::new();
+        let mut materials = RenderMaterialInstances::default();
+        // Camera, shadow, rare camera, late shadow, and one whose layers change.
+        let mut views: Vec<(InstanceVisibilityBits, Vec<u32>)> =
+            (0..5).map(|_| Default::default()).collect();
+        let (mut followed, mut largest) = (0, 0);
+        for frame_number in 0..600_u32 {
+            manager.begin_extraction();
+            // Entities the frame picks from: few, then past several word buffer capacities, then
+            // few again, so the slot count grows and shrinks.
+            let (pool, edits, remove_share) = match frame_number {
+                0..100 => (90, random(8), 2),
+                100..250 => (9000, 200, 1),
+                250..400 => (9000, random(4), 3),
+                400..450 => (9000, 300, 9),
+                _ => (400, random(30), 4),
+            };
+            for _ in 0..edits {
+                let id = entity(random(pool));
+                match random(10) {
+                    n if n < remove_share => manager.remove_instance(id),
+                    9 => manager.hide_instance(id),
+                    _ => {
+                        let mut extracted = instance(0.0, 0.0);
+                        extracted.bvh_depth = 1 + random(1 + frame_number % 13);
+                        extracted.layers = RenderLayers::layer(random(3) as usize);
+                        extracted.not_shadow_caster = random(4) == 0;
+                        if random(20) == 0 {
+                            extracted.kind = SlotKind::Assembly;
+                        }
+                        manager.set_instance(id, extracted);
+                        if random(4) == 0 {
+                            materials.instances.insert(
+                                id,
+                                crate::RenderMaterialInstance {
+                                    asset_id: material,
+                                    last_change_tick: materials.current_change_tick,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            // As an unchanged slot: the last ones removed lower the count past free ones.
+            if frame_number % 37 == 36 {
+                for i in (0..pool).rev().take(pool as usize / 2) {
+                    manager.remove_instance(entity(i));
+                }
+            }
+            manager.finish_extraction();
+            manager.track_materials(&materials);
+            let mut bins = MeshletRasterBins::default();
+            match random(12) {
+                0 => {
+                    bins.material_bins.insert(material, None);
+                }
+                1..6 => {
+                    bins.material_bins.insert(material, Some(1));
+                }
+                _ => {}
+            }
+            manager.refresh_materials(
+                &bins,
+                &RenderMaterialBindings::default(),
+                &HashSet::default(),
+            );
+            largest = largest.max(manager.instances.len());
+
+            assert_eq!(
+                manager.max_bvh_depth,
+                manager
+                    .slot_states
+                    .iter()
+                    .map(|state| state.bvh_depth)
+                    .max()
+                    .unwrap_or(0),
+                "frame {frame_number}"
+            );
+            for (index, (bits, gpu)) in views.iter_mut().enumerate() {
+                let drawn = match index {
+                    2 => random(9) == 0,
+                    3 => frame_number >= 300,
+                    _ => true,
+                };
+                if !drawn {
+                    continue;
+                }
+                let layers = match index {
+                    4 => RenderLayers::layer((frame_number / 50) as usize % 3),
+                    _ => RenderLayers::from_layers(&[0, 1]),
+                };
+                let view = if index % 2 == 0 {
+                    InstanceView::Camera
+                } else {
+                    InstanceView::Shadow
+                };
+                if let Some((seen, ..)) = &bits.built_for {
+                    followed += usize::from(
+                        *seen != manager.visibility_changes.generation()
+                            && manager.visibility_changes.since(*seen).is_some(),
+                    );
+                }
+                bits.follow(&manager, &layers, view);
+                upload(bits, gpu);
+                let rebuilt = instance_visibility_words(&manager.instances, &layers, view);
+                assert_eq!(
+                    bits.words.values(),
+                    rebuilt,
+                    "frame {frame_number} view {index}"
+                );
+                assert_eq!(
+                    gpu[..rebuilt.len()],
+                    rebuilt,
+                    "uploaded, frame {frame_number} view {index}"
+                );
+            }
+        }
+        assert!(
+            largest > 4096,
+            "the word buffer grew past its first sizes: {largest}"
+        );
+        assert!(followed > 200, "views followed the log: {followed}");
+    }
+
+    #[test]
+    fn view_bits_follow_the_changed_slots_only() {
+        let mut manager = InstanceManager::new();
+        for i in 0..200 {
+            manager.set_instance(entity(i), instance(0.0, 0.0));
+        }
+        frame(&mut manager);
+        let layers = RenderLayers::default();
+        let mut bits = InstanceVisibilityBits::default();
+        let mut gpu = Vec::new();
+        bits.follow(&manager, &layers, InstanceView::Camera);
+        upload(&mut bits, &mut gpu);
+        bits.follow(&manager, &layers, InstanceView::Camera);
+        assert!(bits.words.dirty_mut().is_empty(), "a still frame");
+
+        // Hidden behind the log's back: only a look at every slot would see it.
+        manager.instances[5].1 = RenderLayers::none();
+        manager.begin_extraction();
+        manager.hide_instance(entity(70));
+        frame(&mut manager);
+        bits.follow(&manager, &layers, InstanceView::Camera);
+        assert!(!visible(bits.words.values(), 70));
+        assert!(visible(bits.words.values(), 5), "slot 5 was not read");
+        assert_eq!(*bits.words.dirty_mut(), [2], "slot 70's word");
     }
 
     #[test]
@@ -1344,11 +1579,11 @@ mod tests {
             manager.set_instance(entity(i), instance(0.0, 0.0));
         }
         frame(&mut manager);
-        let generation = manager.visibility_generation;
+        let generation = manager.visibility_changes.generation();
         manager.hide_instance(entity(1));
         manager.remove_instance(entity(2));
         frame(&mut manager);
-        assert!(manager.visibility_generation > generation);
+        assert!(manager.visibility_changes.generation() > generation);
         assert_eq!(manager.scene_instance_count, 4, "slot 3 is still in use");
         let all = RenderLayers::from_layers(&[0, 1, 2, 3]);
         let words = instance_visibility_words(&manager.instances, &all, InstanceView::Shadow);
@@ -1401,17 +1636,17 @@ mod tests {
             ..instance(0.0, 0.0)
         };
         manager.set_instance(entity(0), of_kind(SlotKind::Assembly));
-        manager.finish_extraction(true);
+        manager.finish_extraction();
         assert_eq!(
             manager.scene_instance_count, 0,
             "the mesh buffers are still empty, a bind group of them is invalid"
         );
         manager.set_instance(entity(1), of_kind(SlotKind::Template));
-        manager.finish_extraction(true);
+        manager.finish_extraction();
         assert_eq!(manager.scene_instance_count, 2);
         // The buffers keep their size.
         manager.remove_instance(entity(1));
-        manager.finish_extraction(true);
+        manager.finish_extraction();
         assert_eq!(manager.scene_instance_count, 1);
     }
 
@@ -1463,7 +1698,7 @@ mod tests {
         let mut drawn = |bin: Option<u32>, slot: u32, prepared_again: &[UntypedAssetId]| {
             manager.track_materials(&materials);
             manager.get_material_id(material);
-            manager.finish_extraction(true);
+            manager.finish_extraction();
             let mut bins = MeshletRasterBins::default();
             if let Some(bin) = bin {
                 bins.material_bins.insert(material, Some(bin));
