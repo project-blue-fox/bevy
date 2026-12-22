@@ -50,7 +50,8 @@ pub struct MeshletAssembly {
     /// The far representation: templates (one per material) drawn at the assembly's own transform.
     /// Empty: always near.
     pub far: Vec<Entity>,
-    /// The joints wind moves the parts about. Not used yet.
+    /// The joints [`MeshletAssemblyWind`](super::MeshletAssemblyWind) turns the parts about. May be
+    /// empty: the assembly then only leans as a whole.
     pub bones: Vec<MeshletAssemblyBone>,
     /// How far the far representation's surface is from the parts', in metres at scale 1.
     pub far_error: f32,
@@ -62,13 +63,17 @@ pub struct MeshletAssembly {
 pub struct MeshletPartPlacement {
     /// The [`MeshletInstanceTemplate`] entity whose mesh and material the part uses.
     pub template: Entity,
-    /// The part's bone, an index into [`MeshletAssembly::bones`]. Not used yet.
+    /// The part's bone, an index into [`MeshletAssembly::bones`]: the part follows it rigidly. An
+    /// index past the end is no bone.
     pub bone: u16,
+    /// How much the part flutters in the wind about its own origin, on top of what its bone does: 0.0
+    /// not at all, 1.0 as leaves.
+    pub flutter: f32,
     /// Where the part is in the assembly, at rest.
     pub transform: Affine3A,
 }
 
-/// A joint of a [`MeshletAssembly`], for wind. Not used yet.
+/// A joint of a [`MeshletAssembly`] that the wind turns (`assembly_wind.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
 #[reflect(Default, Clone, Debug, PartialEq)]
 pub struct MeshletAssemblyBone {
@@ -77,8 +82,19 @@ pub struct MeshletAssemblyBone {
     pub parent: Option<u16>,
     /// The joint, in the assembly's space.
     pub pivot: Vec3,
-    /// How much the bone resists the wind: 1.0 is normal, higher moves less.
+    /// Where the bone points from its joint, in the assembly's space, of any length: the wind pushes
+    /// the tip. A bone without a direction does not turn.
+    pub direction: Vec3,
+    /// How much the bone resists the wind: 0.0 gives way freely, 1.0 and above does not turn.
     pub stiffness: f32,
+}
+
+impl MeshletAssemblyBone {
+    /// The share of [`MeshletAssemblyWind::branch`](super::MeshletAssemblyWind::branch) the bone
+    /// turns by.
+    pub(crate) fn give(&self) -> f32 {
+        1.0 - self.stiffness.clamp(0.0, 1.0)
+    }
 }
 
 /// Draws a [`MeshletAssembly`] at this entity's transform.
