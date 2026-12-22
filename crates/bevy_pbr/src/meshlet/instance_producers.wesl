@@ -12,6 +12,7 @@ import package::render::mesh_types::{
     MESH_FLAGS_MESHLET_TWO_SIDED_BIT,
     MESH_FLAGS_SHADOW_RECEIVER_BIT,
     MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT,
+    MESH_FLAGS_VSM_DYNAMIC_BIT,
 };
 
 struct ProducerRange {
@@ -79,6 +80,7 @@ fn write_meshlet_instance_of(
     let owner_flags = producer_instance_uniforms[owner_slot].flags;
     var flags = mesh.flags & (MESH_FLAGS_MESHLET_CULL_FRONT_BIT | MESH_FLAGS_MESHLET_TWO_SIDED_BIT);
     flags |= mesh.flags & owner_flags & MESH_FLAGS_SHADOW_RECEIVER_BIT;
+    flags |= owner_flags & MESH_FLAGS_VSM_DYNAMIC_BIT;
     if determinant > 0.0 {
         flags |= MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT;
     }

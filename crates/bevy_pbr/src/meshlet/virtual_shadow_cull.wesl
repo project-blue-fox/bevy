@@ -11,9 +11,11 @@ import package::meshlet::bindings::{
     get_aabb_error, get_aabb_child_offset, MeshletInstanceAabb, INSTANCE_NOT_DRAWN, MeshletRasterBins,
     MASKED_SOFTWARE_RASTER_BIT,
 };
+import package::meshlet::virtual_shadow_pages::{RestTransforms, casts_at_rest, is_dynamic_caster};
 import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
-    PAGE_SIZE, MASK_STATIC_RENDER, VirtualShadowUniform, mask_level_size, mask_mip_offset,
+    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
+    VirtualShadowUniform, entry_index, mask_level_size, mask_mip_offset, page_slot,
 };
 import bevy_render::maths::affine3_to_square;
 
@@ -68,7 +70,8 @@ struct Constants {
 var<immediate> constants: Constants;
 
 @group(0) @binding(0) var<uniform> vsm: VirtualShadowUniform;
-@group(0) @binding(1) var<storage, read> page_table: array<u32>;
+/// Dynamic casters mark their pages (`ENTRY_DYNAMIC_NEXT`).
+@group(0) @binding(1) var<storage, read_write> page_table: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read> render_mask: array<u32>;
 @group(0) @binding(3) var<storage, read> instance_uniforms: array<Mesh>;
 @group(0) @binding(4) var<storage, read> instance_visibility: array<u32>;
@@ -86,6 +89,7 @@ var<immediate> constants: Constants;
 /// draw has to cover (`pack_rect`), for the raster's clip distances. Clusters past its length are drawn
 /// unclipped.
 @group(0) @binding(15) var<storage, read_write> raster_rects: array<vec2<u32>>;
+@group(0) @binding(16) var<storage, read> rest_transforms: RestTransforms;
 
 // `cull_clusters` only: the raster bin of each instance (0: opaque), the map's bins and the masked clusters
 // waiting for their bin (`virtual_shadow_bins.wesl`).
@@ -129,10 +133,16 @@ fn cull_begin() {
     state.masked_software = 0u;
 }
 
-/// Whether the static casters of any page of `level_index` in the region-relative page rectangle
-/// `lo..=hi` are rendered this frame, from the render mask's mips (at most 3 x 3 words read). Meshlet
-/// instances are static casters: pages that render only their dynamic casters skip them.
-fn rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
+/// The pages an instance draws into: a static caster into those whose static casters are rendered this
+/// frame, a dynamic one into every page that is rendered.
+fn page_class(instance_id: u32) -> u32 {
+    let dynamic = is_dynamic_caster(instance_uniforms[instance_id].flags, vsm.flags);
+    return select(MASK_STATIC_RENDER, MASK_RENDER, dynamic);
+}
+
+/// Whether any page of `level_index` in the region-relative page rectangle `lo..=hi` has one of
+/// `class_bits` (`MASK_*`), from the render mask's mips (at most 3 x 3 words read).
+fn rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>, class_bits: u32) -> bool {
     let n = vsm.pages_per_side;
     var mip = 0u;
     while any(((hi - lo) >> vec2(mip)) > vec2(1u)) {
@@ -144,7 +154,7 @@ fn rect_needs_render(level_index: u32, lo: vec2<u32>, hi: vec2<u32>) -> bool {
     let base = level_index * mask_level_size(n) + mask_mip_offset(n, mip);
     for (var y = a.y; y <= b.y; y += 1u) {
         for (var x = a.x; x <= b.x; x += 1u) {
-            if (render_mask[base + y * size + x] & MASK_STATIC_RENDER) != 0u {
+            if (render_mask[base + y * size + x] & class_bits) != 0u {
                 return true;
             }
         }
@@ -214,14 +224,14 @@ fn best_split(
     return best;
 }
 
-/// Whether a page of `level_index` in the region-relative page rectangle `rect` renders its static
-/// casters this frame (mip 0).
-fn pages_render(level_index: u32, rect: vec4<u32>) -> bool {
+/// Whether a page of `level_index` in the region-relative page rectangle `rect` has one of `class_bits`
+/// (mip 0).
+fn pages_render(level_index: u32, rect: vec4<u32>, class_bits: u32) -> bool {
     let n = vsm.pages_per_side;
     let base = level_index * mask_level_size(n);
     for (var y = rect.y; y <= rect.w; y += 1u) {
         for (var x = rect.x; x <= rect.z; x += 1u) {
-            if (render_mask[base + y * n + x] & MASK_STATIC_RENDER) != 0u {
+            if (render_mask[base + y * n + x] & class_bits) != 0u {
                 return true;
             }
         }
@@ -229,26 +239,26 @@ fn pages_render(level_index: u32, rect: vec4<u32>) -> bool {
     return false;
 }
 
-/// `rect` shrunk along its edges to the pages that render (`pages_render`).
-fn tighten(level_index: u32, rect: vec4<u32>) -> vec4<u32> {
+/// `rect` shrunk along its edges to the pages of `pages_render`.
+fn tighten(level_index: u32, rect: vec4<u32>, class_bits: u32) -> vec4<u32> {
     var r = rect;
-    while r.y < r.w && !pages_render(level_index, vec4(r.x, r.y, r.z, r.y)) {
+    while r.y < r.w && !pages_render(level_index, vec4(r.x, r.y, r.z, r.y), class_bits) {
         r.y += 1u;
     }
-    while r.w > r.y && !pages_render(level_index, vec4(r.x, r.w, r.z, r.w)) {
+    while r.w > r.y && !pages_render(level_index, vec4(r.x, r.w, r.z, r.w), class_bits) {
         r.w -= 1u;
     }
-    while r.x < r.z && !pages_render(level_index, vec4(r.x, r.y, r.x, r.w)) {
+    while r.x < r.z && !pages_render(level_index, vec4(r.x, r.y, r.x, r.w), class_bits) {
         r.x += 1u;
     }
-    while r.z > r.x && !pages_render(level_index, vec4(r.z, r.y, r.z, r.w)) {
+    while r.z > r.x && !pages_render(level_index, vec4(r.z, r.y, r.z, r.w), class_bits) {
         r.z -= 1u;
     }
     return r;
 }
 
-/// The pages of `level_index` whose static casters render this frame under the light-space bounds
-/// `bounds` (`light_bounds`), for the clip distances of a hardware-rasterized cluster: without, its
+/// The pages of `level_index` with one of `class_bits` under the light-space bounds `bounds`
+/// (`light_bounds`), for the clip distances of a hardware-rasterized cluster: without, its
 /// triangles rasterize over the level wherever they reach (a floor of Sponza or a street of the Bistro
 /// over millions of texels), although only a few pages under it render. As the standard meshes'
 /// `vsm_footprint_render_rects` in `mesh_preprocess.wesl` (keep the two alike): the set cells on the
@@ -256,7 +266,7 @@ fn tighten(level_index: u32, rect: vec4<u32>) -> vec4<u32> {
 /// a row or column when they cover at most half of it (the pages a moving camera renders are strips
 /// along the region's edges), their edges tightened to the pages. `a.zw < a.xy` when no page renders
 /// (the cluster is culled: the coarse mask tests of the BVH let it through).
-fn render_rects(level_index: u32, bounds: vec4<f32>) -> RenderRects {
+fn render_rects(level_index: u32, bounds: vec4<f32>, class_bits: u32) -> RenderRects {
     let none = vec4(1u, 1u, 0u, 0u);
     var out = RenderRects(none, none);
     let level = vsm.levels[level_index];
@@ -283,7 +293,7 @@ fn render_rects(level_index: u32, bounds: vec4<f32>) -> RenderRects {
     var cols: array<u32, RECT_GRID>;
     for (var y = 0u; y < grid.y; y += 1u) {
         for (var x = 0u; x < grid.x; x += 1u) {
-            if (render_mask[base + (a.y + y) * size + a.x + x] & MASK_STATIC_RENDER) != 0u {
+            if (render_mask[base + (a.y + y) * size + a.x + x] & class_bits) != 0u {
                 rows[y] |= 1u << x;
                 cols[x] |= 1u << y;
             }
@@ -310,7 +320,7 @@ fn render_rects(level_index: u32, bounds: vec4<f32>) -> RenderRects {
         min(((cells.a.zw + a + 1u) << vec2(mip)) - 1u, hi),
     );
     if mip > 0u {
-        out.a = tighten(level_index, out.a);
+        out.a = tighten(level_index, out.a, class_bits);
     }
     if all(cells.b.zw >= cells.b.xy) {
         out.b = vec4(
@@ -318,14 +328,14 @@ fn render_rects(level_index: u32, bounds: vec4<f32>) -> RenderRects {
             min(((cells.b.zw + a + 1u) << vec2(mip)) - 1u, hi),
         );
         if mip > 0u {
-            out.b = tighten(level_index, out.b);
+            out.b = tighten(level_index, out.b, class_bits);
         }
     }
     // The mask mips are coarser than pages: a box over a rendered cell may hold no rendered page.
-    if !pages_render(level_index, out.b) {
+    if !pages_render(level_index, out.b, class_bits) {
         out.b = none;
     }
-    if !pages_render(level_index, out.a) {
+    if !pages_render(level_index, out.a, class_bits) {
         out.a = out.b;
         out.b = none;
     }
@@ -347,8 +357,8 @@ fn light_bounds(aabb: MeshletAabb, world_from_local: mat4x4<f32>) -> vec4<f32> {
     return vec4(center - half, center + half);
 }
 
-/// Whether a box touches a page of `level_index` that is rendered this frame.
-fn box_needs_render(aabb: MeshletAabb, world_from_local: mat4x4<f32>, level_index: u32) -> bool {
+/// Whether a box touches a page of `level_index` with one of `class_bits`.
+fn box_needs_render(aabb: MeshletAabb, world_from_local: mat4x4<f32>, level_index: u32, class_bits: u32) -> bool {
     let level = vsm.levels[level_index];
     let bounds = light_bounds(aabb, world_from_local);
     let page_size = level.texel_size * f32(PAGE_SIZE);
@@ -362,6 +372,7 @@ fn box_needs_render(aabb: MeshletAabb, world_from_local: mat4x4<f32>, level_inde
         level_index,
         vec2<u32>(clamp(lo, vec2(0), vec2(last))),
         vec2<u32>(clamp(hi, vec2(0), vec2(last))),
+        class_bits,
     );
 }
 
@@ -386,8 +397,28 @@ fn dispatch_index(workgroup_id: vec3<u32>, num_workgroups: vec3<u32>, local_invo
     return (workgroup_id.y * num_workgroups.x + workgroup_id.x) * 128u + local_invocation_index;
 }
 
+/// Where the map draws an instance, as the rasters' `caster_world_from_local`.
 fn world_from_local(instance_id: u32) -> mat4x4<f32> {
+    if casts_at_rest(instance_uniforms[instance_id].flags, vsm.flags) {
+        return affine3_to_square(rest_transforms.world_from_local[instance_id - rest_transforms.first_instance]);
+    }
     return affine3_to_square(instance_uniforms[instance_id].world_from_local);
+}
+
+/// Marks the mapped pages of `level_index` in the region-relative rectangle `pages` as overlapped by a
+/// dynamic caster this frame, as `vsm_mark_dynamic` in `mesh_preprocess.wesl`: they render again next
+/// frame. Nothing for an empty rectangle.
+fn mark_dynamic(level_index: u32, pages: vec4<u32>) {
+    let n = vsm.pages_per_side;
+    let origin = vsm.levels[level_index].origin_page;
+    for (var y = pages.y; y <= pages.w; y += 1u) {
+        for (var x = pages.x; x <= pages.z; x += 1u) {
+            let e = entry_index(level_index, page_slot(origin + vec2<i32>(vec2(x, y)), n), n);
+            if (atomicLoad(&page_table[e]) & (ENTRY_MAPPED | ENTRY_DYNAMIC_NEXT)) == ENTRY_MAPPED {
+                atomicOr(&page_table[e], ENTRY_DYNAMIC_NEXT);
+            }
+        }
+    }
 }
 
 fn push_bvh_node(write_to_a: bool, value: InstancedOffset) {
@@ -429,8 +460,16 @@ fn cull_instances(
     let aabb = MeshletAabb(instance_aabb.center, instance_aabb.half_extent);
     let transform = world_from_local(instance_id);
     let root = instance_bvh_root_nodes[instance_id];
+    let class_bits = page_class(instance_id);
+    let dynamic = class_bits == MASK_RENDER;
+    let bounds = light_bounds(aabb, transform);
     for (var level = 0u; level < vsm.level_count; level += 1u) {
-        if box_needs_render(aabb, transform, level) {
+        if dynamic {
+            let pages = render_rects(level, bounds, MASK_REQUESTED);
+            mark_dynamic(level, pages.a);
+            mark_dynamic(level, pages.b);
+        }
+        if box_needs_render(aabb, transform, level, class_bits) {
             atomicAdd(&state.instance_entries, 1u);
             push_bvh_node(true, InstancedOffset(instance_id | (level << LEVEL_SHIFT), root));
         }
@@ -469,7 +508,7 @@ fn cull_bvh(
 
     let transform = world_from_local(instance_id);
     // A coarser LOD in an ancestor is enough when the parent error is below a texel.
-    if error_is_imperceptible(parent_error, transform, level) || !box_needs_render(aabb, transform, level) {
+    if error_is_imperceptible(parent_error, transform, level) || !box_needs_render(aabb, transform, level, page_class(instance_id)) {
         return;
     }
 
@@ -511,7 +550,7 @@ fn cull_clusters(
     let error = get_aabb_error(&aabb_error_offset);
     let transform = world_from_local(instance_id);
     // The cluster's own error must be below a texel (its parent's was not, or the BVH stopped).
-    if !error_is_imperceptible(error, transform, level) || !box_needs_render(aabb, transform, level) {
+    if !error_is_imperceptible(error, transform, level) || !box_needs_render(aabb, transform, level, page_class(instance_id)) {
         return;
     }
 
@@ -532,7 +571,7 @@ fn cull_clusters(
         }
     } else {
         // Clipped to the pages it covers: one draw, or two for pages in two strips.
-        let rects = render_rects(level, bounds);
+        let rects = render_rects(level, bounds, page_class(instance_id));
         if any(rects.a.zw < rects.a.xy) {
             return;
         }

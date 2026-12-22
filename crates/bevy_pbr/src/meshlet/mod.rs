@@ -2,6 +2,7 @@
 
 mod assembly;
 mod assembly_manager;
+mod assembly_wind;
 mod asset;
 mod capacity;
 #[cfg(feature = "meshlet_processor")]
@@ -37,6 +38,7 @@ pub use self::assembly::{
     MeshletAssembly, MeshletAssembly3d, MeshletAssemblyBone, MeshletInstanceTemplate,
     MeshletPartPlacement,
 };
+pub use self::assembly_wind::MeshletAssemblyWind;
 pub use self::asset::{
     MeshletMesh, MeshletMeshLoader, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
@@ -59,6 +61,7 @@ use self::{
         prepare_meshlet_assembly_bind_groups, update_meshlet_assemblies, AssemblyManager,
         MeshletAssemblyBounds,
     },
+    assembly_wind::{extract_meshlet_assembly_wind, AssemblyWinds},
     gpu_instances::extract_meshlet_gpu_instance_budget,
     instance_manager::extract_meshlet_mesh_entities,
     lod_error::extract_meshlet_lod_error,
@@ -218,6 +221,7 @@ impl Plugin for MeshletPlugin {
             .insert_resource(reported_boxes.clone())
             .init_resource::<MeshletLodError>()
             .init_resource::<MeshletGpuInstanceBudget>()
+            .init_resource::<MeshletAssemblyWind>()
             .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
             .add_systems(
                 bevy_app::PostUpdate,
@@ -264,6 +268,7 @@ impl Plugin for MeshletPlugin {
             .insert_resource(uploaded_bounds)
             .insert_resource(reported_boxes)
             .init_resource::<MeshletGpuInstanceBudget>()
+            .init_resource::<AssemblyWinds>()
             .init_resource::<MeshletRasterBins>()
             .init_resource::<MeshletLodError>()
             .insert_resource(capacity_report)
@@ -314,6 +319,7 @@ impl Plugin for MeshletPlugin {
                     (extract_meshlet_mesh_entities, extract_meshlet_assemblies).chain(),
                     extract_meshlet_lod_error,
                     extract_meshlet_gpu_instance_budget,
+                    extract_meshlet_assembly_wind,
                 ),
             )
             .add_systems(
@@ -331,7 +337,8 @@ impl Plugin for MeshletPlugin {
                     prepare_meshlet_assembly_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     update_meshlet_assemblies.in_set(MeshletProducerSystems::Reserve),
                     virtual_shadow::prepare_meshlet_virtual_shadow_resources
-                        .in_set(RenderSystems::PrepareBindGroups),
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .after(prepare_meshlet_assembly_bind_groups),
                     virtual_shadow::collect_meshlet_virtual_shadow_changes
                         .in_set(RenderSystems::PrepareResources)
                         .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),

@@ -8,15 +8,16 @@
 //! assembly when it changes, as any instance, and nothing for its parts.
 
 use super::{
+    assembly_wind::{AssemblyWinds, GpuWind},
     asset::MeshletAabb,
     gpu_instances::{GpuRangePlan, PartCounts},
     instance_manager::{DrawnTemplate, ExtractedInstance, InstanceManager, SlotKind},
     instance_producers::{MeshletInstanceProducers, MeshletProducerId},
     instance_slots::{SlotBuffer, SlotTable},
     MeshletAssembly, MeshletAssembly3d, MeshletGpuInstanceBudget, MeshletLodError,
-    NoMeshletRendering,
+    MeshletPartPlacement, NoMeshletRendering,
 };
-use crate::{PreviousGlobalTransform, StandInGroup};
+use crate::{virtual_shadows::ViewVirtualShadowMap, PreviousGlobalTransform, StandInGroup};
 use alloc::sync::Arc;
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_camera::{
@@ -25,7 +26,7 @@ use bevy_camera::{
     Camera3d, MainPassResolutionOverride,
 };
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_light::{NotShadowCaster, NotShadowReceiver, WorldBox};
+use bevy_light::{DynamicShadowCaster, NotShadowCaster, NotShadowReceiver, WorldBox};
 use bevy_math::{Affine3, Affine3A, Affine3Ext, Vec3, Vec3A, Vec4, Vec4Swizzles};
 use bevy_platform::sync::Mutex;
 use bevy_render::{
@@ -71,6 +72,42 @@ struct GpuPrototype {
 struct GpuPart {
     assembly_from_part: [Vec4; 3],
     template_slot: u32,
+    /// Index into the shader's `bones`, or [`GpuBone::NO_BONE`].
+    bone: u32,
+    flutter: f32,
+}
+
+/// `Bone` of the shader.
+#[derive(ShaderType, Clone, Copy, Debug, PartialEq)]
+struct GpuBone {
+    pivot: Vec3,
+    /// As [`GpuPart::bone`].
+    parent: u32,
+    /// Of length 1, or 0.
+    direction: Vec3,
+    give: f32,
+}
+
+impl GpuBone {
+    const NO_BONE: u32 = u32::MAX;
+}
+
+/// The bones of an assembly, whose first gets the index `first`.
+fn gpu_bones(assembly: &MeshletAssembly, first: u32) -> impl Iterator<Item = GpuBone> + '_ {
+    assembly
+        .bones
+        .iter()
+        .enumerate()
+        .map(move |(i, bone)| GpuBone {
+            pivot: bone.pivot,
+            // A parent that is not before its child would make the shader's walk to the root a circle.
+            parent: match bone.parent {
+                Some(parent) if usize::from(parent) < i => first + u32::from(parent),
+                _ => GpuBone::NO_BONE,
+            },
+            direction: bone.direction.normalize_or_zero(),
+            give: bone.give(),
+        })
 }
 
 /// `Camera` of the shader.
@@ -92,13 +129,23 @@ struct GpuParams {
     dispatch_width: u32,
     lod_error_pixels: f32,
     camera_count: u32,
+    rest_transforms: u32,
+    wind: GpuWind,
+    previous_wind: GpuWind,
     #[shader(size(runtime))]
     cameras: Vec<GpuCamera>,
 }
 
 /// Bytes of the shader's `State`, and of its counters, which are read back.
 const STATE_SIZE: u64 = (5 + 128) * 4;
+/// Bytes of the shader's `Wish`.
+const WISH_SIZE: u64 = 3 * 4;
 pub(crate) const COUNTERS_SIZE: u64 = 4 * 4;
+
+/// Bytes of the shader's `RestTransforms` for `instances`.
+pub(crate) const fn rest_transforms_size(instances: u32) -> u64 {
+    16 + 48 * instances as u64
+}
 
 /// A prototype in the render world.
 struct Prototype {
@@ -157,18 +204,22 @@ impl Prototype {
     }
 
     /// Appends the loaded representations' parts, and makes the shader's prototype and the bounds.
-    fn build(&mut self, parts: &mut Vec<GpuPart>) -> GpuPrototype {
+    fn build(&mut self, parts: &mut Vec<GpuPart>, bones: &mut Vec<GpuBone>) -> GpuPrototype {
+        let first_bone = bones.len() as u32;
+        bones.extend(gpu_bones(&self.assembly, first_bone));
+        let bone_count = self.assembly.bones.len();
         let (mut min, mut max) = (Vec3A::INFINITY, Vec3A::NEG_INFINITY);
         let mut add = |templates: &[(MainEntity, Option<DrawnTemplate>)],
-                       placements: &mut dyn Iterator<Item = (Entity, Affine3A)>|
+                       placements: &mut dyn Iterator<Item = MeshletPartPlacement>|
          -> (u32, u32) {
             let first = parts.len() as u32;
             if !loaded(templates) {
                 return (first, 0);
             }
-            for (template, transform) in placements {
+            for part in placements {
+                let transform = part.transform;
                 let found = templates
-                    .binary_search_by_key(&template, |(entity, _)| entity.id())
+                    .binary_search_by_key(&part.template, |(entity, _)| entity.id())
                     .ok();
                 let Some(drawn) = found.and_then(|i| templates[i].1) else {
                     continue;
@@ -185,24 +236,26 @@ impl Prototype {
                 parts.push(GpuPart {
                     assembly_from_part: Affine3::from(transform).to_transpose(),
                     template_slot: drawn.slot,
+                    bone: if usize::from(part.bone) < bone_count {
+                        first_bone + u32::from(part.bone)
+                    } else {
+                        GpuBone::NO_BONE
+                    },
+                    flutter: part.flutter,
                 });
             }
             (first, parts.len() as u32 - first)
         };
         let assembly = &self.assembly;
-        let (near_first, near_count) = add(
-            &self.near,
-            &mut assembly
-                .placements
-                .iter()
-                .map(|part| (part.template, part.transform)),
-        );
+        let (near_first, near_count) = add(&self.near, &mut assembly.placements.iter().copied());
         let (far_first, far_count) = add(
             &self.far,
-            &mut assembly
-                .far
-                .iter()
-                .map(|template| (*template, Affine3A::IDENTITY)),
+            &mut assembly.far.iter().map(|template| MeshletPartPlacement {
+                template: *template,
+                bone: u16::MAX,
+                flutter: 0.0,
+                transform: Affine3A::IDENTITY,
+            }),
         );
         self.counts.near = near_count;
         self.counts.far = far_count;
@@ -254,12 +307,16 @@ pub(crate) struct AssemblyManager {
 
     gpu_prototypes: StorageBuffer<Vec<GpuPrototype>>,
     gpu_parts: StorageBuffer<Vec<GpuPart>>,
+    gpu_bones: StorageBuffer<Vec<GpuBone>>,
     params: StorageBuffer<GpuParams>,
-    /// Per assembly, its size on screen (`wishes`).
+    /// Per assembly, its size on screen and how much it sways (`wishes`).
     wishes: Option<Buffer>,
     /// Per instance of the GPU range, its assembly and part.
     work_items: Option<Buffer>,
     state: Option<Buffer>,
+    /// Per instance of the GPU range, where it rests while the wind has moved it: written for virtual
+    /// shadow maps only, whose cached pages hold the rest pose (`virtual_shadow_pages.wesl`).
+    rest_transforms: Option<Buffer>,
     bind_groups: Option<(BindGroup, BindGroup)>,
 }
 
@@ -269,6 +326,8 @@ impl AssemblyManager {
         gpu_prototypes.set_label(Some("meshlet_assembly_prototypes"));
         let mut gpu_parts = StorageBuffer::<Vec<GpuPart>>::default();
         gpu_parts.set_label(Some("meshlet_assembly_parts"));
+        let mut gpu_bones = StorageBuffer::<Vec<GpuBone>>::default();
+        gpu_bones.set_label(Some("meshlet_assembly_bones"));
         let mut params = StorageBuffer::<GpuParams>::default();
         params.set_label(Some("meshlet_assembly_params"));
         Self {
@@ -284,10 +343,12 @@ impl AssemblyManager {
             plan: GpuRangePlan::default(),
             gpu_prototypes,
             gpu_parts,
+            gpu_bones,
             params,
             wishes: None,
             work_items: None,
             state: None,
+            rest_transforms: None,
             bind_groups: None,
         }
     }
@@ -344,14 +405,25 @@ impl AssemblyManager {
             // Everything is packed again: prototypes are few and change rarely.
             let parts = self.gpu_parts.get_mut();
             let prototypes = self.gpu_prototypes.get_mut();
+            let bones = self.gpu_bones.get_mut();
             parts.clear();
             prototypes.clear();
+            bones.clear();
             let mut order: Vec<MainEntity> = self.prototypes.keys().copied().collect();
             order.sort_unstable();
             for entity in &order {
                 let prototype = self.prototypes.get_mut(entity).unwrap();
                 prototype.index = prototypes.len() as u32;
-                prototypes.push(prototype.build(parts));
+                prototypes.push(prototype.build(parts, bones));
+            }
+            if bones.is_empty() {
+                // A buffer cannot be empty.
+                bones.push(GpuBone {
+                    pivot: Vec3::ZERO,
+                    parent: GpuBone::NO_BONE,
+                    direction: Vec3::ZERO,
+                    give: 0.0,
+                });
             }
             self.changed = true;
 
@@ -407,6 +479,12 @@ impl AssemblyManager {
         self.state.as_ref()
     }
 
+    /// The rest transforms this frame's expansion writes, if it runs.
+    pub(crate) fn rest_transforms(&self) -> Option<&Buffer> {
+        self.bind_groups.as_ref()?;
+        self.rest_transforms.as_ref()
+    }
+
     /// Slots of the GPU range the assemblies may use.
     pub(crate) fn instance_limit(&self) -> u32 {
         self.plan.limit
@@ -422,6 +500,7 @@ type ChangedAssembly = Or<(
     Changed<RenderLayers>,
     Added<NotShadowReceiver>,
     Added<NotShadowCaster>,
+    Added<DynamicShadowCaster>,
     Changed<StandInGroup>,
 )>;
 
@@ -443,6 +522,7 @@ pub(crate) fn extract_meshlet_assemblies(
             Option<&RenderLayers>,
             Has<NotShadowReceiver>,
             Has<NotShadowCaster>,
+            Has<DynamicShadowCaster>,
             Option<&StandInGroup>,
         )>,
     >,
@@ -450,6 +530,7 @@ pub(crate) fn extract_meshlet_assemblies(
     mut removed_layers: Extract<RemovedComponents<RenderLayers>>,
     mut removed_not_receivers: Extract<RemovedComponents<NotShadowReceiver>>,
     mut removed_not_casters: Extract<RemovedComponents<NotShadowCaster>>,
+    mut removed_dynamic_casters: Extract<RemovedComponents<DynamicShadowCaster>>,
     mut removed_stand_in_groups: Extract<RemovedComponents<StandInGroup>>,
 ) {
     let (manager, instances) = (manager.as_mut(), instances.as_mut());
@@ -495,6 +576,7 @@ pub(crate) fn extract_meshlet_assemblies(
         .read()
         .chain(removed_not_receivers.read())
         .chain(removed_not_casters.read())
+        .chain(removed_dynamic_casters.read())
         .chain(removed_stand_in_groups.read())
         .filter(|entity| assemblies.contains(*entity))
         .chain(&changed)
@@ -510,6 +592,7 @@ pub(crate) fn extract_meshlet_assemblies(
             render_layers,
             not_shadow_receiver,
             not_shadow_caster,
+            dynamic_shadow_caster,
             stand_in_group,
         )) = assemblies.get(entity)
         else {
@@ -541,6 +624,7 @@ pub(crate) fn extract_meshlet_assemblies(
                 layers: render_layers.cloned().unwrap_or_default(),
                 not_shadow_receiver,
                 not_shadow_caster,
+                dynamic_shadow_caster,
                 stand_in_group: StandInGroup::gpu_value(stand_in_group),
             },
         );
@@ -610,7 +694,17 @@ fn queue_pipelines(
         "meshlet_assembly_expand_layout",
         &BindGroupLayoutEntries::sequential(
             ShaderStages::COMPUTE,
-            (read(), read(), read(), read(), read(), read()),
+            (
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                write(),
+            ),
         ),
     );
     let pipeline = |entry: &'static str, layout: &[&BindGroupLayoutDescriptor]| {
@@ -682,10 +776,12 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
     pipelines: Option<Res<AssemblyPipelines>>,
     pipeline_cache: Res<PipelineCache>,
     lod_error: Res<MeshletLodError>,
+    winds: Res<AssemblyWinds>,
     cameras: Query<
         (&ExtractedView, Option<&MainPassResolutionOverride>),
         (With<Camera3d>, Without<NoMeshletRendering>),
     >,
+    virtual_shadows: Query<(), With<ViewVirtualShadowMap>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
 ) {
@@ -699,8 +795,10 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
     if manager.gpu_prototypes.buffer().is_none() || manager.built != manager.uploaded {
         manager.gpu_prototypes.write_buffer(&device, &queue);
         manager.gpu_parts.write_buffer(&device, &queue);
-        uploaded +=
-            manager.gpu_prototypes.get().size().get() + manager.gpu_parts.get().size().get();
+        manager.gpu_bones.write_buffer(&device, &queue);
+        uploaded += manager.gpu_prototypes.get().size().get()
+            + manager.gpu_parts.get().size().get()
+            + manager.gpu_bones.get().size().get();
         manager.uploaded = manager.built;
     }
     instances.add_upload_bytes(uploaded);
@@ -716,6 +814,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             .partial_cmp(&b.position.to_array())
             .unwrap_or(core::cmp::Ordering::Equal)
     });
+    let rest_transforms = !virtual_shadows.is_empty();
     let params = GpuParams {
         reserved: range.slots,
         limit: manager.plan.limit.min(range.slots),
@@ -724,6 +823,9 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         dispatch_width: device.limits().max_compute_workgroups_per_dimension,
         lod_error_pixels: lod_error.pixels,
         camera_count: cameras.len() as u32,
+        rest_transforms: u32::from(rest_transforms),
+        wind: winds.now,
+        previous_wind: winds.previous,
         cameras,
     };
     if *manager.params.get() != params || manager.params.buffer().is_none() {
@@ -744,12 +846,17 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
     grown(
         &mut manager.wishes,
         "meshlet_assembly_wishes",
-        4 * u64::from(manager.slots.len()),
+        WISH_SIZE * u64::from(manager.slots.len()),
     );
     grown(
         &mut manager.work_items,
         "meshlet_assembly_work_items",
         8 * u64::from(range.slots),
+    );
+    grown(
+        &mut manager.rest_transforms,
+        "meshlet_assembly_rest_transforms",
+        rest_transforms_size(if rest_transforms { range.slots } else { 1 }),
     );
 
     let (
@@ -757,17 +864,21 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         Some(assemblies),
         Some(prototypes),
         Some(parts),
+        Some(bones),
         Some(wishes),
         Some(work_items),
         Some(state),
+        Some(rest_transforms),
     ) = (
         manager.params.binding(),
         manager.gpu_assemblies.binding(),
         manager.gpu_prototypes.binding(),
         manager.gpu_parts.binding(),
+        manager.gpu_bones.binding(),
         &manager.wishes,
         &manager.work_items,
         &manager.state,
+        &manager.rest_transforms,
     )
     else {
         return;
@@ -796,6 +907,9 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             parts,
             work_items.as_entire_binding(),
             state.as_entire_binding(),
+            wishes.as_entire_binding(),
+            bones,
+            rest_transforms.as_entire_binding(),
         )),
     );
     manager.bind_groups = Some((decide, expand));

@@ -221,6 +221,8 @@ pub(crate) struct ExtractedInstance {
     pub(crate) layers: RenderLayers,
     pub(crate) not_shadow_receiver: bool,
     pub(crate) not_shadow_caster: bool,
+    /// Assemblies only: a virtual shadow map draws the parts every frame instead of caching them.
+    pub(crate) dynamic_shadow_caster: bool,
     pub(crate) stand_in_group: u32,
 }
 
@@ -299,6 +301,9 @@ impl InstanceManager {
         if instance.transform.matrix3.determinant().is_sign_positive() {
             flags |= MeshFlags::SIGN_DETERMINANT_MODEL_3X3;
         }
+        if instance.dynamic_shadow_caster {
+            flags |= MeshFlags::VSM_DYNAMIC_CASTER;
+        }
         let transforms = MeshTransforms {
             world_from_local: instance.transform.into(),
             previous_world_from_local: instance.previous_transform.into(),
@@ -344,8 +349,10 @@ impl InstanceManager {
 
         let caster_box = instance.world_box.filter(|_| !instance.not_shadow_caster);
         let state = &mut self.slot_states[index];
-        // On other render layers other lights see it.
-        if state.caster_box != caster_box || state.layers != instance.layers {
+        // On other render layers other lights see it. A dynamic caster is not in what a virtual shadow
+        // map caches, a static one is.
+        let switched = (state.flags ^ flags.bits()) & MeshFlags::VSM_DYNAMIC_CASTER.bits() != 0;
+        if state.caster_box != caster_box || state.layers != instance.layers || switched {
             self.shadow_box_changes
                 .extend(state.caster_box.iter().chain(caster_box.iter()));
         }
@@ -1011,6 +1018,7 @@ pub fn extract_meshlet_mesh_entities(
                 layers: render_layers.cloned().unwrap_or_default(),
                 not_shadow_receiver,
                 not_shadow_caster,
+                dynamic_shadow_caster: false,
                 stand_in_group: StandInGroup::gpu_value(stand_in_group),
             },
         );
@@ -1154,6 +1162,7 @@ mod tests {
             layers: RenderLayers::default(),
             not_shadow_receiver: false,
             not_shadow_caster: false,
+            dynamic_shadow_caster: false,
             stand_in_group: 0,
         }
     }
@@ -1272,6 +1281,33 @@ mod tests {
             !manager.shadow_box_changes.is_empty(),
             "the light may not see it any more"
         );
+    }
+
+    #[test]
+    fn an_assembly_that_starts_or_stops_swaying_in_the_shadow_invalidates_it() {
+        let mut manager = InstanceManager::new();
+        let assembly = |dynamic_shadow_caster| {
+            let mut extracted = instance(0.0, 0.0);
+            extracted.kind = SlotKind::Assembly;
+            extracted.dynamic_shadow_caster = dynamic_shadow_caster;
+            extracted
+        };
+        manager.set_instance(entity(0), assembly(false));
+        frame(&mut manager);
+        for dynamic in [true, false] {
+            manager.shadow_box_changes.clear();
+            manager.set_instance(entity(0), assembly(dynamic));
+            assert!(
+                !manager.shadow_box_changes.is_empty(),
+                "cached pages have the parts, or lack them"
+            );
+            frame(&mut manager);
+            let flags = MeshFlags::from_bits_retain(manager.instance_uniforms.get(0).flags);
+            assert_eq!(flags.contains(MeshFlags::VSM_DYNAMIC_CASTER), dynamic);
+            manager.shadow_box_changes.clear();
+            manager.set_instance(entity(0), assembly(dynamic));
+            assert!(manager.shadow_box_changes.is_empty(), "nothing changed");
+        }
     }
 
     #[test]

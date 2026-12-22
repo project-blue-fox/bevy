@@ -7,21 +7,30 @@
 //! 2. `find_cut`: the smallest size at which the near representations still fit the budget.
 //! 3. `decide`: near or far per assembly, and one work item per part.
 //! 4. `write_args`: the workgroups the parts need, here and in every view's instance cull.
-//! 5. `expand`: the instances, one thread each.
+//! 5. `expand`: the instances, one thread each, where the wind has moved them.
 //!
 //! The histogram makes the budget independent of the order threads run in: the same scene and
 //! camera give the same decisions every frame, and the smallest assemblies go far first. The
-//! decision is mirrored in Rust, with its tests (`gpu_instances.rs`).
+//! decision is mirrored in Rust, with its tests (`gpu_instances.rs`), and so is the wind
+//! (`assembly_wind.rs`).
 
 import package::meshlet::instance_producers::{
-    hide_meshlet_instance, meshlet_dispatch_args, producer_instance_uniforms, write_meshlet_instance_of,
+    hide_meshlet_instance, meshlet_dispatch_args, producer_instance_uniforms, producer_range,
+    write_meshlet_instance_of,
 };
-import package::render::mesh_types::Mesh;
+import package::meshlet::virtual_shadow_pages::RestTransforms;
+import package::render::mesh_types::{Mesh, MESH_FLAGS_MESHLET_SWAYS_BIT};
 
 const NO_PROTOTYPE: u32 = 0xffffffffu;
 /// Histogram buckets, [`BUCKETS_PER_OCTAVE`] per doubling of the size on screen.
 const BUCKETS: u32 = 128u;
 const BUCKETS_PER_OCTAVE: f32 = 8.0;
+const NO_BONE: u32 = 0xffffffffu;
+/// `FADE_ERROR` of `assembly_wind.rs`: at rest up to the first, swaying fully from the second on, as
+/// multiples of the far error at which an assembly is drawn far.
+const FADE_ERROR: vec2<f32> = vec2(1.1, 1.6);
+/// `SAG` of `assembly_wind.rs`.
+const SAG: f32 = 0.3;
 
 struct Camera {
     position: vec3<f32>,
@@ -29,6 +38,22 @@ struct Camera {
     /// Pixels a length of 1 covers at distance 1 (perspective) or anywhere (orthographic).
     pixels_per_unit: f32,
     orthographic: u32,
+}
+
+/// `GpuWind` of `assembly_wind.rs`.
+struct Wind {
+    /// World x and z, of length 1.
+    direction: vec2<f32>,
+    /// 0 without wind.
+    amplitude: f32,
+    gust: f32,
+    time: f32,
+    frequency: f32,
+    sway: f32,
+    branch: f32,
+    flutter: f32,
+    /// Assemblies this far from every camera are at rest.
+    distance: f32,
 }
 
 struct Params {
@@ -45,6 +70,11 @@ struct Params {
     /// `MeshletLodError::pixels`.
     lod_error_pixels: f32,
     camera_count: u32,
+    /// 1 when a virtual shadow map reads `rest_transforms`.
+    rest_transforms: u32,
+    wind: Wind,
+    /// The last frame's, for the motion vectors.
+    previous_wind: Wind,
     cameras: array<Camera>,
 }
 
@@ -71,6 +101,29 @@ struct Part {
     assembly_from_part: mat3x4<f32>,
     /// The template's instance slot.
     template_slot: u32,
+    /// Index into `bones`, or `NO_BONE`.
+    bone: u32,
+    flutter: f32,
+}
+
+struct Bone {
+    /// The joint, in the assembly's space.
+    pivot: vec3<f32>,
+    /// Index into `bones`, below this one's own, or `NO_BONE`.
+    parent: u32,
+    /// Where it points from its joint, in the assembly's space.
+    direction: vec3<f32>,
+    /// How far it gives way to the wind, 0 to 1.
+    give: f32,
+}
+
+struct Wish {
+    /// 0 when the assembly wants to be far, else 1 + its bucket.
+    bucket: u32,
+    /// How many times its far error on screen is the one at which it is drawn far.
+    ratio: f32,
+    /// How much it sways, 0 to 1. After `decide` 0 for one that is drawn far.
+    sway: f32,
 }
 
 struct State {
@@ -101,8 +154,8 @@ struct WorkItem {
 
 // The decision (steps 1 to 4)
 @group(0) @binding(3) var<storage, read> assembly_uniforms: array<Mesh>;
-/// Per assembly: 0 when it wants to be far, else 1 + its bucket.
-@group(0) @binding(4) var<storage, read_write> wishes: array<u32>;
+/// Per assembly.
+@group(0) @binding(4) var<storage, read_write> wishes: array<Wish>;
 @group(0) @binding(5) var<storage, read_write> state: State;
 @group(0) @binding(6) var<storage, read_write> new_work_items: array<WorkItem>;
 /// The indirect arguments of `expand` and of the views' instance culls over the GPU range.
@@ -112,6 +165,9 @@ struct WorkItem {
 @group(0) @binding(3) var<storage, read> parts: array<Part>;
 @group(0) @binding(4) var<storage, read> work_items: array<WorkItem>;
 @group(0) @binding(5) var<storage, read> instance_count: u32;
+@group(0) @binding(6) var<storage, read> decided_wishes: array<Wish>;
+@group(0) @binding(7) var<storage, read> bones: array<Bone>;
+@group(0) @binding(8) var<storage, read_write> rest_transforms: RestTransforms;
 
 /// The index of the calling thread in a dispatch of `threads`-wide workgroups, in rows past the
 /// workgroup limit (`cull_shared.wesl`).
@@ -136,6 +192,12 @@ fn projected_error(camera: Camera, prototype: Prototype, world_from_assembly: ma
     return pixels / max(distance, camera.near);
 }
 
+/// 0 to 1, flat at both ends.
+fn ease(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 /// 0 for an assembly drawn far whatever the budget, else 1 + the bucket of its size: how many times
 /// larger than the threshold its far error is.
 fn wish(ratio: f32) -> u32 {
@@ -154,20 +216,30 @@ fn measure(
 ) {
     let id = thread_index(workgroup_id, num_workgroups, local, 64u);
     if id >= params.assembly_count { return; }
-    wishes[id] = 0u;
+    wishes[id] = Wish(0u, 0.0, 0.0);
     let assembly = assemblies[id];
     if assembly.prototype == NO_PROTOTYPE { return; }
     let prototype = prototypes[assembly.prototype];
-    // Nothing to choose from.
-    if prototype.near_count == 0u || prototype.far_count == 0u { return; }
+    if prototype.near_count == 0u { return; }
 
     let world_from_assembly = assembly_uniforms[assembly.instance_slot].world_from_local;
+    let center = vec4(prototype.center, 1.0) * world_from_assembly;
     var pixels = 0.0;
+    var sway = 0.0;
     for (var i = 0u; i < params.camera_count; i += 1u) {
-        pixels = max(pixels, projected_error(params.cameras[i], prototype, world_from_assembly));
+        let camera = params.cameras[i];
+        pixels = max(pixels, projected_error(camera, prototype, world_from_assembly));
+        let end = params.wind.distance;
+        sway = max(sway, ease((end - length(center - camera.position)) / max(end * 0.25, 1e-6)));
     }
-    let own = wish(pixels / params.lod_error_pixels);
-    wishes[id] = own;
+    // Nothing to choose from.
+    if prototype.far_count == 0u {
+        wishes[id].sway = sway;
+        return;
+    }
+    let ratio = pixels / params.lod_error_pixels;
+    let own = wish(ratio);
+    wishes[id] = Wish(own, ratio, sway);
     if own != 0u && prototype.near_count > prototype.far_count {
         atomicAdd(&state.near_parts[own - 1u], prototype.near_count - prototype.far_count);
     }
@@ -203,8 +275,15 @@ fn decide(
     if assembly.prototype == NO_PROTOTYPE { return; }
     let prototype = prototypes[assembly.prototype];
 
-    let own = wishes[id];
+    let own = wishes[id].bucket;
     let near = prototype.far_count == 0u || own > state.cut;
+    // At rest before the switch, wherever the budget puts it, so that the switch does not show.
+    if !near {
+        wishes[id].sway = 0.0;
+    } else if prototype.far_count != 0u {
+        let error = wishes[id].ratio / exp2(f32(state.cut) / BUCKETS_PER_OCTAVE);
+        wishes[id].sway *= ease((error - FADE_ERROR.x) / (FADE_ERROR.y - FADE_ERROR.x));
+    }
     let first = select(prototype.far_first, prototype.near_first, near);
     let count = select(prototype.far_count, prototype.near_count, near);
     if count == 0u { return; }
@@ -243,6 +322,66 @@ fn affine_mul(a: mat3x4<f32>, b: mat3x4<f32>) -> mat3x4<f32> {
     );
 }
 
+/// The sway with its gusts at `at` (x), and the flutter, -1 to 1 (y).
+fn waves(wind: Wind, at: vec3<f32>) -> vec2<f32> {
+    let t = wind.time * wind.frequency;
+    let phase = dot(at.xz, vec2(0.37, 0.21));
+    let sway = sin(t + phase) * 0.6 + sin(t * 2.3 + phase * 1.7) * 0.3;
+    let gust = 0.5 + 0.5 * sin(wind.time * 0.37 + at.x * 0.05 + at.z * 0.03);
+    return vec2(0.4 + 0.5 * sway + wind.gust * gust, sin(t * 5.1 + phase * 3.3));
+}
+
+/// Turns the affine transform `m` (as `affine_mul`) by the rotation vector `turn` about `pivot`.
+fn turn_about(m: mat3x4<f32>, pivot: vec3<f32>, turn: vec3<f32>) -> mat3x4<f32> {
+    let angle = length(turn);
+    if angle < 1e-6 { return m; }
+    let k = turn / angle;
+    let s = sin(angle);
+    let c = cos(angle);
+    let t = k * (1.0 - c);
+    let x = m[0] - vec4(0.0, 0.0, 0.0, pivot.x);
+    let y = m[1] - vec4(0.0, 0.0, 0.0, pivot.y);
+    let z = m[2] - vec4(0.0, 0.0, 0.0, pivot.z);
+    return mat3x4(
+        (c + t.x * k.x) * x + (t.x * k.y - s * k.z) * y + (t.x * k.z + s * k.y) * z + vec4(0.0, 0.0, 0.0, pivot.x),
+        (t.y * k.x + s * k.z) * x + (c + t.y * k.y) * y + (t.y * k.z - s * k.x) * z + vec4(0.0, 0.0, 0.0, pivot.y),
+        (t.z * k.x - s * k.y) * x + (t.z * k.y + s * k.x) * y + (c + t.z * k.z) * z + vec4(0.0, 0.0, 0.0, pivot.z),
+    );
+}
+
+/// Where `wind` has moved the part at `rest` of an assembly that sways by `sway`: see
+/// `assembly_wind.rs`. `rest` itself, bit for bit, without wind or sway.
+fn swayed(
+    wind: Wind,
+    sway: f32,
+    world_from_assembly: mat3x4<f32>,
+    part: Part,
+    rest: mat3x4<f32>,
+) -> mat3x4<f32> {
+    let amplitude = wind.amplitude * sway;
+    if amplitude == 0.0 { return rest; }
+    let push = vec3(wind.direction.x, -SAG, wind.direction.y);
+    var m = rest;
+    if part.flutter != 0.0 {
+        let origin = vec3(rest[0].w, rest[1].w, rest[2].w);
+        let angle = wind.flutter * part.flutter * amplitude * waves(wind, origin).y;
+        m = turn_about(m, origin, cross(vec3(0.0, 1.0, 0.0), push) * angle);
+    }
+    for (var i = part.bone; i != NO_BONE; i = bones[i].parent) {
+        let bone = bones[i];
+        let direction = vec4(bone.direction, 0.0) * world_from_assembly;
+        if bone.give == 0.0 || all(direction == vec3(0.0)) { continue; }
+        let joint = vec4(bone.pivot, 1.0) * world_from_assembly;
+        let wave = waves(wind, joint);
+        let angle = wind.branch * bone.give * amplitude * (wave.x + 0.15 * wave.y);
+        m = turn_about(m, joint, cross(normalize(direction), push) * angle);
+    }
+    let root = vec3(world_from_assembly[0].w, world_from_assembly[1].w, world_from_assembly[2].w);
+    let lean = push * (wind.sway * amplitude * waves(wind, root).x);
+    let height = m[1] - vec4(0.0, 0.0, 0.0, root.y);
+    return mat3x4(m[0] + lean.x * height, m[1] + lean.y * height, m[2] + lean.z * height);
+}
+
 @compute
 @workgroup_size(128)
 fn expand(
@@ -261,11 +400,24 @@ fn expand(
     let assembly_slot = assemblies[item.assembly].instance_slot;
     let world_from_assembly = producer_instance_uniforms[assembly_slot].world_from_local;
     let previous_world_from_assembly = producer_instance_uniforms[assembly_slot].previous_world_from_local;
+    let sway = decided_wishes[item.assembly].sway;
+    let rest = affine_mul(world_from_assembly, part.assembly_from_part);
+    let previous_rest = affine_mul(previous_world_from_assembly, part.assembly_from_part);
     write_meshlet_instance_of(
         index,
         part.template_slot,
         assembly_slot,
-        affine_mul(world_from_assembly, part.assembly_from_part),
-        affine_mul(previous_world_from_assembly, part.assembly_from_part),
+        swayed(params.wind, sway, world_from_assembly, part, rest),
+        // With this frame's `sway`: from one frame to the next it changes by a sliver of the motion.
+        swayed(params.previous_wind, sway, previous_world_from_assembly, part, previous_rest),
     );
+    // The moved ones only (`swayed` returns the others as they are): what a virtual shadow map caches
+    // of them is their rest pose.
+    if params.rest_transforms != 0u && params.wind.amplitude * sway != 0.0 {
+        producer_instance_uniforms[producer_range.first_instance + index].flags |= MESH_FLAGS_MESHLET_SWAYS_BIT;
+        rest_transforms.world_from_local[index] = rest;
+    }
+    if index == 0u {
+        rest_transforms.first_instance = producer_range.first_instance;
+    }
 }

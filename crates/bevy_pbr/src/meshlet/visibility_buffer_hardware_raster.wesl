@@ -28,7 +28,7 @@ import package::{
 @if(MESHLET_MASKED_RASTER)
 import package::meshlet::bindings::{meshlet_raster_bins, get_meshlet_vertex_uv};
 @if(MESHLET_VIRTUAL_SHADOW_RASTER)
-import package::meshlet::virtual_shadow_pages::{LEVEL_SHIFT, INSTANCE_MASK, vsm};
+import package::meshlet::virtual_shadow_pages::{LEVEL_SHIFT, INSTANCE_MASK, vsm, caster_world_from_local, draw_level};
 import bevy_render::maths::affine3_to_square;
 
 @if(MESHLET_MASKED_RASTER)
@@ -66,6 +66,9 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     let instance_uniform = meshlet_instance_uniforms[instance_id];
 
     let vertex_position = get_meshlet_vertex_position(&meshlet, vertex_id);
+    @if(MESHLET_VIRTUAL_SHADOW_RASTER)
+    let world_from_local = caster_world_from_local(instance_id);
+    @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
     let world_from_local = affine3_to_square(instance_uniform.world_from_local);
     let world_position = mesh_position_local_to_world(world_from_local, vec4(vertex_position, 1.0));
     @if(MESHLET_VIRTUAL_SHADOW_RASTER)
@@ -89,7 +92,7 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     @if(MESHLET_MASKED_RASTER)
     out.material_slot = instance_uniform.material_and_lightmap_bind_group_slot & 0xffffu;
     @if(MESHLET_VIRTUAL_SHADOW_RASTER)
-    out.level = level;
+    out.level = draw_level(level, instance_id);
     @if(MESHLET_VIRTUAL_SHADOW_RASTER)
     out.depth = level_position.z;
     return out;
