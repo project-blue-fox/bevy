@@ -1,9 +1,11 @@
 //! Render high-poly 3d meshes using an efficient GPU-driven method. See [`MeshletPlugin`] and [`MeshletMesh`] for details.
 
+mod assembly;
 mod asset;
 mod capacity;
 #[cfg(feature = "meshlet_processor")]
 mod from_mesh;
+mod gpu_instances;
 mod instance_manager;
 mod instance_slots;
 mod lod_error;
@@ -29,6 +31,10 @@ pub(crate) use self::{
     },
 };
 
+pub use self::assembly::{
+    MeshletAssembly, MeshletAssembly3d, MeshletAssemblyBone, MeshletInstanceTemplate,
+    MeshletPartPlacement,
+};
 pub use self::asset::{
     MeshletMesh, MeshletMeshLoader, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
@@ -38,6 +44,7 @@ pub use self::from_mesh::{
     MeshToMeshletMeshConversionError, MeshletBuildOptions,
     MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
 };
+pub use self::gpu_instances::MeshletGpuInstanceBudget;
 pub use self::lod_error::MeshletLodError;
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
@@ -187,6 +194,7 @@ impl Plugin for MeshletPlugin {
             .register_asset_loader(MeshletMeshLoader)
             .insert_resource(capacity_report.clone())
             .init_resource::<MeshletLodError>()
+            .init_resource::<MeshletGpuInstanceBudget>()
             .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
             .add_systems(
                 bevy_app::PostUpdate,

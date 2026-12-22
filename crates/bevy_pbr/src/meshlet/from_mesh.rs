@@ -2,13 +2,14 @@ use crate::meshlet::asset::{MeshletAabb, MeshletAabbErrorOffset, MeshletCullData
 
 use super::asset::{BvhNode, Meshlet, MeshletBoundingSphere, MeshletMesh};
 use alloc::borrow::Cow;
+use bevy_asset::RenderAssetUsages;
 use bevy_math::{ops::log2, IVec3, Isometry3d, Vec2, Vec3, Vec3A, Vec3Swizzles};
 use bevy_mesh::{Indices, Mesh, MeshVertexAttribute};
 use bevy_platform::collections::HashMap;
 use bevy_render::render_resource::PrimitiveTopology;
 use bevy_shape::{Aabb3d, BoundingSphere, BoundingVolume};
 use bevy_tasks::{AsyncComputeTaskPool, ParallelSlice};
-use bitvec::{order::Lsb0, vec::BitVec, view::BitView};
+use bitvec::{field::BitField, order::Lsb0, vec::BitVec, view::BitView};
 use core::{f32, ops::Range};
 use itertools::Itertools;
 use meshopt::{
@@ -384,6 +385,122 @@ impl MeshletMesh {
                 .collect(),
             aabb,
             bvh_depth: depth,
+        })
+    }
+}
+
+impl MeshletMesh {
+    /// The errors of the mesh's levels of detail, ascending and without repeats, in the mesh's units
+    /// (metres). The first is 0.0, the source mesh. Every value is a different cut of
+    /// [`Self::coarse_mesh`].
+    pub fn lod_errors(&self) -> Vec<f32> {
+        let mut errors: Vec<f32> = self
+            .meshlet_cull_data
+            .iter()
+            .map(|cull_data| cull_data.aabb.error)
+            .collect();
+        errors.sort_unstable_by(f32::total_cmp);
+        errors.dedup();
+        errors
+    }
+
+    /// The coarsest cut through the levels of detail whose error is at most `max_error`, as a plain
+    /// indexed [`Mesh`] with positions, normals and UVs, and the error it really has (the largest of
+    /// its clusters, never above `max_error`). Both in the mesh's units (metres); an instance scales
+    /// them with its transform.
+    ///
+    /// It is the surface the renderer draws where `max_error` is the level of detail threshold, so it
+    /// has no cracks. `max_error` 0.0 gives the source mesh back (quantized as in the meshlet mesh),
+    /// `f32::MAX` the coarsest level. For building the far mesh of a
+    /// [`MeshletAssembly`](super::MeshletAssembly) from its parts' coarse levels: merge the cuts,
+    /// placed, and take the largest error times its placement's scale.
+    pub fn coarse_mesh(&self, max_error: f32) -> (Mesh, f32) {
+        // `f32::MAX` is the "no coarser level" parent error, which must stay above the threshold.
+        let max_error = max_error.clamp(0.0, f32::MAX.next_down());
+        let (mut positions, mut normals, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut indices = Vec::new();
+        // Meshlets repeat the vertices along their borders: weld those that agree in every attribute.
+        let mut welded = HashMap::<[u32; 6], u32>::default();
+        let mut error = 0.0f32;
+
+        // The BVH's leaves are groups of meshlets with the error of the level that replaces them.
+        for node in self.bvh.iter() {
+            for (bounds, &count) in node.aabbs.iter().zip(&node.child_counts) {
+                // No child, a child node (visited on its own), or a group a coarser level replaces.
+                if count == 0 || count == u8::MAX || bounds.error <= max_error {
+                    continue;
+                }
+                let first = bounds.child_offset as usize;
+                for id in first..first + count as usize {
+                    let own_error = self.meshlet_cull_data[id].aabb.error;
+                    if own_error > max_error {
+                        continue;
+                    }
+                    error = error.max(own_error);
+                    let meshlet = &self.meshlets[id];
+                    let ids: SmallVec<[u32; 256]> = self
+                        .meshlet_positions(meshlet)
+                        .enumerate()
+                        .map(|(i, position)| {
+                            let attribute = meshlet.start_vertex_attribute_id as usize + i;
+                            let (normal, uv) =
+                                (self.vertex_normals[attribute], self.vertex_uvs[attribute]);
+                            let [x, y, z] = position.to_array().map(f32::to_bits);
+                            let key = [x, y, z, normal, uv.x.to_bits(), uv.y.to_bits()];
+                            *welded.entry(key).or_insert_with(|| {
+                                positions.push(position.to_array());
+                                normals.push(octahedral_decode(unpack2x16snorm(normal)).to_array());
+                                uvs.push(uv.to_array());
+                                positions.len() as u32 - 1
+                            })
+                        })
+                        .collect();
+                    let start = meshlet.start_index_id as usize;
+                    let end = start + meshlet.triangle_count as usize * 3;
+                    indices.extend(self.indices[start..end].iter().map(|&i| ids[i as usize]));
+                }
+            }
+        }
+
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices));
+        (mesh, error)
+    }
+
+    /// The vertex positions of a meshlet, as `get_meshlet_vertex_position` in `bindings.wesl` decodes
+    /// them.
+    fn meshlet_positions<'a>(&'a self, meshlet: &Meshlet) -> impl Iterator<Item = Vec3> + 'a {
+        let widths = [
+            meshlet.bits_per_vertex_position_channel_x,
+            meshlet.bits_per_vertex_position_channel_y,
+            meshlet.bits_per_vertex_position_channel_z,
+        ];
+        let min = Vec3::new(
+            meshlet.min_vertex_position_channel_x,
+            meshlet.min_vertex_position_channel_y,
+            meshlet.min_vertex_position_channel_z,
+        );
+        let quantization_factor =
+            (1u32 << meshlet.vertex_position_quantization_factor) as f32 * CENTIMETERS_PER_METER;
+        let bits = self.vertex_positions.view_bits::<Lsb0>();
+        let mut at = meshlet.start_vertex_position_bit as usize;
+        (0..=meshlet.vertex_count_minus_one).map(move |_| {
+            let channels = widths.map(|width| {
+                let channel = &bits[at..at + width as usize];
+                at += width as usize;
+                if channel.is_empty() {
+                    0.0
+                } else {
+                    channel.load_le::<u32>() as f32
+                }
+            });
+            (Vec3::from_array(channels) + min) / quantization_factor
         })
     }
 }
@@ -1371,6 +1488,20 @@ fn octahedral_encode(v: Vec3) -> Vec2 {
     }
 }
 
+/// The inverse of [`octahedral_encode`].
+fn octahedral_decode(v: Vec2) -> Vec3 {
+    let n = Vec3::new(v.x, v.y, 1.0 - v.x.abs() - v.y.abs());
+    let t = (-n.z).max(0.0);
+    let wrap = |c: f32| if c >= 0.0 { -t } else { t };
+    (n + Vec3::new(wrap(n.x), wrap(n.y), 0.0)).normalize()
+}
+
+// https://www.w3.org/TR/WGSL/#unpack2x16snorm-builtin
+fn unpack2x16snorm(v: u32) -> Vec2 {
+    let v: [i16; 2] = bytemuck::cast(v);
+    Vec2::new(v[0] as f32, v[1] as f32).max(Vec2::splat(-32767.0)) / 32767.0
+}
+
 // https://www.w3.org/TR/WGSL/#pack2x16snorm-builtin
 fn pack2x16snorm(v: Vec2) -> u32 {
     let v = v.clamp(Vec2::NEG_ONE, Vec2::ONE);
@@ -1397,9 +1528,7 @@ pub enum MeshToMeshletMeshConversionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_asset::RenderAssetUsages;
     use bevy_mesh::VertexAttributeValues;
-    use bitvec::field::BitField;
 
     const SPACING: f32 = 0.5;
     const SIDE: usize = 65;
@@ -1721,6 +1850,113 @@ mod tests {
                 .fold(0.0f32, f32::max)
         };
         assert!(max_error(&cards) > max_error(&plain));
+    }
+
+    fn attribute3(mesh: &Mesh, attribute: MeshVertexAttribute) -> Vec<Vec3> {
+        match mesh.attribute(attribute).unwrap() {
+            VertexAttributeValues::Float32x3(v) => v.iter().map(|&v| Vec3::from(v)).collect(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn triangle_count(mesh: &Mesh) -> usize {
+        mesh.indices().unwrap().len() / 3
+    }
+
+    /// Edges used by one triangle only, by position, that are not on the grid's outer border.
+    fn inner_open_edges(mesh: &Mesh) -> usize {
+        let positions = attribute3(mesh, Mesh::ATTRIBUTE_POSITION);
+        let indices: Vec<usize> = mesh.indices().unwrap().iter().collect();
+        let key = |v: Vec3| v.to_array().map(f32::to_bits);
+        let mut edges: HashMap<([u32; 3], [u32; 3]), (u32, Vec3, Vec3)> = HashMap::default();
+        for t in indices.as_chunks::<3>().0 {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (a, b) = (positions[a], positions[b]);
+                let k = if key(a) < key(b) {
+                    (key(a), key(b))
+                } else {
+                    (key(b), key(a))
+                };
+                edges.entry(k).or_insert((0, a, b)).0 += 1;
+            }
+        }
+        let last = (SIDE - 1) as f32 * SPACING;
+        let on_border = |a: Vec3, b: Vec3| {
+            [0.0, last]
+                .iter()
+                .any(|&e| (a.x == e && b.x == e) || (a.z == e && b.z == e))
+        };
+        edges
+            .values()
+            .filter(|(count, a, b)| *count == 1 && !on_border(*a, *b))
+            .count()
+    }
+
+    #[test]
+    fn a_coarse_mesh_is_a_crack_free_cut_with_its_error() {
+        AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        let source = grid();
+        let locks: Vec<bool> = (0..SIDE * SIDE)
+            .map(|k| border(k % SIDE, k / SIDE))
+            .collect();
+        let meshlets = MeshletMesh::from_mesh_with_locks(
+            &source,
+            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+            &locks,
+        )
+        .unwrap();
+        let errors = meshlets.lod_errors();
+        assert_eq!(errors[0], 0.0);
+        assert!(errors.len() > 3 && errors.is_sorted(), "{errors:?}");
+
+        // Error 0 is the source mesh, welded as it was and quantized.
+        let (fine, error) = meshlets.coarse_mesh(0.0);
+        assert_eq!(error, 0.0);
+        assert_eq!(triangle_count(&fine), triangle_count(&source));
+        assert_eq!(fine.count_vertices(), source.count_vertices());
+        let expected = attribute3(&source, Mesh::ATTRIBUTE_POSITION);
+        for p in attribute3(&fine, Mesh::ATTRIBUTE_POSITION) {
+            let nearest = expected
+                .iter()
+                .map(|e| e.distance(p))
+                .fold(f32::MAX, f32::min);
+            assert!(nearest < 0.0011, "off by {nearest} m, a step is 0.000625 m");
+        }
+        for n in attribute3(&fine, Mesh::ATTRIBUTE_NORMAL) {
+            assert!(n.distance(Vec3::Y) < 1e-3, "{n}");
+        }
+
+        // Coarser cuts have fewer triangles, no cracks, and never more error than asked for.
+        let mut last = usize::MAX;
+        for &max_error in &errors {
+            let (mesh, error) = meshlets.coarse_mesh(max_error);
+            assert_eq!(
+                error, max_error,
+                "the cluster with this error is in the cut"
+            );
+            assert!(triangle_count(&mesh) <= last);
+            last = triangle_count(&mesh);
+            assert_eq!(inner_open_edges(&mesh), 0, "a crack at error {max_error}");
+        }
+        let (coarsest, error) = meshlets.coarse_mesh(f32::MAX);
+        assert_eq!(error, *errors.last().unwrap());
+        assert!(triangle_count(&coarsest) > 0);
+        assert!(triangle_count(&coarsest) * 4 < triangle_count(&source));
+    }
+
+    #[test]
+    fn octahedral_normals_survive_a_round_trip() {
+        for n in [
+            Vec3::X,
+            Vec3::NEG_Y,
+            Vec3::NEG_Z,
+            Vec3::new(0.3, -0.8, -0.52),
+            Vec3::new(-0.6, 0.1, 0.79),
+        ] {
+            let n = n.normalize();
+            let decoded = octahedral_decode(unpack2x16snorm(pack2x16snorm(octahedral_encode(n))));
+            assert!(decoded.distance(n) < 1e-3, "{n} became {decoded}");
+        }
     }
 
     /// `mesh` with every position scaled by `scale` and moved by `offset`.
