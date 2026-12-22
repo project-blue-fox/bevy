@@ -109,6 +109,17 @@ pub trait GltfExtensionHandler: Send + Sync + 'static {
     ) {
     }
 
+    /// Called with each image the loader decoded from the glTF itself (a buffer view or a data URI),
+    /// before it becomes an asset: work on the pixels that has to be done when the asset appears goes
+    /// here. It runs on the task that decoded the image, so several textures of a file are passed in
+    /// parallel, after [`on_root`](Self::on_root) and before [`on_texture`](Self::on_texture). An image
+    /// in a file of its own is loaded by its own loader and is not passed.
+    #[expect(
+        unused,
+        reason = "default trait implementations do not use the arguments because they are no-ops"
+    )]
+    fn on_image(&self, gltf_texture: &gltf::Texture, image: &mut bevy_image::Image) {}
+
     /// Called when an individual texture is processed
     #[expect(
         unused,
@@ -310,6 +321,9 @@ pub trait ErasedGltfExtensionHandler: Send + Sync + 'static {
         animation_roots: &HashSet<usize>,
     );
 
+    /// Called with an image the loader decoded, before it becomes an asset
+    fn on_image(&self, gltf_texture: &gltf::Texture, image: &mut bevy_image::Image);
+
     /// Called when an individual texture is processed
     fn on_texture(&mut self, gltf_texture: &gltf::Texture, texture: Handle<bevy_image::Image>);
 
@@ -437,6 +451,10 @@ impl<H: GltfExtensionHandler> ErasedGltfExtensionHandler for H {
             named_animations,
             animation_roots,
         );
+    }
+
+    fn on_image(&self, gltf_texture: &gltf::Texture, image: &mut bevy_image::Image) {
+        Self::on_image(self, gltf_texture, image);
     }
 
     fn on_texture(&mut self, gltf_texture: &gltf::Texture, texture: Handle<bevy_image::Image>) {

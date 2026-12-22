@@ -622,7 +622,7 @@ impl GltfLoader {
         let mut texture_handles = Vec::new();
         if gltf.textures().len() == 1 || cfg!(target_arch = "wasm32") {
             for texture in gltf.textures() {
-                let image = load_image(
+                let mut image = load_image(
                     texture.clone(),
                     &buffer_data,
                     &linear_textures,
@@ -632,6 +632,7 @@ impl GltfLoader {
                     settings,
                 )
                 .await?;
+                image.pass_to_extensions(&texture, &extensions);
                 image.process_loaded_texture(load_context, &mut texture_handles);
                 // let extensions handle texture data
                 for extension in extensions.iter_mut() {
@@ -648,9 +649,10 @@ impl GltfLoader {
                         let asset_path = load_context.path().clone();
                         let linear_textures = &linear_textures;
                         let buffer_data = &buffer_data;
+                        let extensions = &extensions;
                         scope.spawn(async move {
-                            load_image(
-                                gltf_texture,
+                            let mut image = load_image(
+                                gltf_texture.clone(),
                                 buffer_data,
                                 linear_textures,
                                 &asset_path,
@@ -658,7 +660,9 @@ impl GltfLoader {
                                 default_sampler,
                                 settings,
                             )
-                            .await
+                            .await?;
+                            image.pass_to_extensions(&gltf_texture, extensions);
+                            Ok::<_, GltfError>(image)
                         });
                     });
                 });
@@ -2008,6 +2012,19 @@ enum ImageOrPath {
 }
 
 impl ImageOrPath {
+    /// Lets the extensions see an image the loader decoded itself, while it can still be changed.
+    fn pass_to_extensions(
+        &mut self,
+        gltf_texture: &gltf::Texture,
+        extensions: &[Box<dyn extensions::ErasedGltfExtensionHandler>],
+    ) {
+        if let ImageOrPath::Image { image, .. } = self {
+            for extension in extensions {
+                extension.on_image(gltf_texture, image);
+            }
+        }
+    }
+
     // TODO: use the threaded impl on wasm once wasm thread pool doesn't deadlock on it
     // See https://github.com/bevyengine/bevy/issues/1924 for more details
     // The taskpool use is also avoided when there is only one texture for performance reasons and
