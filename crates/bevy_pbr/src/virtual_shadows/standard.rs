@@ -328,9 +328,9 @@ pub fn virtual_shadow_standard_raster(
         incomplete = Some("meshes or materials not ready");
     }
     if !phase_pipelines_ready(phase, &pipeline_cache)
-        || !batching_pipelines(&preprocess_pipelines)
-            .iter()
-            .all(|id| id.is_some_and(|id| pipeline_cache.get_compute_pipeline(id).is_some()))
+        || !all_ready(batching_pipelines(&preprocess_pipelines), |id| {
+            pipeline_cache.get_compute_pipeline(id).is_some()
+        })
     {
         incomplete = Some("pipelines compiling");
     }
@@ -465,6 +465,14 @@ fn batching_pipelines(pipelines: &PreprocessPipelines) -> [Option<CachedComputeP
     ]
 }
 
+/// Whether every pipeline is queued (`Some`) and `ready`.
+fn all_ready<const N: usize>(
+    pipelines: [Option<CachedComputePipelineId>; N],
+    ready: impl Fn(CachedComputePipelineId) -> bool,
+) -> bool {
+    pipelines.into_iter().all(|id| id.is_some_and(&ready))
+}
+
 /// Whether every pipeline the phase draws with is compiled.
 fn phase_pipelines_ready(
     phase: &bevy_render::render_phase::BinnedRenderPhase<Shadow>,
@@ -486,6 +494,19 @@ mod tests {
         VirtualShadowMap,
     };
     use bevy_math::Vec2;
+
+    /// Pages drawn while one of the batching passes is skipped would be cached with wrong instances.
+    #[test]
+    fn the_pages_wait_until_every_batching_pipeline_is_compiled() {
+        let id = CachedComputePipelineId::new;
+        let all = [Some(id(3)), Some(id(4)), Some(id(5))];
+        assert!(all_ready(all, |_| true));
+        assert!(!all_ready(all, |pipeline| pipeline != id(4)), "compiling");
+        assert!(
+            !all_ready([Some(id(3)), None], |_| true),
+            "not even queued yet"
+        );
+    }
 
     /// `raster.wesl`'s `draw_depth`.
     fn draw_depth(level: u32, dynamic: bool) -> f32 {
