@@ -1237,6 +1237,72 @@ mod tests {
         total
     }
 
+    /// Median CPU time of the deepest BVH and of one camera view's visibility bits while some
+    /// instances are hidden or shown each frame (warm caches). Run by hand:
+    /// `cargo test --release -p bevy_pbr --lib --features meshlet,meshlet_processor instance_timings -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn instance_timings() {
+        use std::time::Instant;
+        const FRAMES: usize = 201;
+        let layers = RenderLayers::default();
+        for total in [10_000u32, 50_000, 130_000] {
+            for changed in [0, 1, 100, total] {
+                let of = |i: u32| {
+                    let mut extracted = instance(i as f32, i as f32);
+                    extracted.bvh_depth = 1 + i % 12;
+                    extracted
+                };
+                let mut manager = InstanceManager::new();
+                for i in 0..total {
+                    manager.set_instance(entity(i), of(i));
+                }
+                frame(&mut manager);
+                let mut built = manager.visibility_generation;
+                let (mut depth, mut bits) = (Vec::new(), Vec::new());
+                for n in 0..FRAMES {
+                    for i in (0..changed).map(|j| j * (total / changed.max(1))) {
+                        if n % 2 == 0 {
+                            manager.hide_instance(entity(i));
+                        } else {
+                            manager.set_instance(entity(i), of(i));
+                        }
+                    }
+                    let start = Instant::now();
+                    manager.finish_extraction(changed > 0);
+                    depth.push(start.elapsed());
+                    manager.refresh_materials(
+                        &MeshletRasterBins::default(),
+                        &RenderMaterialBindings::default(),
+                        &HashSet::default(),
+                    );
+                    let start = Instant::now();
+                    if built != manager.visibility_generation {
+                        built = manager.visibility_generation;
+                        let words = instance_visibility_words(
+                            &manager.instances,
+                            &layers,
+                            InstanceView::Camera,
+                        );
+                        let mut data = bevy_render::render_resource::encase::StorageBuffer::new(
+                            Vec::<u8>::new(),
+                        );
+                        data.write(&words).unwrap();
+                        core::hint::black_box(data);
+                    }
+                    bits.push(start.elapsed());
+                }
+                depth.sort_unstable();
+                bits.sort_unstable();
+                println!(
+                    "instances {total:>6} changed {changed:>6}: depth {:>8.4} ms, bits {:>8.4} ms",
+                    depth[FRAMES / 2].as_secs_f64() * 1e3,
+                    bits[FRAMES / 2].as_secs_f64() * 1e3,
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_still_frame_uploads_nothing() {
         let mut manager = InstanceManager::new();
