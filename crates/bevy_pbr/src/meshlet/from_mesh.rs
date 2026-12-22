@@ -1986,78 +1986,16 @@ mod tests {
         i == 0 || j == 0 || i == SIDE - 1 || j == SIDE - 1
     }
 
-    /// The triangles of the mesh as quantized positions, one list per set of meshlets made by the same
-    /// simplification step (they share their group's LOD sphere): each set covers its group's surface.
-    fn triangles_by_group(mesh: &MeshletMesh) -> HashMap<[u32; 4], Vec<[IVec3; 3]>> {
-        let bits = BitVec::<u32, Lsb0>::from_slice(&mesh.vertex_positions);
-        let mut out: HashMap<[u32; 4], Vec<[IVec3; 3]>> = HashMap::default();
-        for (meshlet, cull) in mesh.meshlets.iter().zip(mesh.meshlet_cull_data.iter()) {
-            let sphere = cull.lod_group_sphere;
-            let key = bytemuck::cast::<_, [u32; 4]>(sphere);
-            let widths = [
-                meshlet.bits_per_vertex_position_channel_x as usize,
-                meshlet.bits_per_vertex_position_channel_y as usize,
-                meshlet.bits_per_vertex_position_channel_z as usize,
-            ];
-            let min = IVec3::new(
-                meshlet.min_vertex_position_channel_x as i32,
-                meshlet.min_vertex_position_channel_y as i32,
-                meshlet.min_vertex_position_channel_z as i32,
-            );
-            let mut at = meshlet.start_vertex_position_bit as usize;
-            let mut read = |width: usize| {
-                let value = if width == 0 {
-                    0
-                } else {
-                    bits[at..at + width].load_le::<u32>()
-                };
-                at += width;
-                value as i32
-            };
-            let vertices: Vec<IVec3> = (0..meshlet.vertex_count_minus_one as usize + 1)
-                .map(|_| min + IVec3::new(read(widths[0]), read(widths[1]), read(widths[2])))
-                .collect();
-            let list = out.entry(key).or_default();
-            for t in 0..meshlet.triangle_count as usize {
-                let index = |c: usize| {
-                    vertices[mesh.indices[meshlet.start_index_id as usize + t * 3 + c] as usize]
-                };
-                list.push([index(0), index(1), index(2)]);
-            }
-        }
-        out
-    }
-
-    /// The longest outline edge on the grid's outer border, in grid steps, over every group's surface. An
-    /// outline edge (used by one triangle of its group) longer than a step skips border vertices: a crack
-    /// against a neighbour that keeps them.
+    /// The longest open edge (used by one triangle) along the grid's outer border, in grid steps, over every
+    /// cut: all the mesh draws at one error. Longer than a step, it skips border vertices: a crack against
+    /// a neighbour that keeps them.
     fn longest_border_edge(mesh: &MeshletMesh) -> f32 {
-        let step = SPACING * 1600.0; // 1/16 cm units
-        let last = (SIDE - 1) as f32 * step;
-        let on = |v: i32| v == 0 || (v as f32 - last).abs() < 1.0;
-        let mut longest: f32 = 0.0;
-        for triangles in triangles_by_group(mesh).values() {
-            let mut edges: HashMap<(IVec3, IVec3), u32> = HashMap::default();
-            for triangle in triangles {
-                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                    let (a, b) = (triangle[a], triangle[b]);
-                    if (on(a.x) && a.x == b.x) || (on(a.z) && a.z == b.z) {
-                        let key = if a.to_array() < b.to_array() {
-                            (a, b)
-                        } else {
-                            (b, a)
-                        };
-                        *edges.entry(key).or_default() += 1;
-                    }
-                }
-            }
-            for ((a, b), count) in edges {
-                if count == 1 {
-                    longest = longest.max((a.xz() - b.xz()).abs().max_element() as f32 / step);
-                }
-            }
-        }
-        longest
+        mesh.lod_errors()
+            .into_iter()
+            .flat_map(|error| open_edges(&mesh.coarse_mesh(error).0))
+            .filter(|&(a, b)| on_grid_border(a, b))
+            .map(|(a, b)| (a - b).xz().abs().max_element() / SPACING)
+            .fold(0.0, f32::max)
     }
 
     #[test]
@@ -2764,8 +2702,8 @@ mod tests {
         mesh.indices().unwrap().len() / 3
     }
 
-    /// Edges used by one triangle only, by position, that are not on the grid's outer border.
-    fn inner_open_edges(mesh: &Mesh) -> usize {
+    /// The edges that only one triangle uses.
+    fn open_edges(mesh: &Mesh) -> Vec<(Vec3, Vec3)> {
         let positions = attribute3(mesh, Mesh::ATTRIBUTE_POSITION);
         let indices: Vec<usize> = mesh.indices().unwrap().iter().collect();
         let key = |v: Vec3| v.to_array().map(f32::to_bits);
@@ -2781,15 +2719,26 @@ mod tests {
                 edges.entry(k).or_insert((0, a, b)).0 += 1;
             }
         }
-        let last = (SIDE - 1) as f32 * SPACING;
-        let on_border = |a: Vec3, b: Vec3| {
-            [0.0, last]
-                .iter()
-                .any(|&e| (a.x == e && b.x == e) || (a.z == e && b.z == e))
-        };
         edges
-            .values()
-            .filter(|(count, a, b)| *count == 1 && !on_border(*a, *b))
+            .into_values()
+            .filter(|&(count, _, _)| count == 1)
+            .map(|(_, a, b)| (a, b))
+            .collect()
+    }
+
+    /// Whether an edge runs along one side of the grid.
+    fn on_grid_border(a: Vec3, b: Vec3) -> bool {
+        let last = (SIDE - 1) as f32 * SPACING;
+        [0.0, last]
+            .iter()
+            .any(|&e| (a.x == e && b.x == e) || (a.z == e && b.z == e))
+    }
+
+    /// Open edges that are not on the grid's outer border: cracks between groups.
+    fn inner_open_edges(mesh: &Mesh) -> usize {
+        open_edges(mesh)
+            .into_iter()
+            .filter(|&(a, b)| !on_grid_border(a, b))
             .count()
     }
 
