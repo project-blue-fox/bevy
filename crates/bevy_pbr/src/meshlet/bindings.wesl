@@ -10,8 +10,10 @@ struct BvhNode {
     _padding: vec2<u32>,
 }
 
+/// Written by `GpuMeshlet` in `persistent_buffer_impls.rs`.
 struct Meshlet {
-    start_vertex_position_bit: u32,
+    /// The word of `meshlet_vertex_positions` the positions begin in. A bit offset would overflow at 512 MiB.
+    start_vertex_position_word: u32,
     start_vertex_attribute_id: u32,
     start_index_id: u32,
     packed_a: u32,
@@ -27,6 +29,11 @@ fn get_meshlet_vertex_count(meshlet: ptr<function, Meshlet>) -> u32 {
 
 fn get_meshlet_triangle_count(meshlet: ptr<function, Meshlet>) -> u32 {
     return extractBits((*meshlet).packed_a, 8u, 8u);
+}
+
+/// The bit within the word at `start_vertex_position_word`.
+fn get_meshlet_start_vertex_position_bit(meshlet: ptr<function, Meshlet>) -> u32 {
+    return extractBits((*meshlet).packed_a, 16u, 5u);
 }
 
 struct MeshletCullData {
@@ -380,12 +387,13 @@ fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) 
     let unpacked = unpack4xU8((*meshlet).packed_b);
     let bits_per_channel = unpacked.xyz;
     let bits_per_vertex = bits_per_channel.x + bits_per_channel.y + bits_per_channel.z;
-    var start_bit = (*meshlet).start_vertex_position_bit + (vertex_id * bits_per_vertex);
+    // Counted from the meshlet's first word, so it stays small wherever the meshlet lies.
+    var start_bit = get_meshlet_start_vertex_position_bit(meshlet) + (vertex_id * bits_per_vertex);
 
     // Read each vertex channel from the bitstream
     var vertex_position_packed = vec3(0u);
     for (var i = 0u; i < 3u; i++) {
-        let lower_word_index = start_bit / 32u;
+        let lower_word_index = (*meshlet).start_vertex_position_word + start_bit / 32u;
         let lower_word_bit_offset = start_bit & 31u;
         var next_32_bits = meshlet_vertex_positions[lower_word_index] >> lower_word_bit_offset;
         if lower_word_bit_offset + bits_per_channel[i] > 32u {
@@ -436,12 +444,13 @@ fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) 
     let unpacked = unpack4xU8((*meshlet).packed_b);
     let bits_per_channel = unpacked.xyz;
     let bits_per_vertex = bits_per_channel.x + bits_per_channel.y + bits_per_channel.z;
-    var start_bit = (*meshlet).start_vertex_position_bit + (vertex_id * bits_per_vertex);
+    // Counted from the meshlet's first word, so it stays small wherever the meshlet lies.
+    var start_bit = get_meshlet_start_vertex_position_bit(meshlet) + (vertex_id * bits_per_vertex);
 
     // Read each vertex channel from the bitstream
     var vertex_position_packed = vec3(0u);
     for (var i = 0u; i < 3u; i++) {
-        let lower_word_index = start_bit / 32u;
+        let lower_word_index = (*meshlet).start_vertex_position_word + start_bit / 32u;
         let lower_word_bit_offset = start_bit & 31u;
         var next_32_bits = meshlet_vertex_positions[lower_word_index] >> lower_word_bit_offset;
         if lower_word_bit_offset + bits_per_channel[i] > 32u {

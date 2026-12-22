@@ -10,17 +10,15 @@ use range_alloc::RangeAllocator;
 use wgpu_types::WriteOnly;
 
 /// Wrapper for a GPU buffer holding a large amount of data that persists across frames.
+///
+/// Where each item goes is planned outside, by an [`ElementPlanner`]: several buffers can share one.
 pub struct PersistentGpuBuffer<T: PersistentGpuBufferable> {
     /// Debug label for the buffer.
     label: &'static str,
     /// Handle to the GPU buffer.
     buffer: Buffer,
-    /// Tracks free slices of the buffer.
-    allocation_planner: RangeAllocator<BufferAddress>,
-    /// The largest size the whole buffer can still be bound at.
-    max_binding_size: BufferAddress,
-    /// Queue of pending writes, and associated metadata.
-    write_queue: Vec<(T, T::Metadata, Range<BufferAddress>)>,
+    /// Queue of pending writes: the data, its metadata and the byte it starts at.
+    write_queue: Vec<(T, T::Metadata, BufferAddress)>,
 }
 
 impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
@@ -28,47 +26,36 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     pub fn new(label: &'static str, render_device: &RenderDevice) -> Self {
         Self {
             label,
-            buffer: render_device.create_buffer(&BufferDescriptor {
-                label: Some(label),
-                size: 0,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            allocation_planner: RangeAllocator::new(0..0),
-            max_binding_size: render_device.limits().max_storage_buffer_binding_size,
+            buffer: create_buffer(label, 0, render_device),
             write_queue: Vec::new(),
         }
     }
 
-    /// Queue an item of type T to be added to the buffer, returning the byte range within the buffer that it will be located at.
-    pub fn queue_write(&mut self, data: T, metadata: T::Metadata) -> Range<BufferAddress> {
-        let data_size = data.size_in_bytes() as u64;
-        debug_assert!(data_size.is_multiple_of(COPY_BUFFER_ALIGNMENT));
-        let buffer_slice = allocate_or_grow(
-            &mut self.allocation_planner,
-            data_size,
-            self.max_binding_size,
-        );
-        self.write_queue
-            .push((data, metadata, buffer_slice.clone()));
-        buffer_slice
+    /// Queue an item of type T to be written at the byte `start`.
+    pub fn queue_write(&mut self, data: T, metadata: T::Metadata, start: BufferAddress) {
+        debug_assert!((data.size_in_bytes() as u64).is_multiple_of(COPY_BUFFER_ALIGNMENT));
+        self.write_queue.push((data, metadata, start));
     }
 
-    /// Upload all pending data to the GPU buffer.
-    pub fn perform_writes(&mut self, render_queue: &RenderQueue, render_device: &RenderDevice) {
-        if self.allocation_planner.initial_range().end > self.buffer.size() {
-            self.expand_buffer(render_device, render_queue);
+    /// Upload all pending data to the GPU buffer, after growing it to `planned_size` bytes.
+    pub fn perform_writes(
+        &mut self,
+        planned_size: BufferAddress,
+        render_queue: &RenderQueue,
+        render_device: &RenderDevice,
+    ) {
+        if planned_size > self.buffer.size() {
+            self.expand_buffer(planned_size, render_device, render_queue);
         }
 
         let queue_count = self.write_queue.len();
 
-        for (data, metadata, buffer_slice) in self.write_queue.drain(..) {
-            let buffer_slice_size =
-                NonZero::<u64>::new(buffer_slice.end - buffer_slice.start).unwrap();
+        for (data, metadata, start) in self.write_queue.drain(..) {
+            let size = NonZero::<u64>::new(data.size_in_bytes() as u64).unwrap();
             let mut buffer_view = render_queue
-                .write_buffer_with(&self.buffer, buffer_slice.start, buffer_slice_size)
+                .write_buffer_with(&self.buffer, start, size)
                 .unwrap();
-            data.write_bytes_le(metadata, buffer_view.slice(..), buffer_slice.start);
+            data.write_bytes_le(metadata, buffer_view.slice(..), start);
         }
 
         let queue_saturation = queue_count as f32 / self.write_queue.capacity() as f32;
@@ -77,24 +64,23 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         }
     }
 
-    /// Mark a section of the GPU buffer as no longer needed.
-    pub fn mark_slice_unused(&mut self, buffer_slice: Range<BufferAddress>) {
-        self.allocation_planner.free_range(buffer_slice);
-    }
-
     pub fn binding(&self) -> BindingResource<'_> {
         self.buffer.as_entire_binding()
     }
 
+    /// The size of the buffer on the GPU in bytes.
+    pub fn size(&self) -> BufferAddress {
+        self.buffer.size()
+    }
+
     /// Expand the buffer by creating a new buffer and copying old data over.
-    fn expand_buffer(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
-        let size = self.allocation_planner.initial_range();
-        let new_buffer = render_device.create_buffer(&BufferDescriptor {
-            label: Some(self.label),
-            size: size.end - size.start,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+    fn expand_buffer(
+        &mut self,
+        size: BufferAddress,
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) {
+        let new_buffer = create_buffer(self.label, size, render_device);
 
         let mut command_encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("persistent_gpu_buffer_expand"),
@@ -106,19 +92,92 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     }
 }
 
-/// Finds room for `data_size` bytes, growing the planned buffer when there is none: to twice its size, so
-/// that few growths copy it, but not past what can be bound while the data still fits below that.
-fn allocate_or_grow(
-    planner: &mut RangeAllocator<BufferAddress>,
-    data_size: BufferAddress,
-    max_binding_size: BufferAddress,
-) -> Range<BufferAddress> {
-    if let Ok(slice) = planner.allocate_range(data_size) {
-        return slice;
+fn create_buffer(label: &'static str, size: BufferAddress, render_device: &RenderDevice) -> Buffer {
+    render_device.create_buffer(&BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
+/// Plans where items lie in a buffer that grows, counted in elements.
+///
+/// Buffers read with the same index share one planner, so an item has the same place in all of them.
+/// With a planner each, two buffers can choose different places as soon as one of them may not grow
+/// as the other does.
+pub struct ElementPlanner {
+    /// Tracks the free ranges.
+    ranges: RangeAllocator<u64>,
+    /// How many elements the buffers may hold.
+    max_elements: u64,
+    used: u64,
+}
+
+impl ElementPlanner {
+    pub fn new(max_elements: u64) -> Self {
+        Self {
+            ranges: RangeAllocator::new(0..0),
+            max_elements,
+            used: 0,
+        }
     }
-    let size = planner.initial_range().end;
-    planner.grow_to((size * 2).min(max_binding_size).max(size + data_size));
-    planner.allocate_range(data_size).unwrap()
+
+    /// Whether there is room for `elements` in one piece, after growing if need be.
+    pub fn fits(&mut self, elements: u64) -> bool {
+        if let Ok(range) = self.ranges.allocate_range(elements) {
+            self.ranges.free_range(range);
+            return true;
+        }
+        self.end_of_use() + elements <= self.max_elements
+    }
+
+    /// Takes a range of `elements`, growing the planned buffer when there is no room: to twice its
+    /// size, so that few growths copy it, but never past the limit. `None` if it does not fit.
+    pub fn allocate(&mut self, elements: u64) -> Option<Range<u64>> {
+        let range = match self.ranges.allocate_range(elements) {
+            Ok(range) => range,
+            Err(_) => {
+                let needed = self.end_of_use() + elements;
+                if needed > self.max_elements {
+                    return None;
+                }
+                let doubled = (self.capacity() * 2).min(self.max_elements);
+                self.ranges.grow_to(doubled.max(needed));
+                self.ranges.allocate_range(elements).ok()?
+            }
+        };
+        self.used += elements;
+        Some(range)
+    }
+
+    /// Mark a range as no longer needed.
+    pub fn free(&mut self, range: Range<u64>) {
+        self.used -= range.end - range.start;
+        self.ranges.free_range(range);
+    }
+
+    /// The planned size of the buffers.
+    pub fn capacity(&self) -> u64 {
+        self.ranges.initial_range().end
+    }
+
+    /// The elements in use.
+    pub fn used(&self) -> u64 {
+        self.used
+    }
+
+    pub fn max_elements(&self) -> u64 {
+        self.max_elements
+    }
+
+    /// Where the last range in use ends.
+    fn end_of_use(&self) -> u64 {
+        self.ranges
+            .allocated_ranges()
+            .last()
+            .map_or(0, |range| range.end)
+    }
 }
 
 /// A trait representing data that can be written to a [`PersistentGpuBuffer`].
@@ -145,8 +204,7 @@ pub trait PersistentGpuBufferable {
 
 #[cfg(test)]
 mod tests {
-    use super::allocate_or_grow;
-    use range_alloc::RangeAllocator;
+    use super::ElementPlanner;
 
     /// The binding limit of NVIDIA and AMD on Vulkan.
     const LIMIT: u64 = 2147483644;
@@ -154,14 +212,15 @@ mod tests {
 
     /// The planned size after `sizes` were allocated one after the other.
     fn planned(sizes: impl IntoIterator<Item = u64>) -> u64 {
-        let mut planner = RangeAllocator::new(0..0);
+        let mut planner = ElementPlanner::new(LIMIT);
         let mut end = 0;
         for size in sizes {
-            let slice = allocate_or_grow(&mut planner, size, LIMIT);
-            assert_eq!(slice, end..end + size, "without gaps");
-            end = slice.end;
+            let range = planner.allocate(size).unwrap();
+            assert_eq!(range, end..end + size, "without gaps");
+            end = range.end;
         }
-        planner.initial_range().end
+        assert_eq!(planner.used(), end);
+        planner.capacity()
     }
 
     #[test]
@@ -190,18 +249,47 @@ mod tests {
             LIMIT,
             "up to the last byte of the limit"
         );
-        // Past the limit it grows by what is needed; binding it is then the device's error.
-        assert_eq!(planned([LIMIT - 8, 12]), LIMIT + 4);
     }
 
     #[test]
-    fn a_freed_slice_is_used_again_before_the_buffer_grows() {
-        let mut planner = RangeAllocator::new(0..0);
-        let first = allocate_or_grow(&mut planner, 64, LIMIT);
-        allocate_or_grow(&mut planner, 64, LIMIT);
-        let size = planner.initial_range().end;
-        planner.free_range(first.clone());
-        assert_eq!(allocate_or_grow(&mut planner, 64, LIMIT), first);
-        assert_eq!(planner.initial_range().end, size);
+    fn nothing_is_planned_past_the_limit() {
+        let mut planner = ElementPlanner::new(LIMIT);
+        let first = planner.allocate(LIMIT - 8).unwrap();
+        assert!(!planner.fits(12));
+        assert_eq!(planner.allocate(12), None);
+        assert_eq!(planner.used(), LIMIT - 8, "a refusal takes nothing");
+        assert!(planner.capacity() <= LIMIT);
+        planner.free(first);
+        assert!(planner.fits(12), "freed space counts again");
+        assert_eq!(planner.allocate(12), Some(0..12));
+    }
+
+    #[test]
+    fn asking_whether_an_item_fits_changes_nothing() {
+        let mut planner = ElementPlanner::new(LIMIT);
+        let first = planner.allocate(64).unwrap();
+        planner.allocate(64).unwrap();
+        planner.free(first.clone());
+        let before = (planner.capacity(), planner.used());
+        for elements in [1, 64, 65, LIMIT - 128, LIMIT] {
+            assert_eq!(
+                planner.fits(elements),
+                elements <= LIMIT - 128,
+                "{elements}"
+            );
+        }
+        assert_eq!((planner.capacity(), planner.used()), before);
+        assert_eq!(planner.allocate(64), Some(first));
+    }
+
+    #[test]
+    fn a_freed_range_is_used_again_before_the_buffer_grows() {
+        let mut planner = ElementPlanner::new(LIMIT);
+        let first = planner.allocate(64).unwrap();
+        planner.allocate(64).unwrap();
+        let size = planner.capacity();
+        planner.free(first.clone());
+        assert_eq!(planner.allocate(64), Some(first));
+        assert_eq!(planner.capacity(), size);
     }
 }
