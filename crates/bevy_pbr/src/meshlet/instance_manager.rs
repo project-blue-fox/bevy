@@ -7,8 +7,8 @@ use super::{
     MeshletMesh, MeshletMesh3d,
 };
 use crate::{
-    meshlet::asset::MeshletAabb, MeshFlags, MeshTransforms, MeshUniform, PreviousGlobalTransform,
-    RenderMaterialInstances, StandInGroup,
+    meshlet::asset::MeshletAabb, virtual_shadows::material_changes::ShadowCutoutChanges, MeshFlags,
+    MeshTransforms, MeshUniform, PreviousGlobalTransform, RenderMaterialInstances, StandInGroup,
 };
 use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
 use bevy_camera::visibility::{InheritedVisibility, RenderLayers};
@@ -483,6 +483,7 @@ impl InstanceManager {
         &mut self,
         raster_bins: &MeshletRasterBins,
         render_material_bindings: &RenderMaterialBindings,
+        cutout_changes: &HashSet<UntypedAssetId>,
     ) {
         // The prepare systems ask for the materials of the entities visible this frame (standard
         // meshes come and go with the camera): a material keeps its ID while a meshlet instance
@@ -521,6 +522,8 @@ impl InstanceManager {
             states.insert(*material, state);
         }
         self.material_states = states;
+        // Prepared again in the same slot (another cutoff or alpha texture): only the shadow differs.
+        changed_materials.extend(cutout_changes);
 
         let mut slots = mem::take(&mut self.extracted_slots);
         if !changed_materials.is_empty() {
@@ -539,7 +542,7 @@ impl InstanceManager {
             slots.dedup();
         }
         for slot in slots {
-            self.refresh_slot(slot, raster_bins, render_material_bindings);
+            self.refresh_slot(slot, raster_bins, render_material_bindings, cutout_changes);
         }
     }
 
@@ -550,6 +553,7 @@ impl InstanceManager {
         slot: u32,
         raster_bins: &MeshletRasterBins,
         render_material_bindings: &RenderMaterialBindings,
+        cutout_changes: &HashSet<UntypedAssetId>,
     ) {
         let index = slot as usize;
         if self.slots.entity(slot).is_none() {
@@ -592,7 +596,7 @@ impl InstanceManager {
 
         // The bin and the material decide the shape of a masked instance's shadow: virtual shadow map
         // pages drawn while the bin was not ready (no shadow), before the material was prepared (an
-        // opaque shadow) or with its old binding are drawn again.
+        // opaque shadow), with its old binding or with its old cutoff or texture are drawn again.
         let old_bin = *self.instance_raster_bins.get(slot);
         let old_binding_slot = self
             .instance_uniforms
@@ -601,6 +605,9 @@ impl InstanceManager {
             & 0xffff;
         if let Some(caster_box) = state.caster_box
             && (raster_bin != old_bin
+                || state
+                    .material
+                    .is_some_and(|material| cutout_changes.contains(&material))
                 || masked
                     && (self.instances[index].1 != layers || binding_slot != old_binding_slot))
         {
@@ -665,8 +672,13 @@ pub fn queue_material_meshlet_meshes(
     mut instance_manager: ResMut<InstanceManager>,
     render_material_bindings: Res<RenderMaterialBindings>,
     raster_bins: Res<MeshletRasterBins>,
+    cutout_changes: Res<ShadowCutoutChanges>,
 ) {
-    instance_manager.refresh_materials(&raster_bins, &render_material_bindings);
+    instance_manager.refresh_materials(
+        &raster_bins,
+        &render_material_bindings,
+        cutout_changes.changed_materials(),
+    );
 }
 
 /// Instances whose extracted data changed.
@@ -921,6 +933,10 @@ mod tests {
             type_id: core::any::TypeId::of::<u32>(),
             uuid: bevy_asset::uuid::Uuid::from_u128(3),
         };
+        let other = UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(4),
+        };
         let mut manager = InstanceManager::new();
         manager.set_instance(entity(0), instance(0.0, 0.0));
         manager.set_instance(entity(1), instance(4.0, 4.0));
@@ -932,7 +948,7 @@ mod tests {
                 last_change_tick: Default::default(),
             },
         );
-        let mut redrawn = |bin: Option<Option<u32>>| {
+        let mut redrawn = |bin: Option<Option<u32>>, prepared_again: &[UntypedAssetId]| {
             manager.track_materials(&materials);
             manager.finish_extraction(true);
             manager.shadow_box_changes.clear();
@@ -940,15 +956,27 @@ mod tests {
             if let Some(bin) = bin {
                 bins.material_bins.insert(material, bin);
             }
-            manager.refresh_materials(&bins, &RenderMaterialBindings::default());
+            manager.refresh_materials(
+                &bins,
+                &RenderMaterialBindings::default(),
+                &prepared_again.iter().copied().collect(),
+            );
             manager.shadow_box_changes.len()
         };
-        assert_eq!(redrawn(None), 0, "not prepared: drawn as opaque");
-        assert_eq!(redrawn(Some(None)), 1, "hidden while its bin compiles");
-        assert_eq!(redrawn(Some(None)), 0);
-        assert_eq!(redrawn(Some(Some(1))), 1, "ready");
-        assert_eq!(redrawn(Some(Some(1))), 0, "still frames keep their pages");
-        assert_eq!(redrawn(Some(Some(2))), 1, "another bin");
+        assert_eq!(redrawn(None, &[]), 0, "not prepared: drawn as opaque");
+        assert_eq!(redrawn(Some(None), &[]), 1, "hidden while its bin compiles");
+        assert_eq!(redrawn(Some(None), &[]), 0);
+        assert_eq!(redrawn(Some(Some(1)), &[]), 1, "ready");
+        assert_eq!(
+            redrawn(Some(Some(1)), &[]),
+            0,
+            "still frames keep their pages"
+        );
+        assert_eq!(redrawn(Some(Some(2)), &[]), 1, "another bin");
+        // Another cutoff or alpha texture in place: the bin and the bind group slot stay.
+        assert_eq!(redrawn(Some(Some(2)), &[material]), 1, "prepared again");
+        assert_eq!(redrawn(Some(Some(2)), &[other]), 0, "another material");
+        assert_eq!(redrawn(Some(Some(2)), &[]), 0);
     }
 
     fn entity(index: u32) -> MainEntity {
@@ -989,6 +1017,7 @@ mod tests {
         manager.refresh_materials(
             &MeshletRasterBins::default(),
             &RenderMaterialBindings::default(),
+            &HashSet::default(),
         );
         let len = manager.scene_instance_count;
         let mut total = 0;
@@ -1094,6 +1123,7 @@ mod tests {
             manager.refresh_materials(
                 &MeshletRasterBins::default(),
                 &RenderMaterialBindings::default(),
+                &HashSet::default(),
             );
             ids
         };

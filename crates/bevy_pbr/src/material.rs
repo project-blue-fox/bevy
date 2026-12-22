@@ -1,3 +1,4 @@
+use crate::virtual_shadows::material_changes::{clear_shadow_cutout_changes, ShadowCutoutChanges};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::prelude::AssetChanged;
@@ -407,6 +408,12 @@ impl Plugin for MaterialsPlugin {
                 .init_resource::<DrawFunctions<Shadow>>()
                 .init_resource::<RenderMaterialInstances>()
                 .allow_ambiguous_resource::<RenderMaterialInstances>()
+                .init_resource::<ShadowCutoutChanges>()
+                .allow_ambiguous_resource::<ShadowCutoutChanges>()
+                .add_systems(
+                    ExtractSchedule,
+                    clear_shadow_cutout_changes.before(MaterialExtractionSystems),
+                )
                 .init_gpu_resource::<PendingMeshMaterialQueues>()
                 .allow_ambiguous_resource::<PendingMeshMaterialQueues>()
                 .init_gpu_resource::<PendingShadowQueues>()
@@ -776,6 +783,7 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
 /// scene.
 fn extract_mesh_materials<M: Material>(
     mut material_instances: ResMut<RenderMaterialInstances>,
+    mut cutout_changes: ResMut<ShadowCutoutChanges>,
     changed_meshes_query: Extract<
         Query<
             (Entity, &ViewVisibility, &MeshMaterial3d<M>),
@@ -787,13 +795,17 @@ fn extract_mesh_materials<M: Material>(
 
     for (entity, view_visibility, material) in &changed_meshes_query {
         if view_visibility.get() {
-            material_instances.instances.insert(
+            let asset_id = material.id().untyped();
+            let old = material_instances.instances.insert(
                 entity.into(),
                 RenderMaterialInstance {
-                    asset_id: material.id().untyped(),
+                    asset_id,
                     last_change_tick,
                 },
             );
+            if let Some(old) = old {
+                cutout_changes.swapped(entity.into(), old.asset_id, asset_id);
+            }
         } else {
             material_instances
                 .instances
@@ -1677,6 +1689,7 @@ where
             SRes<DrawFunctions<Shadow>>,
         ),
         SRes<MaterialShaders<M>>,
+        SResMut<ShadowCutoutChanges>,
         M::Param,
     );
 
@@ -1703,6 +1716,7 @@ where
                 shadow_draw_functions,
             ),
             material_shaders,
+            cutout_changes,
             material_param,
         ): &mut SystemParamItem<Self::Param>,
     ) -> Result<Self::ErasedAsset, PrepareAssetError<Self::SourceAsset>> {
@@ -1777,6 +1791,7 @@ where
             OpaqueRendererMethod::Auto => default_opaque_render_method.0,
         };
         let alpha_mode = material.alpha_mode();
+        cutout_changes.prepared(material_id.untyped(), alpha_mode);
         let reads_view_transmission_texture = material.reads_view_transmission_texture();
 
         let mesh_pipeline_key_bits = MeshPipelineKey::empty();
@@ -1823,10 +1838,21 @@ where
 
     fn unload_asset(
         source_asset: AssetId<Self::SourceAsset>,
-        (_, _, _, _, _, bind_group_allocators, render_material_bindings, ..): &mut SystemParamItem<
-            Self::Param,
-        >,
+        (
+            _,
+            _,
+            _,
+            _,
+            _,
+            bind_group_allocators,
+            render_material_bindings,
+            _,
+            _,
+            cutout_changes,
+            _,
+        ): &mut SystemParamItem<Self::Param>,
     ) {
+        cutout_changes.unloaded(source_asset.untyped());
         render_material_bindings.unload_material(source_asset, bind_group_allocators);
     }
 }
