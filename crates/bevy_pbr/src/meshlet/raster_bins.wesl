@@ -77,9 +77,11 @@ fn reserve_raster_bins() {
     var offset = start;
     var software_offset = software_start;
     for (var bin = 1u; bin < constants.bin_count; bin++) {
-        // Only written clusters were counted (`queue_write_fits` in the cluster cull).
+        // Only written clusters were counted (`queue_write_fits` in the cluster cull), and only as many
+        // as `meshlet_raster_clusters` has room for between its two ends (`raster_slot_left` there).
         let count = atomicExchange(&meshlet_raster_bins.bins[bin].count, 0u);
         meshlet_raster_bins.bins[bin].offset = offset;
+        meshlet_raster_bins.bins[bin].total = count;
         atomicStore(&meshlet_raster_bins.bins[bin].cursor, offset);
         meshlet_masked_raster_args[bin] = DrawIndirectArgs(128u * 3u, count, 0u, 0u);
         offset += count;
@@ -114,18 +116,6 @@ var<immediate> constants: Constants;
 @group(0) @binding(4) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 10>;
 }
 
-// As `queue_write_fits` in `bindings.wesl` (`CAPACITY_REFUSED_WRITES` 0, `CAPACITY_RASTER_FRONT` 6,
-// `CAPACITY_RASTER_BACK` 7, `CAPACITY_MASKED_SOFTWARE` 9).
-@if(MESHLET_SCATTER_RASTER_BINS)
-fn raster_write_fits(slot: u32, stat: u32) -> bool {
-    atomicMax(&meshlet_capacity_stats[stat], slot + 1u);
-    let fits = slot <= constants.rightmost_slot;
-    if !fits {
-        atomicAdd(&meshlet_capacity_stats[0u], 1u);
-    }
-    return fits;
-}
-
 @if(MESHLET_SCATTER_RASTER_BINS)
 @compute
 @workgroup_size(64, 1, 1)
@@ -138,22 +128,19 @@ fn scatter_raster_bins(
         + local_invocation_index;
     if staging_slot >= meshlet_raster_bins.masked_total + meshlet_raster_bins.masked_software_total { return; }
 
+    // Every queued cluster has its slot: the cluster cull let in no more than the list holds between its
+    // two ends (`raster_slot_left`).
     let queued = meshlet_masked_staging[staging_slot];
     let instance_id = queued.instance_id & ~MASKED_SOFTWARE_RASTER_BIT;
     let cluster = InstancedOffset(instance_id, queued.offset);
     let bin = meshlet_instance_raster_bins[instance_id];
     if (queued.instance_id & MASKED_SOFTWARE_RASTER_BIT) != 0u {
+        // `CAPACITY_MASKED_SOFTWARE` in `bindings.wesl`
         atomicAdd(&meshlet_capacity_stats[9u], 1u);
         let slot = atomicAdd(&meshlet_raster_bins.bins[bin].software_cursor, 1u);
-        // A slot past the end is skipped by the bin's software raster.
-        if raster_write_fits(slot, 6u) {
-            meshlet_raster_clusters[slot] = cluster;
-        }
+        meshlet_raster_clusters[slot] = cluster;
     } else {
         let slot = atomicAdd(&meshlet_raster_bins.bins[bin].cursor, 1u);
-        // A slot past the end is drawn as nothing by the masked raster's vertex shader.
-        if raster_write_fits(slot, 7u) {
-            meshlet_raster_clusters[constants.rightmost_slot - slot] = cluster;
-        }
+        meshlet_raster_clusters[constants.rightmost_slot - slot] = cluster;
     }
 }

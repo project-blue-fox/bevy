@@ -107,7 +107,8 @@ struct MeshletRasterBin {
     /// Software raster clusters of the bin in this pass (the reserve's copy of `software_count`, read
     /// by the bin's software raster).
     software_total: u32,
-    _padding: u32,
+    /// Hardware raster clusters of the bin in this pass (the reserve's copy of `count`).
+    total: u32,
 }
 
 /// The raster bins of a view: the masked clusters of a pass first go to `meshlet_masked_staging`
@@ -120,7 +121,10 @@ struct MeshletRasterBins {
     /// Masked software raster clusters of this pass, written by the reserve: what `fill_counts` adds
     /// to the software raster's running total.
     masked_software_total: u32,
-    _padding: u32,
+    /// Clusters of this pass that asked for a slot of `meshlet_raster_clusters`, opaque and masked,
+    /// software and hardware raster together (cluster cull), reset by `fill_counts`: the list is filled
+    /// from both ends, and this one count keeps the two ends from meeting.
+    raster_requests: atomic<u32>,
     bins: array<MeshletRasterBin>,
 }
 
@@ -133,7 +137,7 @@ struct MeshletRasterBinRead {
     software_offset: u32,
     software_cursor: u32,
     software_total: u32,
-    _padding: u32,
+    total: u32,
 }
 
 /// [`MeshletRasterBins`] for the passes that only read it.
@@ -141,7 +145,7 @@ struct MeshletRasterBinsRead {
     staging_count: u32,
     masked_total: u32,
     masked_software_total: u32,
-    _padding: u32,
+    raster_requests: u32,
     bins: array<MeshletRasterBinRead>,
 }
 
@@ -210,8 +214,8 @@ const CAPACITY_BVH_FRONT = 2u;
 const CAPACITY_BVH_BACK = 3u;
 const CAPACITY_CLUSTER_CULL_FRONT = 4u;
 const CAPACITY_CLUSTER_CULL_BACK = 5u;
-const CAPACITY_RASTER_FRONT = 6u;
-const CAPACITY_RASTER_BACK = 7u;
+/// Both ends of `meshlet_raster_clusters` together (`raster_slot_left` in `cull_clusters.wesl`); 7 is free.
+const CAPACITY_RASTER = 6u;
 const CAPACITY_MASKED_STAGING = 8u;
 /// Not a queue: masked clusters the scatter moved to a software raster range, summed over the frame.
 const CAPACITY_MASKED_SOFTWARE = 9u;

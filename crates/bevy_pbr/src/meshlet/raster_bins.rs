@@ -369,4 +369,59 @@ mod tests {
         assert_eq!(table.bin(("leaf pipeline", "slab 0")), (1, false));
         assert_eq!(table.bin(("other mask shader", "slab 0")), (3, true));
     }
+
+    /// How a cluster gets its slot of `meshlet_raster_clusters`.
+    #[derive(Clone, Copy)]
+    enum Rule {
+        /// `raster_slot_left` in `cull_clusters.wesl`: one count over both ends (keep the two alike).
+        OneCount,
+        /// Before bluefox-engine#646: each end alone against the capacity.
+        PerEnd,
+    }
+
+    /// The slots used from the front (software raster) and from the back (hardware raster) after the
+    /// culling passes of a camera, each a list of clusters (true: software raster), and the refused ones.
+    fn fill(slots: u32, passes: &[&[bool]], rule: Rule) -> (u32, u32, u32) {
+        // `meshlet_previous_raster_counts`, which `fill_counts` adds each pass to.
+        let mut previous = [0, 0, 0];
+        let mut refused = 0;
+        for pass in passes {
+            let mut counts = [0, 0];
+            for (request, &software) in (0u32..).zip(*pass) {
+                let end = usize::from(!software);
+                let fits = match rule {
+                    Rule::OneCount => previous[2] + request < slots,
+                    Rule::PerEnd => previous[end] + counts[end] < slots,
+                };
+                if fits {
+                    counts[end] += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+            previous = [
+                previous[0] + counts[0],
+                previous[1] + counts[1],
+                previous[2] + pass.len() as u32,
+            ];
+        }
+        (previous[0], previous[1], refused)
+    }
+
+    #[test]
+    fn the_software_and_hardware_ends_of_the_raster_clusters_never_meet() {
+        let software_heavy: Vec<bool> = (0..90).map(|i| i % 3 != 0).collect();
+        let hardware_heavy: Vec<bool> = (0..90).map(|i| i % 4 == 0).collect();
+        let passes: [&[bool]; 3] = [&software_heavy, &hardware_heavy, &software_heavy];
+        for slots in [1, 50, 89, 90, 91, 180, 200, 269, 270, 1000] {
+            let (front, back, refused) = fill(slots, &passes, Rule::OneCount);
+            assert_eq!(front + back, slots.min(270), "every slot, none twice");
+            assert_eq!(front + back + refused, 270, "the excess is counted");
+        }
+        let (front, back, refused) = fill(200, &passes, Rule::PerEnd);
+        assert!(
+            front + back > 200 && refused == 0,
+            "the per-end rule let the ends overlap, uncounted"
+        );
+    }
 }

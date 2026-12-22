@@ -19,8 +19,7 @@ import package::meshlet::bindings::{
     meshlet_masked_staging,
     queue_write_fits,
     CAPACITY_CLUSTER_CULL_BACK,
-    CAPACITY_RASTER_FRONT,
-    CAPACITY_RASTER_BACK,
+    CAPACITY_RASTER,
     CAPACITY_MASKED_STAGING,
     MASKED_SOFTWARE_RASTER_BIT,
 };
@@ -102,6 +101,8 @@ fn cull_clusters(
         sw_raster = all(aabb_size <= vec2<f32>(64.0));
     }
 
+    if !raster_slot_left() { return; }
+
     // A cluster of a masked material (raster bin 1 and up) goes to its bin's software or hardware
     // raster by the same size test: queued here and counted per bin and raster, it gets its slot in
     // `meshlet_raster_clusters` once the counts of the pass are known (`raster_bins.wesl`). Bin 0
@@ -121,21 +122,28 @@ fn cull_clusters(
         return;
     }
 
+    // Within the list: `raster_slot_left` counted both ends.
     var buffer_slot: u32;
-    var fits: bool;
     if sw_raster {
         // Append this cluster to the list for software rasterization
         buffer_slot = atomicAdd(&meshlet_software_raster_indirect_args.x, 1u);
         buffer_slot += meshlet_previous_raster_counts[0];
-        fits = queue_write_fits(buffer_slot <= constants.rightmost_slot, CAPACITY_RASTER_FRONT, buffer_slot + 1u);
     } else {
         // Append this cluster to the list for hardware rasterization
         buffer_slot = atomicAdd(&meshlet_hardware_raster_indirect_args.instance_count, 1u);
         buffer_slot += meshlet_previous_raster_counts[1];
-        fits = queue_write_fits(buffer_slot <= constants.rightmost_slot, CAPACITY_RASTER_BACK, buffer_slot + 1u);
         buffer_slot = constants.rightmost_slot - buffer_slot;
     }
-    if fits {
-        meshlet_raster_clusters[buffer_slot] = InstancedOffset(instance_id, instanced_offset.offset);
-    }
+    meshlet_raster_clusters[buffer_slot] = InstancedOffset(instance_id, instanced_offset.offset);
+}
+
+/// Whether `meshlet_raster_clusters` has a slot left for one more cluster of this pass. Software raster
+/// clusters fill it from the front, hardware ones from the back, and the masked bins' ranges lie between
+/// them, so one count over both ends decides, and no range can reach into another: neither in this pass
+/// nor into clusters of earlier passes and views, which the material passes still read. The camera's
+/// first `rightmost_slot + 1` requests get the slots; an excess cluster is not drawn and counts as a
+/// refused queue write.
+fn raster_slot_left() -> bool {
+    let slot = meshlet_previous_raster_counts[2] + atomicAdd(&meshlet_raster_bins.raster_requests, 1u);
+    return queue_write_fits(slot <= constants.rightmost_slot, CAPACITY_RASTER, slot + 1u);
 }

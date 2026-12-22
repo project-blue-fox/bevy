@@ -129,7 +129,8 @@ impl ResourceManager {
             visibility_buffer_raster_cluster_prev_counts: render_device.create_buffer(
                 &BufferDescriptor {
                     label: Some("meshlet_visibility_buffer_raster_cluster_prev_counts"),
-                    size: size_of::<u32>() as u64 * 2,
+                    // Software and hardware clusters, and the slots asked for (`fill_counts.wesl`).
+                    size: size_of::<u32>() as u64 * 3,
                     usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 },
