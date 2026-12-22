@@ -339,7 +339,8 @@ impl InstanceManager {
 
         let caster_box = instance.world_box.filter(|_| !instance.not_shadow_caster);
         let state = &mut self.slot_states[index];
-        if state.caster_box != caster_box {
+        // On other render layers other lights see it.
+        if state.caster_box != caster_box || state.layers != instance.layers {
             self.shadow_box_changes
                 .extend(state.caster_box.iter().chain(caster_box.iter()));
         }
@@ -1209,6 +1210,25 @@ mod tests {
         frame(&mut manager);
         assert_eq!(manager.scene_instance_count, 2);
         assert_eq!(manager.instances.len(), 2);
+    }
+
+    #[test]
+    fn a_caster_on_other_render_layers_invalidates_its_shadow() {
+        let mut manager = InstanceManager::new();
+        let on = |layer| {
+            let mut extracted = instance(0.0, 0.0);
+            extracted.layers = RenderLayers::layer(layer);
+            extracted
+        };
+        manager.set_instance(entity(0), on(0));
+        manager.shadow_box_changes.clear();
+        manager.set_instance(entity(0), on(0));
+        assert!(manager.shadow_box_changes.is_empty(), "nothing changed");
+        manager.set_instance(entity(0), on(3));
+        assert!(
+            !manager.shadow_box_changes.is_empty(),
+            "the light may not see it any more"
+        );
     }
 
     #[test]
