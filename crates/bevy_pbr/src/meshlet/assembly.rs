@@ -13,9 +13,8 @@ use bevy_transform::components::Transform;
 /// [`MeshMaterial3d`](crate::MeshMaterial3d) as a template: it is never drawn itself, the parts of a
 /// [`MeshletAssembly`] draw its mesh with its material.
 ///
-/// Its transform does not matter. It must stay visible to some camera, though ([`Visibility`], also its
-/// parents', and its render layers): Bevy only prepares the materials of visible entities. A template
-/// no camera would see counts as not loaded.
+/// Its transform does not matter. It must not be hidden, though ([`Visibility`], also its parents'):
+/// Bevy does not prepare the materials of hidden entities. A hidden template counts as not loaded.
 ///
 /// The marker is read when the template's mesh, visibility or transform changes or the marker is
 /// added, so spawn it together with the mesh.

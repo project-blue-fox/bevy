@@ -3,7 +3,7 @@ use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::prelude::AssetChanged;
 use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
-use bevy_camera::visibility::ViewVisibility;
+use bevy_camera::visibility::{InheritedVisibility, ViewVisibility};
 use bevy_core_pipeline::core_3d::TransparentSortingInfo3d;
 use bevy_core_pipeline::deferred::{AlphaMask3dDeferred, Opaque3dDeferred};
 use bevy_core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
@@ -779,22 +779,51 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
     });
 }
 
+#[cfg(feature = "meshlet")]
+use crate::meshlet::MeshletMesh3d;
+/// Without meshlets no entity has one.
+#[cfg(not(feature = "meshlet"))]
+#[derive(Component)]
+struct MeshletMesh3d;
+
 /// Fills the [`RenderMaterialInstances`] resources from the meshes in the
 /// scene.
+///
+/// A standard mesh needs its material while a view or a light marks it visible.
+/// A meshlet mesh needs it while it is not hidden: the GPU culls it for every
+/// view, and no CPU light visibility marks it (that looks for [`Mesh3d`]), so
+/// one that only a light sees would cast a shadow without its alpha mask.
 fn extract_mesh_materials<M: Material>(
     mut material_instances: ResMut<RenderMaterialInstances>,
     mut cutout_changes: ResMut<ShadowCutoutChanges>,
     changed_meshes_query: Extract<
         Query<
-            (Entity, &ViewVisibility, &MeshMaterial3d<M>),
-            Or<(Changed<ViewVisibility>, Changed<MeshMaterial3d<M>>)>,
+            (
+                Entity,
+                &ViewVisibility,
+                Option<&InheritedVisibility>,
+                Has<MeshletMesh3d>,
+                &MeshMaterial3d<M>,
+            ),
+            Or<(
+                Changed<ViewVisibility>,
+                Changed<InheritedVisibility>,
+                Changed<MeshMaterial3d<M>>,
+                Added<MeshletMesh3d>,
+            )>,
         >,
     >,
 ) {
     let last_change_tick = material_instances.current_change_tick;
 
-    for (entity, view_visibility, material) in &changed_meshes_query {
-        if view_visibility.get() {
+    for (entity, view_visibility, inherited_visibility, meshlet, material) in &changed_meshes_query
+    {
+        let drawn = if meshlet {
+            inherited_visibility.is_some_and(|visibility| visibility.get())
+        } else {
+            view_visibility.get()
+        };
+        if drawn {
             let asset_id = material.id().untyped();
             let old = material_instances.instances.insert(
                 entity.into(),
@@ -1904,5 +1933,93 @@ impl MaterialPropertiesExt for MaterialProperties {
         // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
         self.get_shader(PrepassVertexShader).is_some()
             || self.get_shader(PrepassFragmentShader).is_some()
+    }
+}
+
+#[cfg(all(test, feature = "meshlet"))]
+mod tests {
+    use super::*;
+    use bevy_camera::visibility::{SetViewVisibility, Visibility};
+    use bevy_render::{sync_world::MainEntity, MainWorld};
+
+    /// A frame's extraction of the materials; what it left of `entity`.
+    fn extracted(world: &mut World, schedule: &mut Schedule, entity: Entity) -> bool {
+        schedule.run(world);
+        world.resource_mut::<MainWorld>().clear_trackers();
+        world
+            .resource::<RenderMaterialInstances>()
+            .instances
+            .contains_key(&MainEntity::from(entity))
+    }
+
+    fn render_world() -> (World, Schedule) {
+        let mut world = World::new();
+        world.init_resource::<MainWorld>();
+        world.init_resource::<RenderMaterialInstances>();
+        world.init_resource::<ShadowCutoutChanges>();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(extract_mesh_materials::<StandardMaterial>);
+        (world, schedule)
+    }
+
+    /// An entity as visibility propagation leaves it, seen by no view yet.
+    fn spawn(world: &mut World, bundle: impl Bundle) -> Entity {
+        let material = MeshMaterial3d::<StandardMaterial>(Default::default());
+        world
+            .resource_mut::<MainWorld>()
+            .spawn((bundle, material, InheritedVisibility::VISIBLE))
+            .id()
+    }
+
+    #[test]
+    fn a_meshlet_mesh_no_camera_sees_has_its_material_for_the_lights() {
+        let (mut world, mut schedule) = render_world();
+        // Only a light's layers match it: no CPU light visibility marks a meshlet mesh.
+        let meshlet = spawn(&mut world, MeshletMesh3d::default());
+        // Standard meshes are marked by the camera or light that draws them.
+        let standard = spawn(&mut world, Mesh3d::default());
+        assert!(extracted(&mut world, &mut schedule, meshlet));
+        assert!(!extracted(&mut world, &mut schedule, standard));
+
+        let mut main_world = world.resource_mut::<MainWorld>();
+        main_world
+            .entity_mut(meshlet)
+            .insert(InheritedVisibility::HIDDEN);
+        assert!(!extracted(&mut world, &mut schedule, meshlet), "hidden");
+
+        let mut main_world = world.resource_mut::<MainWorld>();
+        main_world
+            .entity_mut(meshlet)
+            .insert(InheritedVisibility::VISIBLE);
+        assert!(extracted(&mut world, &mut schedule, meshlet), "shown again");
+
+        // A camera that sees it, and then does not any more.
+        let mut main_world = world.resource_mut::<MainWorld>();
+        main_world
+            .get_mut::<ViewVisibility>(meshlet)
+            .unwrap()
+            .set_visible();
+        assert!(extracted(&mut world, &mut schedule, meshlet));
+        let mut main_world = world.resource_mut::<MainWorld>();
+        main_world
+            .entity_mut(meshlet)
+            .insert(ViewVisibility::default());
+        assert!(extracted(&mut world, &mut schedule, meshlet));
+    }
+
+    #[test]
+    fn a_meshlet_mesh_added_after_its_material_is_extracted() {
+        let (mut world, mut schedule) = render_world();
+        let entity = spawn(&mut world, Visibility::default());
+        world
+            .resource_mut::<MainWorld>()
+            .entity_mut(entity)
+            .insert(InheritedVisibility::VISIBLE);
+        assert!(!extracted(&mut world, &mut schedule, entity));
+        world
+            .resource_mut::<MainWorld>()
+            .entity_mut(entity)
+            .insert(MeshletMesh3d::default());
+        assert!(extracted(&mut world, &mut schedule, entity));
     }
 }

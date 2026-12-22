@@ -1144,6 +1144,40 @@ mod tests {
         assert_eq!(redrawn(Some(Some(2)), &[]), 0);
     }
 
+    #[test]
+    fn a_material_arriving_late_redraws_the_shadow_drawn_without_it() {
+        let material = UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(5),
+        };
+        let mut manager = InstanceManager::new();
+        manager.set_instance(entity(0), instance(0.0, 0.0));
+        let mut materials = RenderMaterialInstances::default();
+        let mut bins = MeshletRasterBins::default();
+        let mut redrawn = |materials: &RenderMaterialInstances, bins: &MeshletRasterBins| {
+            manager.track_materials(materials);
+            manager.finish_extraction(true);
+            manager.shadow_box_changes.clear();
+            manager.refresh_materials(
+                bins,
+                &RenderMaterialBindings::default(),
+                &HashSet::default(),
+            );
+            manager.shadow_box_changes.len()
+        };
+        redrawn(&materials, &bins);
+        materials.instances.insert(
+            entity(0),
+            crate::RenderMaterialInstance {
+                asset_id: material,
+                last_change_tick: materials.current_change_tick,
+            },
+        );
+        bins.material_bins.insert(material, Some(1));
+        assert_eq!(redrawn(&materials, &bins), 1, "it cast opaque before");
+        assert_eq!(redrawn(&materials, &bins), 0);
+    }
+
     fn entity(index: u32) -> MainEntity {
         MainEntity::from(Entity::from_raw_u32(index).unwrap())
     }
