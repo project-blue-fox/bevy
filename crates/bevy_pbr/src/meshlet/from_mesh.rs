@@ -3147,6 +3147,56 @@ mod tests {
         }
     }
 
+    /// A flat square around the origin whose sides are `2 * half` long.
+    fn square(half: f32) -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [-half, -half, -half],
+                [half, -half, -half],
+                [-half, half, half],
+                [half, half, half],
+            ],
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 4])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 4])
+        .with_inserted_indices(Indices::U32(vec![0, 2, 1, 1, 2, 3]))
+    }
+
+    /// The distinct x coordinates a meshlet mesh draws at its finest level.
+    fn drawn_x(mesh: &Mesh) -> Vec<f32> {
+        let meshlets = build_solid(mesh, &[]);
+        let mut x: Vec<f32> = attribute3(&meshlets.coarse_mesh(0.0).0, Mesh::ATTRIBUTE_POSITION)
+            .into_iter()
+            .map(|p| p.x)
+            .collect();
+        x.sort_by(f32::total_cmp);
+        x.dedup();
+        x
+    }
+
+    #[test]
+    fn positions_snap_to_the_nearest_grid_step_on_both_sides_of_zero() {
+        let step = 1.0 / 1600.0;
+        // 400 whole steps: on the grid already, so it must not move.
+        assert_eq!(drawn_x(&square(0.25)), [-0.25, 0.25]);
+        // 400.4 steps go back to 400, 400.6 steps on to 401, for either sign.
+        assert_eq!(drawn_x(&square(400.4 * step)), [-400.0 * step, 400.0 * step]);
+        assert_eq!(drawn_x(&square(400.6 * step)), [-401.0 * step, 401.0 * step]);
+    }
+
+    #[test]
+    fn neighbours_meet_where_their_shared_edge_is_on_both_sides_of_zero() {
+        // The right side of one square is the left side of the next: at +0.25 in the first mesh and at
+        // -0.25 in the second, which is placed half a unit further.
+        let (left, right) = (drawn_x(&square(0.25)), drawn_x(&square(0.25)));
+        assert_eq!(left[1], right[0] + 0.5, "the shared edge parted");
+    }
+
     #[test]
     fn sphere_tolerance_scales_with_the_distance_from_the_origin() {
         let near = BoundingSphere::new(Vec3A::new(1.0, 2.0, 3.0), 0.5);
