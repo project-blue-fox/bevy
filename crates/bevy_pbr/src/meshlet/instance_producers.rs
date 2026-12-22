@@ -101,8 +101,11 @@ struct Producer {
 /// }
 /// ```
 ///
-/// - Write every instance every frame: a range moves when an earlier one or the number of entities
-///   changes, and its old contents do not come along.
+/// - Write every instance every frame: a range moves when an earlier one changes its size or the
+///   entities need more slots, and its old contents do not come along. That is safe for occlusion
+///   culling and motion vectors: the culls keep nothing per instance slot from one frame to the next
+///   (only each view's depth pyramid), and where an instance was is what the pass writes as
+///   `previous_world_from_local`.
 /// - Reserve what the scene can need and keep it: another size makes all instance buffers again.
 /// - `Visibility`, `RenderLayers` and `NotShadowCaster` of a template hold for its instances.
 /// - Cached shadows do not notice what a pass writes. Mark the templates `NotShadowCaster`, or report
