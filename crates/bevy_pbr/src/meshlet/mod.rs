@@ -42,7 +42,10 @@ pub use self::assembly_wind::MeshletAssemblyWind;
 pub use self::asset::{
     MeshletMesh, MeshletMeshLoader, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
-pub use self::capacity::{MeshletCapacity, MeshletCapacityReport, MeshletInstanceStats};
+pub use self::capacity::{
+    MeshletBufferStats, MeshletBufferUse, MeshletCapacity, MeshletCapacityReport,
+    MeshletInstanceStats,
+};
 #[cfg(feature = "meshlet_processor")]
 pub use self::from_mesh::{
     MeshToMeshletMeshConversionError, MeshletBuildOptions,

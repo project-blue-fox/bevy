@@ -1043,9 +1043,15 @@ pub fn extract_meshlet_mesh_entities(
             instance_manager.pending.insert(entity);
             return;
         }
-        // Upload the instance's MeshletMesh asset data if not done already done
-        let (root_bvh_node, aabb, bvh_depth) =
-            meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets);
+        // Upload the instance's MeshletMesh asset data if not done already done. Without room for it
+        // the instance waits like one whose asset is loading.
+        let Some((root_bvh_node, aabb, bvh_depth)) =
+            meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets)
+        else {
+            instance_manager.remove_instance(entity);
+            instance_manager.pending.insert(entity);
+            return;
+        };
         let world_box = WorldBox::from_aabb(
             &bevy_camera::primitives::Aabb {
                 center: aabb.center.into(),

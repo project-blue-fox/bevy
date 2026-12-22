@@ -454,6 +454,7 @@ impl MeshletMesh {
                 vertex_position_quantization_factor,
             );
         }
+        check_vertex_position_bits(vertex_positions.len())?;
         vertex_positions.set_uninitialized(false);
 
         Ok(Self {
@@ -1709,6 +1710,14 @@ fn simplify_meshlet_group(
     Some((simplified_group_indices, error))
 }
 
+/// `Meshlet::start_vertex_position_bit` counts the bits of one mesh in a `u32`.
+fn check_vertex_position_bits(bits: usize) -> Result<(), MeshToMeshletMeshConversionError> {
+    if u32::try_from(bits).is_err() {
+        return Err(MeshToMeshletMeshConversionError::TooManyVertexPositionBits { bits });
+    }
+    Ok(())
+}
+
 fn merge_meshlets(meshlets: &mut Meshlets, merge: Meshlets) {
     let vertex_offset = meshlets.vertices.len() as u32;
     let triangle_offset = meshlets.triangles.len() as u32;
@@ -2286,6 +2295,11 @@ pub enum MeshToMeshletMeshConversionError {
     MeshMissingIndices,
     #[error("Mesh has {vertices} vertices, but {locks} vertex locks were given")]
     WrongLockCount { vertices: usize, locks: usize },
+    #[error(
+        "Mesh is too large: its vertex positions need {bits} bits, one mesh can hold {}; split it",
+        u32::MAX
+    )]
+    TooManyVertexPositionBits { bits: usize },
 }
 
 #[cfg(test)]
@@ -2296,6 +2310,13 @@ mod tests {
 
     const SPACING: f32 = 0.5;
     const SIDE: usize = 65;
+
+    #[test]
+    fn a_mesh_past_the_position_offsets_is_an_error() {
+        assert!(check_vertex_position_bits(u32::MAX as usize).is_ok());
+        let error = check_vertex_position_bits(u32::MAX as usize + 1).unwrap_err();
+        assert!(error.to_string().contains("4294967296 bits"), "{error}");
+    }
 
     /// A bumpy height field grid: `SIDE` x `SIDE` vertices, `SPACING` apart, so it simplifies.
     fn grid() -> Mesh {

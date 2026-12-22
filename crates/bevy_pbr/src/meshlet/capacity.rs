@@ -144,13 +144,54 @@ pub struct MeshletInstanceStats {
     pub uploaded_bytes: u64,
 }
 
+/// How full a buffer is that holds data of all loaded meshlet meshes, see [`MeshletBufferStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub struct MeshletBufferUse {
+    /// The buffer's label.
+    pub name: &'static str,
+    /// Bytes in use.
+    pub used_bytes: u64,
+    /// The most it can hold: what the device can bind at once, or what the shaders' offsets reach.
+    pub limit_bytes: u64,
+}
+
+/// How full the buffers are that hold the data of all loaded meshlet meshes (CPU side, no readback).
+///
+/// A mesh that does not fit is not drawn until others are unloaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub struct MeshletBufferStats {
+    /// Meshes in the buffers.
+    pub meshes: u32,
+    /// Meshes that wait because there is no room for them: their instances are not drawn.
+    pub refused_meshes: u32,
+    /// GPU memory of all these buffers, the room they grew ahead included.
+    pub allocated_bytes: u64,
+    /// Vertex positions, UVs, indices, BVH nodes and cull data. The normals always hold half as much
+    /// as the UVs, the meshlets two thirds of the cull data, with the same limits in elements.
+    pub buffers: [MeshletBufferUse; 5],
+}
+
+impl MeshletBufferStats {
+    /// The buffer closest to its limit.
+    pub fn fullest(&self) -> MeshletBufferUse {
+        let share =
+            |buffer: &MeshletBufferUse| buffer.used_bytes as f64 / buffer.limit_bytes.max(1) as f64;
+        self.buffers
+            .into_iter()
+            .max_by(|a, b| share(a).total_cmp(&share(b)))
+            .unwrap_or_default()
+    }
+}
+
 /// The last [`MeshletCapacity`] read back from the GPU, shared between the main and the render world
-/// (`None` until the first readback), and the last frame's [`MeshletInstanceStats`].
+/// (`None` until the first readback), and the last frame's [`MeshletInstanceStats`] and
+/// [`MeshletBufferStats`].
 /// `MeshletPlugin` inserts it into both.
 #[derive(Resource, Clone, Default)]
 pub struct MeshletCapacityReport {
     capacity: Arc<Mutex<Option<MeshletCapacity>>>,
     instances: Arc<Mutex<MeshletInstanceStats>>,
+    buffers: Arc<Mutex<MeshletBufferStats>>,
 }
 
 impl MeshletCapacityReport {
@@ -172,6 +213,15 @@ impl MeshletCapacityReport {
 
     pub(crate) fn set_instances(&self, stats: MeshletInstanceStats) {
         *self.instances.lock().unwrap() = stats;
+    }
+
+    /// How full the mesh buffers were in the last finished frame.
+    pub fn buffers(&self) -> MeshletBufferStats {
+        *self.buffers.lock().unwrap()
+    }
+
+    pub(crate) fn set_buffers(&self, stats: MeshletBufferStats) {
+        *self.buffers.lock().unwrap() = stats;
     }
 }
 
