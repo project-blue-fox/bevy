@@ -21,13 +21,20 @@ use bevy_render::{
 use core::sync::atomic::{AtomicU8, Ordering};
 use tracing::warn;
 
-use super::{resource_manager::ResourceManager, MeshletLodError};
+use super::{
+    assembly_manager::{AssemblyManager, COUNTERS_SIZE},
+    resource_manager::ResourceManager,
+    MeshletLodError,
+};
 
 /// Number of statistics the shaders write (see the `CAPACITY_*` constants in `bindings.wesl`).
 const STATS: usize = 11;
 /// The slot of the frame's [`MeshletLodError::pixels`](super::MeshletLodError), written by the CPU.
 const STAT_LOD_ERROR: usize = 10;
 const STATS_SIZE: u64 = (STATS * size_of::<u32>()) as u64;
+/// The expansion's counters (`State` in `expand_assemblies.wesl`), read back behind the statistics.
+const ASSEMBLY_COUNTERS: usize = COUNTERS_SIZE as usize / size_of::<u32>();
+const READBACK_SIZE: u64 = STATS_SIZE + COUNTERS_SIZE;
 
 /// How much of each meshlet culling queue the busiest view of a frame needed, against its capacity.
 ///
@@ -63,6 +70,18 @@ pub struct MeshletCapacity {
     pub refused_writes: u32,
     /// [`MeshletLodError::pixels`](super::MeshletLodError) of the frame the numbers are from.
     pub lod_error_pixels: f32,
+    /// Instances of the parts of assemblies ([`MeshletAssembly3d`](super::MeshletAssembly3d)) the GPU
+    /// wrote.
+    pub gpu_instances: u32,
+    /// How many of them it may write (see
+    /// [`MeshletGpuInstanceBudget`](super::MeshletGpuInstanceBudget)); 0 while the scene has none.
+    pub gpu_instance_slots: u32,
+    /// Assemblies drawn with their near parts.
+    pub assemblies_near: u32,
+    /// Assemblies drawn with their far representation, those demoted included.
+    pub assemblies_far: u32,
+    /// Assemblies that should have been drawn near, but did not fit the budget.
+    pub assemblies_demoted: u32,
     /// Counts up with every frame read back, so a reader can tell new numbers from old ones.
     pub readback: u64,
 }
@@ -70,6 +89,8 @@ pub struct MeshletCapacity {
 impl MeshletCapacity {
     fn from_stats(
         stats: &[u32; STATS],
+        assemblies: [u32; ASSEMBLY_COUNTERS],
+        gpu_instance_slots: u32,
         cluster_slots: u32,
         instance_candidate_slots: u32,
         masked_slots: u32,
@@ -86,6 +107,11 @@ impl MeshletCapacity {
             raster_clusters: stats[6],
             refused_writes: stats[0],
             lod_error_pixels: f32::from_bits(stats[STAT_LOD_ERROR]),
+            gpu_instances: assemblies[0],
+            gpu_instance_slots,
+            assemblies_near: assemblies[1],
+            assemblies_far: assemblies[2],
+            assemblies_demoted: assemblies[3],
             readback: 0,
         }
     }
@@ -172,7 +198,7 @@ impl CapacityStats {
             }),
             readback: render_device.create_buffer(&BufferDescriptor {
                 label: Some("meshlet_capacity_stats_readback"),
-                size: STATS_SIZE,
+                size: READBACK_SIZE,
                 usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -188,23 +214,33 @@ pub(crate) fn prepare_meshlet_capacity_stats(
     report: Res<MeshletCapacityReport>,
     render_queue: Res<RenderQueue>,
     lod_error: Res<MeshletLodError>,
+    assembly_manager: Res<AssemblyManager>,
 ) {
     let cluster_slots = resource_manager.cull_queue_rightmost_slot() + 1;
     let instance_candidate_slots = resource_manager.second_pass_candidate_slots();
     let masked_slots = resource_manager.masked_staging_slots();
     let capacity = &mut resource_manager.capacity;
     if capacity.state.load(Ordering::Acquire) == MAPPED {
-        let stats: Option<[u32; STATS]> = capacity
+        let stats: Option<([u32; STATS], [u32; ASSEMBLY_COUNTERS])> = capacity
             .readback
             .slice(..)
             .get_mapped_range()
             .ok()
-            .map(|view| bytemuck::pod_read_unaligned(&view[..STATS_SIZE as usize]));
+            .map(|view| {
+                (
+                    bytemuck::pod_read_unaligned(&view[..STATS_SIZE as usize]),
+                    bytemuck::pod_read_unaligned(
+                        &view[STATS_SIZE as usize..READBACK_SIZE as usize],
+                    ),
+                )
+            });
         capacity.readback.unmap();
         capacity.state.store(IDLE, Ordering::Release);
-        if let Some(stats) = stats {
+        if let Some((stats, assemblies)) = stats {
             report.set(MeshletCapacity::from_stats(
                 &stats,
+                assemblies,
+                assembly_manager.instance_limit(),
                 cluster_slots,
                 instance_candidate_slots,
                 masked_slots,
@@ -219,6 +255,7 @@ pub(crate) fn prepare_meshlet_capacity_stats(
 /// After this frame's passes: copies the statistics to the readback buffer, unless it is still busy.
 pub(crate) fn copy_meshlet_capacity_stats(
     resource_manager: Option<Res<ResourceManager>>,
+    assembly_manager: Res<AssemblyManager>,
     render_device: Res<RenderDevice>,
     mut pending: ResMut<PendingCommandBuffers>,
 ) {
@@ -237,6 +274,16 @@ pub(crate) fn copy_meshlet_capacity_stats(
         label: Some("meshlet_capacity_stats_copy"),
     });
     encoder.copy_buffer_to_buffer(&capacity.stats, 0, &capacity.readback, 0, STATS_SIZE);
+    match assembly_manager.counters() {
+        Some(counters) => encoder.copy_buffer_to_buffer(
+            counters,
+            0,
+            &capacity.readback,
+            STATS_SIZE,
+            COUNTERS_SIZE,
+        ),
+        None => encoder.clear_buffer(&capacity.readback, STATS_SIZE, Some(COUNTERS_SIZE)),
+    }
     pending.push_encoder(encoder, "meshlet_capacity_stats_copy");
 }
 
@@ -273,27 +320,41 @@ mod tests {
     #[test]
     fn both_ends_of_a_queue_add_up() {
         let stats = [0, 10, 300, 200, 700, 400, 110, 0, 0, 0, 0];
-        let numbers = MeshletCapacity::from_stats(&stats, 1024, 64, 0);
+        let numbers = MeshletCapacity::from_stats(&stats, [0; 4], 0, 1024, 64, 0);
         assert_eq!(numbers.bvh_nodes, 500);
         assert_eq!(numbers.cluster_candidates, 1100);
         assert_eq!(numbers.raster_clusters, 110, "one count over both ends");
         assert!(numbers.exceeded(), "the cluster cull queue's ends met");
-        let fine = MeshletCapacity::from_stats(&[0, 10, 1, 1, 1, 1, 1, 1, 0, 0, 0], 1024, 64, 0);
+        let fine = MeshletCapacity::from_stats(
+            &[0, 10, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+            [0; 4],
+            0,
+            1024,
+            64,
+            0,
+        );
         assert!(!fine.exceeded());
-        let refused = MeshletCapacity::from_stats(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1024, 64, 0);
+        let refused =
+            MeshletCapacity::from_stats(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0; 4], 0, 1024, 64, 0);
         assert!(refused.exceeded());
     }
 
     #[test]
     fn masked_clusters_count_against_their_own_queue() {
         let stats = [0, 0, 1, 1, 1, 1, 1, 1, 300, 0, 0];
-        let fits = MeshletCapacity::from_stats(&stats, 1024, 64, 512);
+        let fits = MeshletCapacity::from_stats(&stats, [0; 4], 0, 1024, 64, 512);
         assert_eq!(fits.masked_clusters, 300);
         assert!(!fits.exceeded());
-        let over = MeshletCapacity::from_stats(&stats, 1024, 64, 256);
+        let over = MeshletCapacity::from_stats(&stats, [0; 4], 0, 1024, 64, 256);
         assert!(over.exceeded(), "more masked clusters than staging slots");
-        let software =
-            MeshletCapacity::from_stats(&[0, 0, 1, 1, 1, 1, 1, 1, 300, 5000, 0], 1024, 64, 512);
+        let software = MeshletCapacity::from_stats(
+            &[0, 0, 1, 1, 1, 1, 1, 1, 300, 5000, 0],
+            [0; 4],
+            0,
+            1024,
+            64,
+            512,
+        );
         assert_eq!(software.masked_software_clusters, 5000);
         assert!(!software.exceeded(), "a frame's sum, not a queue");
     }
@@ -302,8 +363,29 @@ mod tests {
     fn the_threshold_of_the_frame_comes_back_with_its_numbers() {
         let mut stats = [0; STATS];
         stats[STAT_LOD_ERROR] = 2.5_f32.to_bits();
-        let numbers = MeshletCapacity::from_stats(&stats, 1024, 64, 0);
+        let numbers = MeshletCapacity::from_stats(&stats, [0; 4], 0, 1024, 64, 0);
         assert_eq!(numbers.lod_error_pixels, 2.5);
+    }
+
+    #[test]
+    fn the_assembly_counters_are_published() {
+        let numbers = MeshletCapacity::from_stats(&[0; STATS], [340, 3, 20, 5], 512, 1024, 64, 0);
+        assert_eq!(
+            (numbers.gpu_instances, numbers.gpu_instance_slots),
+            (340, 512)
+        );
+        assert_eq!(
+            (
+                numbers.assemblies_near,
+                numbers.assemblies_far,
+                numbers.assemblies_demoted
+            ),
+            (3, 20, 5)
+        );
+        assert!(
+            !numbers.exceeded(),
+            "demoted assemblies are drawn, only coarser"
+        );
     }
 
     #[test]

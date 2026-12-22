@@ -39,6 +39,19 @@ struct MeshletAabb {
     half_extent: vec3<f32>,
 }
 
+/// `MeshletInstanceAabb::visibility_slot` of an instance no view draws itself: assemblies, their
+/// templates, and the unused end of the GPU range (`gpu_instances.rs`).
+const INSTANCE_NOT_DRAWN = 0xffffffffu;
+
+/// An instance's model-space AABB.
+struct MeshletInstanceAabb {
+    center: vec3<f32>,
+    /// Whose bit of the view's instance visibility decides whether the instance is drawn: its own
+    /// slot, for the parts of an assembly the assembly's, or `INSTANCE_NOT_DRAWN`.
+    visibility_slot: u32,
+    half_extent: vec3<f32>,
+}
+
 struct MeshletAabbErrorOffset {
     center_and_error: vec4<f32>,
     half_extent_and_child_offset: vec4<f32>,
@@ -161,7 +174,13 @@ const MESHLET_MATERIAL_TILE_SIZE = 64u;
 const MESHLET_MATERIAL_TILES_ALL = 0xffffffffu;
 
 @if(MESHLET_INSTANCE_CULLING_PASS)
-struct Constants { scene_instance_count: u32, dispatch_width: u32 }
+struct Constants {
+    /// Slots to cull from `first_instance` on.
+    scene_instance_count: u32,
+    dispatch_width: u32,
+    /// 0 for the entities' slots, the start of the GPU range for the assemblies' parts.
+    first_instance: u32,
+}
 @if(MESHLET_INSTANCE_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -172,8 +191,8 @@ var<immediate> constants: Constants;
 
 // Per entity instance data
 @group(0) @binding(3) var<storage, read> meshlet_instance_uniforms: array<Mesh>;
-@group(0) @binding(4) var<storage, read> meshlet_view_instance_visibility: array<u32>; // 1 bit per entity instance, packed as a bitmask
-@group(0) @binding(5) var<storage, read> meshlet_instance_aabbs: array<MeshletAabb>;
+@group(0) @binding(4) var<storage, read> meshlet_view_instance_visibility: array<u32>; // 1 bit per entity instance, packed as a bitmask (see MeshletInstanceAabb)
+@group(0) @binding(5) var<storage, read> meshlet_instance_aabbs: array<MeshletInstanceAabb>;
 @group(0) @binding(6) var<storage, read> meshlet_instance_bvh_root_nodes: array<u32>;
 
 // BVH cull queue data: slot 0 (level 0) of the per-level count and dispatch arrays

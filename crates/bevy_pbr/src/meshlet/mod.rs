@@ -1,6 +1,7 @@
 //! Render high-poly 3d meshes using an efficient GPU-driven method. See [`MeshletPlugin`] and [`MeshletMesh`] for details.
 
 mod assembly;
+mod assembly_manager;
 mod asset;
 mod capacity;
 #[cfg(feature = "meshlet_processor")]
@@ -48,6 +49,12 @@ pub use self::gpu_instances::MeshletGpuInstanceBudget;
 pub use self::lod_error::MeshletLodError;
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
+    assembly_manager::{
+        expand_meshlet_assemblies, extract_meshlet_assemblies,
+        prepare_meshlet_assembly_bind_groups, update_meshlet_assemblies, AssemblyManager,
+        MeshletAssemblyBounds,
+    },
+    gpu_instances::extract_meshlet_gpu_instance_budget,
     instance_manager::extract_meshlet_mesh_entities,
     lod_error::extract_meshlet_lod_error,
     material_pipeline_prepare::{
@@ -178,6 +185,7 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "virtual_shadow_bins.wesl");
         embedded_asset!(app, "virtual_shadow_raster.wesl");
         embedded_asset!(app, "cull_instances.wesl");
+        embedded_asset!(app, "expand_assemblies.wesl");
         embedded_asset!(app, "cull_bvh.wesl");
         embedded_asset!(app, "cull_clusters.wesl");
         embedded_asset!(app, "visibility_buffer_software_raster.wesl");
@@ -190,15 +198,20 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "material_tiles.wesl");
 
         let capacity_report = MeshletCapacityReport::default();
+        let assembly_bounds = MeshletAssemblyBounds::default();
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
             .insert_resource(capacity_report.clone())
+            .insert_resource(assembly_bounds.clone())
             .init_resource::<MeshletLodError>()
             .init_resource::<MeshletGpuInstanceBudget>()
             .add_plugins(ExtractComponentPlugin::<NoMeshletRendering>::default())
             .add_systems(
                 bevy_app::PostUpdate,
-                shadow_changes::collect_meshlet_shadow_caster_changes
+                (
+                    shadow_changes::collect_meshlet_shadow_caster_changes,
+                    shadow_changes::collect_meshlet_assembly_shadow_changes,
+                )
                     .run_if(
                         bevy_ecs::schedule::common_conditions::any_with_component::<
                             bevy_light::StaggeredCascades,
@@ -224,12 +237,18 @@ impl Plugin for MeshletPlugin {
 
         render_app
             .insert_resource(InstanceManager::new())
+            .insert_resource(AssemblyManager::new())
+            .insert_resource(assembly_bounds)
+            .init_resource::<MeshletGpuInstanceBudget>()
             .init_resource::<MeshletRasterBins>()
             .init_resource::<MeshletLodError>()
             .insert_resource(capacity_report)
             .add_systems(
                 RenderGraph,
                 (
+                    expand_meshlet_assemblies
+                        .after(RenderGraphSystems::Begin)
+                        .before(RenderGraphSystems::Render),
                     capacity::copy_meshlet_capacity_stats
                         .after(RenderGraphSystems::Render)
                         .before(RenderGraphSystems::Submit),
@@ -254,7 +273,11 @@ impl Plugin for MeshletPlugin {
             )
             .add_systems(
                 ExtractSchedule,
-                (extract_meshlet_mesh_entities, extract_meshlet_lod_error),
+                (
+                    (extract_meshlet_mesh_entities, extract_meshlet_assemblies).chain(),
+                    extract_meshlet_lod_error,
+                    extract_meshlet_gpu_instance_budget,
+                ),
             )
             .add_systems(
                 Render,
@@ -268,6 +291,10 @@ impl Plugin for MeshletPlugin {
                         .in_set(RenderSystems::PrepareResources)
                         .run_if(resource_exists::<ResourceManager>),
                     prepare_meshlet_view_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    prepare_meshlet_assembly_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    update_meshlet_assemblies
+                        .in_set(RenderSystems::QueueMeshes)
+                        .after(queue_material_meshlet_meshes),
                     virtual_shadow::prepare_meshlet_virtual_shadow_resources
                         .in_set(RenderSystems::PrepareBindGroups),
                     virtual_shadow::collect_meshlet_virtual_shadow_changes
