@@ -17,6 +17,8 @@ pub struct PersistentGpuBuffer<T: PersistentGpuBufferable> {
     buffer: Buffer,
     /// Tracks free slices of the buffer.
     allocation_planner: RangeAllocator<BufferAddress>,
+    /// The largest size the whole buffer can still be bound at.
+    max_binding_size: BufferAddress,
     /// Queue of pending writes, and associated metadata.
     write_queue: Vec<(T, T::Metadata, Range<BufferAddress>)>,
 }
@@ -33,6 +35,7 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
                 mapped_at_creation: false,
             }),
             allocation_planner: RangeAllocator::new(0..0),
+            max_binding_size: render_device.limits().max_storage_buffer_binding_size,
             write_queue: Vec::new(),
         }
     }
@@ -41,18 +44,11 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     pub fn queue_write(&mut self, data: T, metadata: T::Metadata) -> Range<BufferAddress> {
         let data_size = data.size_in_bytes() as u64;
         debug_assert!(data_size.is_multiple_of(COPY_BUFFER_ALIGNMENT));
-        if let Ok(buffer_slice) = self.allocation_planner.allocate_range(data_size) {
-            self.write_queue
-                .push((data, metadata, buffer_slice.clone()));
-            return buffer_slice;
-        }
-
-        let buffer_size = self.allocation_planner.initial_range();
-        let double_buffer_size = (buffer_size.end - buffer_size.start) * 2;
-        let new_size = double_buffer_size.max(data_size);
-        self.allocation_planner.grow_to(buffer_size.end + new_size);
-
-        let buffer_slice = self.allocation_planner.allocate_range(data_size).unwrap();
+        let buffer_slice = allocate_or_grow(
+            &mut self.allocation_planner,
+            data_size,
+            self.max_binding_size,
+        );
         self.write_queue
             .push((data, metadata, buffer_slice.clone()));
         buffer_slice
@@ -110,6 +106,21 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     }
 }
 
+/// Finds room for `data_size` bytes, growing the planned buffer when there is none: to twice its size, so
+/// that few growths copy it, but not past what can be bound while the data still fits below that.
+fn allocate_or_grow(
+    planner: &mut RangeAllocator<BufferAddress>,
+    data_size: BufferAddress,
+    max_binding_size: BufferAddress,
+) -> Range<BufferAddress> {
+    if let Ok(slice) = planner.allocate_range(data_size) {
+        return slice;
+    }
+    let size = planner.initial_range().end;
+    planner.grow_to((size * 2).min(max_binding_size).max(size + data_size));
+    planner.allocate_range(data_size).unwrap()
+}
+
 /// A trait representing data that can be written to a [`PersistentGpuBuffer`].
 pub trait PersistentGpuBufferable {
     /// Additional metadata associated with each item, made available during `write_bytes_le`.
@@ -130,4 +141,67 @@ pub trait PersistentGpuBufferable {
         buffer_slice: WriteOnly<[u8]>,
         buffer_offset: BufferAddress,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allocate_or_grow;
+    use range_alloc::RangeAllocator;
+
+    /// The binding limit of NVIDIA and AMD on Vulkan.
+    const LIMIT: u64 = 2147483644;
+    const MIB: u64 = 1 << 20;
+
+    /// The planned size after `sizes` were allocated one after the other.
+    fn planned(sizes: impl IntoIterator<Item = u64>) -> u64 {
+        let mut planner = RangeAllocator::new(0..0);
+        let mut end = 0;
+        for size in sizes {
+            let slice = allocate_or_grow(&mut planner, size, LIMIT);
+            assert_eq!(slice, end..end + size, "without gaps");
+            end = slice.end;
+        }
+        planner.initial_range().end
+    }
+
+    #[test]
+    fn the_buffer_never_grows_past_twice_its_data() {
+        // Whatever the first size, and so whatever the order the meshes load in.
+        for first in 1..40 {
+            let data = first * MIB + 60 * 12 * MIB;
+            let planned = planned([first * MIB].into_iter().chain([12 * MIB; 60]));
+            assert!(
+                planned <= 2 * data,
+                "first {first} MiB: {planned} bytes for {data}"
+            );
+        }
+        assert_eq!(planned([4, 4000, 8]), 8008, "a large item fits exactly");
+    }
+
+    #[test]
+    fn the_buffer_stays_bindable_while_its_data_fits() {
+        // 1.5 GiB in 128 meshes: doubling alone would end at 3 GiB for some first sizes.
+        for first in 1..40 {
+            let planned = planned([first * MIB].into_iter().chain([12 * MIB; 128]));
+            assert!(planned <= LIMIT, "first {first} MiB: {planned} bytes");
+        }
+        assert_eq!(
+            planned([LIMIT - 8, 4, 4]),
+            LIMIT,
+            "up to the last byte of the limit"
+        );
+        // Past the limit it grows by what is needed; binding it is then the device's error.
+        assert_eq!(planned([LIMIT - 8, 12]), LIMIT + 4);
+    }
+
+    #[test]
+    fn a_freed_slice_is_used_again_before_the_buffer_grows() {
+        let mut planner = RangeAllocator::new(0..0);
+        let first = allocate_or_grow(&mut planner, 64, LIMIT);
+        allocate_or_grow(&mut planner, 64, LIMIT);
+        let size = planner.initial_range().end;
+        planner.free_range(first.clone());
+        assert_eq!(allocate_or_grow(&mut planner, 64, LIMIT), first);
+        assert_eq!(planner.initial_range().end, size);
+    }
 }
