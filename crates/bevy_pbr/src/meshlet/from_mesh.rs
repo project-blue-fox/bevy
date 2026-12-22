@@ -1576,8 +1576,10 @@ fn build_and_compress_per_meshlet_vertex_data(
         // Compress normal
         vertex_normals.push(pack2x16snorm(octahedral_encode(normal)));
 
-        // Quantize position to a fixed-point IVec3
-        let quantized_position = (position * quantization_factor + 0.5).as_ivec3();
+        // Quantize position to a fixed-point IVec3, to the nearest step on either side of zero.
+        // `as_ivec3` alone cuts towards zero, which moved negative positions by up to a whole step:
+        // two meshes with a shared edge on different sides of their origins parted there.
+        let quantized_position = (position * quantization_factor + 0.5).floor().as_ivec3();
         quantized_positions[i] = quantized_position;
 
         // Compute per X/Y/Z-channel quantized position min/max for this meshlet
@@ -3145,6 +3147,72 @@ mod tests {
             let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
             assert!(meshlets.meshlets.len() > level_0, "it simplifies");
         }
+    }
+
+    /// A flat square around the origin whose sides are `2 * half` long.
+    fn square(half: f32) -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [-half, -half, -half],
+                [half, -half, -half],
+                [-half, half, half],
+                [half, half, half],
+            ],
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 4])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 4])
+        .with_inserted_indices(Indices::U32(vec![0, 2, 1, 1, 2, 3]))
+    }
+
+    /// The distinct x coordinates a meshlet mesh draws at its finest level.
+    fn drawn_x(mesh: &Mesh) -> Vec<f32> {
+        let meshlets = build_solid(mesh, &[]);
+        let mut x: Vec<f32> = attribute3(&meshlets.coarse_mesh(0.0).0, Mesh::ATTRIBUTE_POSITION)
+            .into_iter()
+            .map(|p| p.x)
+            .collect();
+        x.sort_by(f32::total_cmp);
+        x.dedup();
+        x
+    }
+
+    #[test]
+    fn positions_snap_to_the_nearest_grid_step_on_both_sides_of_zero() {
+        let step = 1.0 / 1600.0;
+        // 400 whole steps: on the grid already, so it must not move.
+        assert_eq!(drawn_x(&square(0.25)), [-0.25, 0.25]);
+        // 400.4 steps go back to 400, 400.6 steps on to 401, for either sign.
+        assert_eq!(
+            drawn_x(&square(400.4 * step)),
+            [-400.0 / 1600.0, 400.0 / 1600.0]
+        );
+        assert_eq!(
+            drawn_x(&square(400.6 * step)),
+            [-401.0 / 1600.0, 401.0 / 1600.0]
+        );
+    }
+
+    #[test]
+    fn neighbours_meet_where_their_shared_edge_is_on_both_sides_of_zero() {
+        // The right side of one square is the left side of the next: at +0.25 in the first mesh and at
+        // -0.25 in the second, which is placed half a unit further.
+        let (left, right) = (drawn_x(&square(0.25)), drawn_x(&square(0.25)));
+        assert_eq!(left[1], right[0] + 0.5, "the shared edge parted");
+    }
+
+    #[test]
+    fn neighbours_meet_where_their_shared_edge_falls_between_two_steps() {
+        // 33/128 is exactly 412.5 steps. The second square is placed 825 whole steps further, so both halves
+        // must go the same way: rounding away from zero (`round`) would not.
+        let edges = drawn_x(&square(33.0 / 128.0));
+        let steps = [edges[0], edges[1]].map(|x| (x * 1600.0).round());
+        assert_eq!(steps, [-412.0, 413.0]);
+        assert_eq!(steps[1], steps[0] + 825.0, "the shared edge parted");
     }
 
     #[test]
