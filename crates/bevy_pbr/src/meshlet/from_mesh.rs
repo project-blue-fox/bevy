@@ -42,6 +42,11 @@ const CENTIMETERS_PER_METER: f32 = 100.0;
 /// [`MeshletBuildOptions::preserve_card_area`].
 const MAX_CARD_GROWTH: f32 = 2.0;
 
+/// A level of cards that covers less than this share of the area it replaces is not built. A masked
+/// sheet too large for one group cannot grow and loses a little area as its bumps flatten: that is
+/// no reason to stop.
+const MIN_CARD_AREA: f32 = 0.95;
+
 /// Options of [`MeshletMesh::from_mesh_with_options`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MeshletBuildOptions {
@@ -50,11 +55,17 @@ pub struct MeshletBuildOptions {
     /// with distance. With this option, after each group is simplified the connected pieces that
     /// survive (and touch no locked vertex) grow about their centres so the group's summed triangle
     /// area stays what it was, at most [`MAX_CARD_GROWTH`] per level. The growth is added to the
-    /// group's error, so the coarser level is chosen only where the growth is small on screen.
+    /// group's error, so the coarser level is chosen only where the growth is small on screen. A
+    /// group whose area cannot be kept gets no coarser level.
     ///
     /// Cards share no vertex, so clusters and groups are formed by where the cards are, not by what
     /// they share (which would put cards from all over a crown into one cluster). This also makes
-    /// the build deterministic.
+    /// the build deterministic. A card that is cut between two groups could not simplify, so cards
+    /// that fit into a group are never cut between groups.
+    ///
+    /// The coarser levels use one vertex per position and UV, with the mean normal of the vertices
+    /// it replaces, as cards with a normal per triangle would not simplify. The finest level keeps
+    /// the normals of the mesh.
     pub preserve_card_area: bool,
 }
 
@@ -140,7 +151,6 @@ impl MeshletMesh {
         // vertices, the finer levels keep the old ones.
         let mut vertex_buffer = mesh.create_packed_vertex_buffer_data();
         let vertex_stride = mesh.get_vertex_size() as usize;
-        let vertex_count = vertex_buffer.len() / vertex_stride;
 
         // Generate a position-only vertex buffer for determining triangle/meshlet connectivity
         let mut position_only_vertex_remap = generate_position_remap(
@@ -156,10 +166,22 @@ impl MeshletMesh {
             options.preserve_card_area,
         );
 
-        let mut vertex_locks = vec![false; vertex_count];
+        // The coarser levels of cards draw welded vertices
+        let welded = if options.preserve_card_area {
+            weld_card_vertices(
+                &indices,
+                &mut vertex_buffer,
+                vertex_stride,
+                &mut position_only_vertex_remap,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let mut vertex_locks = vec![false; position_only_vertex_remap.len()];
 
         // The caller's locks, by position: a vertex shares the lock of every vertex at its position
-        let mut position_user_locks = vec![false; vertex_count];
+        let mut position_user_locks = vec![false; position_only_vertex_remap.len()];
         for (vertex_id, _) in locked_vertices
             .iter()
             .enumerate()
@@ -190,6 +212,8 @@ impl MeshletMesh {
             // grouping meshlets with a high number of shared vertices (cards: near ones)
             let groups = group_meshlets(
                 &simplification_queue,
+                &meshlets,
+                &position_only_vertex_remap,
                 &cull_data,
                 connected_meshlets_per_meshlet.as_deref(),
             );
@@ -219,8 +243,7 @@ impl MeshletMesh {
 
                 // Simplify the group to ~50% triangle count
                 let Some((simplified_group_indices, mut group_error)) = simplify_meshlet_group(
-                    &group,
-                    &meshlets,
+                    &group_indices(&group, &meshlets, &welded),
                     &vertices,
                     vertex_normals,
                     vertex_stride,
@@ -263,14 +286,20 @@ impl MeshletMesh {
                             continue;
                         }
                     };
-                    let original = group_indices(&group, &meshlets);
-                    if let Some(growth) = grow_cards(
+                    let original = group_indices(&group, &meshlets, &welded);
+                    let Some(growth) = grow_cards(
                         &original,
                         &indices,
                         &vertex_buffer,
                         vertex_stride,
                         &vertex_locks,
-                    ) {
+                    ) else {
+                        // The group stays the coarsest one
+                        group.parent_error = f32::MAX;
+                        grown.push(Err(group));
+                        continue;
+                    };
+                    if !growth.vertices.is_empty() {
                         let first_new = (vertex_buffer.len() / vertex_stride) as u32;
                         let mut new_ids = HashMap::<u32, u32>::default();
                         let mut new_positions = HashMap::<u32, u32>::default();
@@ -510,14 +539,14 @@ fn connected_partition(indices: &[u32], position_only_vertex_remap: &[u32]) -> (
     (meshlet_per_triangle, partition_count)
 }
 
-/// [`connected_partition`] for cards: triangles that are near go together, and a card (a connected
-/// piece of at most [`MAX_WHOLE_PIECE`] triangles) stays whole.
-fn card_partition(
-    indices: &[u32],
-    position_only_vertex_remap: &[u32],
-    position: impl Fn(&u32) -> Vec3,
-) -> (Vec<i32>, usize) {
-    // Triangles of one connected piece share a root.
+/// The connected pieces of `items` things with vertices, each a list of things; `vertices_of` calls
+/// back with the vertices of a thing. In the order of their first things.
+fn connected_pieces(
+    items: usize,
+    vertex_count: usize,
+    vertices_of: impl Fn(usize, &mut dyn FnMut(u32)),
+) -> Vec<Vec<usize>> {
+    // Vertices of one piece share a root.
     fn find(parent: &mut [u32], mut v: u32) -> u32 {
         while parent[v as usize] != v {
             parent[v as usize] = parent[parent[v as usize] as usize];
@@ -525,57 +554,119 @@ fn card_partition(
         }
         v
     }
-    let mut parent: Vec<u32> = (0..position_only_vertex_remap.len() as u32).collect();
-    let remapped = |i: u32| position_only_vertex_remap[i as usize];
-    for t in indices.as_chunks::<3>().0 {
-        let root = find(&mut parent, remapped(t[0]));
-        for &other in &t[1..] {
-            let other = find(&mut parent, remapped(other));
+    let mut parent: Vec<u32> = (0..vertex_count as u32).collect();
+    let mut first_vertex = vec![0; items];
+    for (item, first_vertex) in first_vertex.iter_mut().enumerate() {
+        let mut root = None;
+        vertices_of(item, &mut |vertex| {
+            let other = find(&mut parent, vertex);
+            let root = *root.get_or_insert(other);
             parent[other as usize] = root;
-        }
+            *first_vertex = root;
+        });
     }
     let mut piece_of_root = HashMap::<u32, usize>::default();
     let mut pieces: Vec<Vec<usize>> = Vec::new();
-    for (triangle, t) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let root = find(&mut parent, remapped(t[0]));
+    for (item, &vertex) in first_vertex.iter().enumerate() {
+        let root = find(&mut parent, vertex);
         let piece = *piece_of_root.entry(root).or_insert_with(|| {
             pieces.push(Vec::new());
             pieces.len() - 1
         });
-        pieces[piece].push(triangle);
+        pieces[piece].push(item);
     }
+    pieces
+}
 
-    // The pieces to place: whole ones, and the triangles of the large ones.
-    let centre = |triangle: usize| {
-        indices[triangle * 3..][..3]
-            .iter()
-            .map(&position)
-            .sum::<Vec3>()
-            / 3.0
-    };
-    let mut triangles_of: Vec<Vec<usize>> = Vec::new();
-    for piece in pieces {
-        if piece.len() <= MAX_WHOLE_PIECE {
-            triangles_of.push(piece);
-        } else {
-            triangles_of.extend(piece.into_iter().map(|triangle| vec![triangle]));
-        }
-    }
-    let items: Vec<(Vec3, usize)> = triangles_of
-        .iter()
-        .map(|t| {
-            let sum: Vec3 = t.iter().map(|&triangle| centre(triangle)).sum();
-            (sum / t.len() as f32, t.len())
-        })
-        .collect();
-
-    let parts = spatial_partition(&items, TRIANGLES_PER_MESHLET);
-    let mut meshlet_per_triangle = vec![0; indices.len() / 3];
-    for (meshlet, part) in parts.iter().enumerate() {
-        for &item in part {
-            for &triangle in &triangles_of[item] {
-                meshlet_per_triangle[triangle] = meshlet as i32;
+/// [`connected_partition`] for cards: triangles that are near go together, and cards (connected
+/// pieces) are kept together.
+///
+/// A group can only simplify (and grow) a card it holds as a whole: where a card is cut between two
+/// groups its vertices are locked. So the mesh is first cut into bundles of whole cards that fit into
+/// a group, as small as they can be while they still fill their meshlets; [`card_group_ids`] never
+/// cuts a bundle. Inside a bundle, a card larger than [`MAX_WHOLE_PIECE`] may go to several meshlets.
+fn card_partition(
+    indices: &[u32],
+    position_only_vertex_remap: &[u32],
+    position: impl Fn(&u32) -> Vec3,
+) -> (Vec<i32>, usize) {
+    let triangles = indices.as_chunks::<3>().0;
+    let pieces = connected_pieces(
+        triangles.len(),
+        position_only_vertex_remap.len(),
+        |triangle, visit| {
+            for &vertex in &triangles[triangle] {
+                visit(position_only_vertex_remap[vertex as usize]);
             }
+        },
+    );
+    let centre = |triangle: usize| triangles[triangle].iter().map(&position).sum::<Vec3>() / 3.0;
+    let item = |piece: &Vec<usize>| {
+        let sum: Vec3 = piece.iter().map(|&triangle| centre(triangle)).sum();
+        (sum / piece.len() as f32, piece.len())
+    };
+
+    // A piece no group can hold is a bundle of its own.
+    const LARGEST: usize = TRIANGLES_PER_MESHLET * TARGET_MESHLETS_PER_GROUP;
+    let (cards, too_large): (Vec<_>, Vec<_>) =
+        pieces.into_iter().partition(|piece| piece.len() <= LARGEST);
+    // The meshlets of a bundle, each a list of triangles.
+    let cut_bundle = |bundle: &[&Vec<usize>]| -> Vec<Vec<usize>> {
+        if bundle.iter().map(|card| card.len()).sum::<usize>() <= TRIANGLES_PER_MESHLET {
+            return vec![bundle
+                .iter()
+                .flat_map(|card| card.iter().copied())
+                .collect()];
+        }
+        // The pieces to place: whole cards, and the triangles of the large ones.
+        let mut pieces: Vec<Vec<usize>> = Vec::new();
+        for card in bundle {
+            if card.len() <= MAX_WHOLE_PIECE {
+                pieces.push(card.to_vec());
+            } else {
+                pieces.extend(card.iter().map(|&triangle| vec![triangle]));
+            }
+        }
+        let items: Vec<(Vec3, usize)> = pieces.iter().map(item).collect();
+        spatial_partition(&items, TRIANGLES_PER_MESHLET)
+            .iter()
+            .map(|part| {
+                part.iter()
+                    .flat_map(|&i| pieces[i].iter().copied())
+                    .collect()
+            })
+            .collect()
+    };
+
+    let items: Vec<(Vec3, usize)> = cards.iter().map(item).collect();
+    let largest = items.iter().map(|item| item.1).max().unwrap_or(1);
+    let total: usize = items.iter().map(|item| item.1).sum();
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut capacity = TRIANGLES_PER_MESHLET;
+    while !cards.is_empty() && capacity <= LARGEST {
+        if capacity >= largest {
+            let cut: Vec<Vec<usize>> = spatial_partition(&items, capacity)
+                .iter()
+                .flat_map(|bundle| {
+                    cut_bundle(&bundle.iter().map(|&card| &cards[card]).collect::<Vec<_>>())
+                })
+                .collect();
+            if parts.is_empty() || cut.len() < parts.len() {
+                parts = cut;
+            }
+            // Full to nine tenths is good enough, and small cards fill a meshlet as well as they can.
+            if largest <= MAX_WHOLE_PIECE || parts.len() * TRIANGLES_PER_MESHLET * 9 <= total * 10 {
+                break;
+            }
+        }
+        capacity *= 2;
+    }
+    parts.extend(too_large.iter().flat_map(|piece| cut_bundle(&[piece])));
+
+    let mut meshlet_per_triangle = vec![0; triangles.len()];
+    for (meshlet, part) in parts.iter().enumerate() {
+        for &triangle in part {
+            meshlet_per_triangle[triangle] = meshlet as i32;
         }
     }
     (meshlet_per_triangle, parts.len())
@@ -787,23 +878,57 @@ fn connected_group_ids(
     (group_per_meshlet, partition_count)
 }
 
-/// [`connected_group_ids`] for cards: meshlets that are near go together.
+/// [`connected_group_ids`] for cards: meshlets that are near go together, and meshlets that share a
+/// card stay together (unless they are too many for a group), as a cut card cannot simplify.
 fn card_group_ids(
     simplification_queue: &[u32],
+    meshlets: &Meshlets,
+    position_only_vertex_remap: &[u32],
     meshlet_cull_data: &[TempMeshletCullData],
 ) -> (Vec<i32>, usize) {
-    let items: Vec<(Vec3, usize)> = simplification_queue
+    // Bundles that hold more than half a group should still find a partner.
+    const LARGEST: usize = TARGET_MESHLETS_PER_GROUP + TARGET_MESHLETS_PER_GROUP / 4;
+    let bundles: Vec<Vec<usize>> = connected_pieces(
+        simplification_queue.len(),
+        position_only_vertex_remap.len(),
+        |i, visit| {
+            let meshlet = meshlets.get(simplification_queue[i] as usize);
+            for &vertex in meshlet.vertices {
+                visit(position_only_vertex_remap[vertex as usize]);
+            }
+        },
+    )
+    .into_iter()
+    .flat_map(|bundle| {
+        if bundle.len() <= LARGEST {
+            vec![bundle]
+        } else {
+            bundle.into_iter().map(|i| vec![i]).collect()
+        }
+    })
+    .collect();
+    let items: Vec<(Vec3, usize)> = bundles
         .iter()
-        .map(|&id| {
-            let aabb = meshlet_cull_data[id as usize].aabb;
-            (Vec3::from((aabb.min + aabb.max) * 0.5), 1)
+        .map(|bundle| {
+            let sum: Vec3A = bundle
+                .iter()
+                .map(|&i| {
+                    let aabb = meshlet_cull_data[simplification_queue[i] as usize].aabb;
+                    (aabb.min + aabb.max) * 0.5
+                })
+                .sum();
+            (Vec3::from(sum / bundle.len() as f32), bundle.len())
         })
         .collect();
-    let parts = spatial_partition(&items, TARGET_MESHLETS_PER_GROUP);
-    let mut group_per_meshlet = vec![0; items.len()];
+    let largest = bundles.iter().map(Vec::len).max().unwrap_or(1);
+    let capacity = (largest * 2).clamp(TARGET_MESHLETS_PER_GROUP, LARGEST);
+    let parts = spatial_partition(&items, capacity);
+    let mut group_per_meshlet = vec![0; simplification_queue.len()];
     for (group, part) in parts.iter().enumerate() {
-        for &i in part {
-            group_per_meshlet[i] = group as i32;
+        for &bundle in part {
+            for &i in &bundles[bundle] {
+                group_per_meshlet[i] = group as i32;
+            }
         }
     }
     (group_per_meshlet, parts.len())
@@ -811,12 +936,19 @@ fn card_group_ids(
 
 fn group_meshlets(
     simplification_queue: &[u32],
+    meshlets: &Meshlets,
+    position_only_vertex_remap: &[u32],
     meshlet_cull_data: &[TempMeshletCullData],
     connected_meshlets_per_meshlet: Option<&[Vec<(usize, usize)>]>,
 ) -> Vec<TempMeshletGroup> {
     let (group_per_meshlet, partition_count) = match connected_meshlets_per_meshlet {
         Some(connected) => connected_group_ids(simplification_queue, connected),
-        None => card_group_ids(simplification_queue, meshlet_cull_data),
+        None => card_group_ids(
+            simplification_queue,
+            meshlets,
+            position_only_vertex_remap,
+            meshlet_cull_data,
+        ),
     };
 
     let mut groups = vec![TempMeshletGroup::default(); partition_count];
@@ -874,8 +1006,87 @@ fn lock_group_borders(
     }
 }
 
-/// A new index buffer into the mesh vertex data combining all meshlet data in the group.
-fn group_indices(group: &TempMeshletGroup, meshlets: &Meshlets) -> Vec<u32> {
+/// The vertex that stands for each vertex of a card mesh from the first coarser level on: one for all
+/// vertices with the same position and UV whose normals point to the same side, with their mean normal.
+///
+/// Leaves are often faceted: every triangle has its own normals and nearly every position several
+/// vertices. meshopt never moves a position with more than two, so such cards would not simplify at
+/// all. The finest level keeps the vertices it came with. A vertex that stands for several is appended
+/// to `vertex_buffer` (and to `position_only_vertex_remap`).
+fn weld_card_vertices(
+    indices: &[u32],
+    vertex_buffer: &mut Vec<u8>,
+    vertex_stride: usize,
+    position_only_vertex_remap: &mut Vec<u32>,
+) -> Vec<u32> {
+    let vertex_count = position_only_vertex_remap.len();
+    let read = |buffer: &[u8], v: usize| -> [f32; 8] {
+        bytemuck::pod_read_unaligned(&buffer[v * vertex_stride..][..32])
+    };
+    let position = |buffer: &[u8], v: u32| Vec3::from_slice(&read(buffer, v as usize)[0..3]);
+
+    // The larger a triangle, the more its normal counts.
+    let mut weights = vec![0.0f32; vertex_count];
+    for &[a, b, c] in indices.as_chunks::<3>().0 {
+        let origin = position(vertex_buffer, a);
+        let area = (position(vertex_buffer, b) - origin)
+            .cross(position(vertex_buffer, c) - origin)
+            .length();
+        for v in [a, b, c] {
+            weights[v as usize] += area;
+        }
+    }
+
+    struct Weld {
+        uv: [u32; 2],
+        first_normal: Vec3,
+        normal: Vec3,
+        members: SmallVec<[u32; 4]>,
+    }
+    let mut welds_at: Vec<SmallVec<[Weld; 1]>> = Vec::new();
+    welds_at.resize_with(vertex_count, SmallVec::new);
+    for v in 0..vertex_count {
+        let [_, _, _, x, y, z, s, t] = read(vertex_buffer, v);
+        let (normal, uv) = (Vec3::new(x, y, z), [s.to_bits(), t.to_bits()]);
+        let welds = &mut welds_at[position_only_vertex_remap[v] as usize];
+        match welds
+            .iter_mut()
+            .find(|weld| weld.uv == uv && weld.first_normal.dot(normal) > 0.0)
+        {
+            Some(weld) => {
+                weld.normal += normal * weights[v];
+                weld.members.push(v as u32);
+            }
+            None => welds.push(Weld {
+                uv,
+                first_normal: normal,
+                normal: normal * weights[v],
+                members: SmallVec::from_slice(&[v as u32]),
+            }),
+        }
+    }
+
+    let mut welded: Vec<u32> = (0..vertex_count as u32).collect();
+    for (root, welds) in welds_at.iter().enumerate() {
+        for weld in welds.iter().filter(|weld| weld.members.len() > 1) {
+            let id = position_only_vertex_remap.len() as u32;
+            let start = weld.members[0] as usize * vertex_stride;
+            vertex_buffer.extend_from_within(start..start + vertex_stride);
+            let at = id as usize * vertex_stride + 12;
+            let normal = weld.normal.normalize_or(weld.first_normal);
+            vertex_buffer[at..at + 12].copy_from_slice(bytemuck::bytes_of(&normal));
+            position_only_vertex_remap.push(root as u32);
+            for &member in &weld.members {
+                welded[member as usize] = id;
+            }
+        }
+    }
+    welded
+}
+
+/// A new index buffer into the mesh vertex data combining all meshlet data in the group, with the
+/// vertices of the mesh replaced by what they are `welded` to (empty: not welded).
+fn group_indices(group: &TempMeshletGroup, meshlets: &Meshlets, welded: &[u32]) -> Vec<u32> {
     group
         .meshlets
         .iter()
@@ -885,13 +1096,16 @@ fn group_indices(group: &TempMeshletGroup, meshlets: &Meshlets) -> Vec<u32> {
                 .triangles
                 .iter()
                 .map(|&meshlet_index| meshlet.vertices[meshlet_index as usize])
+                .map(|vertex| *welded.get(vertex as usize).unwrap_or(&vertex))
         })
         .collect()
 }
 
 /// What [`grow_cards`] does to a simplified group.
+#[derive(Default)]
 struct CardGrowth {
     /// One new vertex per vertex of a grown piece: the vertex it copies and its new position.
+    /// Empty when no area was lost.
     vertices: Vec<(u32, Vec3)>,
     /// How far the farthest vertex moved, added to the group's error.
     extra_error: f32,
@@ -900,7 +1114,7 @@ struct CardGrowth {
 /// [`MeshletBuildOptions::preserve_card_area`] for one group: the pieces of `simplified` (triangles
 /// connected through shared positions) that hold no locked vertex grow about their area-weighted
 /// centres by one factor, so the summed area of `simplified` matches `original` again (the growth
-/// capped at [`MAX_CARD_GROWTH`]). `None` when nothing was lost or nothing can grow.
+/// capped at [`MAX_CARD_GROWTH`]). `None` when less than [`MIN_CARD_AREA`] of the area can be kept.
 fn grow_cards(
     original: &[u32],
     simplified: &[u32],
@@ -917,7 +1131,7 @@ fn grow_cards(
     let original_area: f32 = original.as_chunks::<3>().0.iter().map(area).sum();
     let simplified_area: f32 = simplified.as_chunks::<3>().0.iter().map(area).sum();
     if simplified_area >= original_area * 0.999 {
-        return None;
+        return Some(CardGrowth::default());
     }
 
     // Pieces by shared positions (quantized to the bit, like meshopt's position remap).
@@ -966,18 +1180,21 @@ fn grow_cards(
             (fixed, free + p.area)
         }
     });
-    if free <= 0.0 || original_area <= fixed {
-        return None;
-    }
-    let scale = ((original_area - fixed) / free).sqrt().min(MAX_CARD_GROWTH);
-    if scale <= 1.0 {
+    let scale = if free > 0.0 {
+        ((original_area - fixed).max(free) / free)
+            .sqrt()
+            .min(MAX_CARD_GROWTH)
+    } else {
+        1.0
+    };
+    if fixed + free * scale * scale < original_area * MIN_CARD_AREA {
         return None;
     }
 
-    let mut growth = CardGrowth {
-        vertices: Vec::new(),
-        extra_error: 0.0,
-    };
+    let mut growth = CardGrowth::default();
+    if scale <= 1.0 {
+        return Some(growth);
+    }
     let mut done = HashMap::<u32, ()>::default();
     for &v in simplified {
         if done.insert(v, ()).is_some() {
@@ -996,19 +1213,16 @@ fn grow_cards(
 }
 
 fn simplify_meshlet_group(
-    group: &TempMeshletGroup,
-    meshlets: &Meshlets,
+    group_indices: &[u32],
     vertices: &VertexDataAdapter<'_>,
     vertex_normals: &[f32],
     vertex_stride: usize,
     vertex_locks: &[bool],
 ) -> Option<(Vec<u32>, f32)> {
-    let group_indices = group_indices(group, meshlets);
-
     // Simplify the group to ~50% triangle count
     let mut error = 0.0;
     let simplified_group_indices = simplify_with_attributes_and_locks(
-        &group_indices,
+        group_indices,
         vertices,
         vertex_normals,
         &[0.5; 3],
@@ -1790,20 +2004,7 @@ mod tests {
     /// at `t` when its own error is at most `t` and its group's parent error above `t`), coarsest
     /// last, with the number of triangles of each cut.
     fn cut_areas(mesh: &MeshletMesh) -> Vec<(f32, f32, usize)> {
-        // Parent error per meshlet, from the BVH leaves.
-        let mut parent = vec![-1.0; mesh.meshlets.len()];
-        for node in mesh.bvh.iter() {
-            for i in 0..8 {
-                let count = node.child_counts[i];
-                if count == 0 || count == u8::MAX {
-                    continue;
-                }
-                let first = node.aabbs[i].child_offset as usize;
-                for p in &mut parent[first..first + count as usize] {
-                    *p = node.aabbs[i].error;
-                }
-            }
-        }
+        let parent = parent_errors(mesh);
         let triangles = triangles_by_meshlet(mesh);
         let own: Vec<f32> = mesh
             .meshlet_cull_data
@@ -2061,24 +2262,263 @@ mod tests {
         );
     }
 
+    fn baked_bytes(m: &MeshletMesh) -> [Vec<u8>; 7] {
+        [
+            bytemuck::cast_slice::<u32, u8>(&m.vertex_positions).to_vec(),
+            bytemuck::cast_slice::<u32, u8>(&m.vertex_normals).to_vec(),
+            bytemuck::cast_slice::<Vec2, u8>(&m.vertex_uvs).to_vec(),
+            m.indices.to_vec(),
+            bytemuck::cast_slice::<BvhNode, u8>(&m.bvh).to_vec(),
+            bytemuck::cast_slice::<Meshlet, u8>(&m.meshlets).to_vec(),
+            bytemuck::cast_slice::<MeshletCullData, u8>(&m.meshlet_cull_data).to_vec(),
+        ]
+    }
+
     #[test]
     fn card_meshes_bake_the_same_every_time() {
         let mesh = card_crown(8000);
-        let bytes = |m: &MeshletMesh| {
-            [
-                bytemuck::cast_slice::<u32, u8>(&m.vertex_positions).to_vec(),
-                bytemuck::cast_slice::<u32, u8>(&m.vertex_normals).to_vec(),
-                bytemuck::cast_slice::<Vec2, u8>(&m.vertex_uvs).to_vec(),
-                m.indices.to_vec(),
-                bytemuck::cast_slice::<BvhNode, u8>(&m.bvh).to_vec(),
-                bytemuck::cast_slice::<Meshlet, u8>(&m.meshlets).to_vec(),
-                bytemuck::cast_slice::<MeshletCullData, u8>(&m.meshlet_cull_data).to_vec(),
-            ]
-        };
-        let first = bytes(&build_cards(&mesh));
+        let first = baked_bytes(&build_cards(&mesh));
         for again in 1..4 {
             assert!(
-                bytes(&build_cards(&mesh)) == first,
+                baked_bytes(&build_cards(&mesh)) == first,
+                "bake {again} differs from the first"
+            );
+        }
+    }
+
+    /// `count` large leaf cards scattered through a ball: strips two quads wide and `leaf_quads` (of
+    /// the card's number) long: four triangles each. They are bent along their length, with a midrib. Every quad has its own normal, so all but the
+    /// corner positions hold several vertices, like the faceted leaves of real trees. The whole part
+    /// of a card's `u` is its number, `v` and the rest of `u` run from 0 to 1 over the card.
+    fn leaf_crown(count: usize, leaf_quads: impl Fn(usize) -> usize) -> Mesh {
+        let mut state = 7u64;
+        let mut random = move || {
+            state = state * 48271 % 0x7fff_ffff;
+            state as f32 / 0x7fff_ffff as f32 * 2.0 - 1.0
+        };
+        let mut point = move || loop {
+            let p = Vec3::new(random(), random(), random());
+            if p.length_squared() <= 1.0 {
+                break p;
+            }
+        };
+        let (mut positions, mut normals, mut uvs, mut indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for card in 0..count {
+            let quads = leaf_quads(card);
+            let centre = point() * CROWN_RADIUS;
+            let up = point().normalize_or(Vec3::Y);
+            let (right, along) = up.any_orthonormal_pair();
+            let corner = |i: usize, j: usize| {
+                let (across, t) = (i as f32 * 0.5 - 0.5, j as f32 / quads as f32);
+                centre
+                    + right * across * 0.1
+                    + along * (t - 0.5) * 0.4
+                    + up * (0.08 * t * t + 0.02 * across.abs())
+            };
+            for j in 0..quads {
+                for i in 0..2 {
+                    let quad = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)];
+                    let [a, b, c, _] = quad.map(|(i, j)| corner(i, j));
+                    let normal = (b - a).cross(c - a).normalize();
+                    let first = positions.len() as u32;
+                    for (i, j) in quad {
+                        positions.push(corner(i, j).to_array());
+                        normals.push(normal.to_array());
+                        uvs.push([
+                            card as f32 + i as f32 * 0.25 + 0.25,
+                            j as f32 / quads as f32,
+                        ]);
+                    }
+                    indices.extend([0, 1, 2, 1, 3, 2].map(|c| first + c));
+                }
+            }
+        }
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    /// The error of the coarser meshlets that replace each meshlet, from the BVH leaves.
+    fn parent_errors(mesh: &MeshletMesh) -> Vec<f32> {
+        let mut parent = vec![-1.0; mesh.meshlets.len()];
+        for node in mesh.bvh.iter() {
+            for i in 0..8 {
+                let count = node.child_counts[i];
+                if count == 0 || count == u8::MAX {
+                    continue;
+                }
+                let first = node.aabbs[i].child_offset as usize;
+                for p in &mut parent[first..first + count as usize] {
+                    *p = node.aabbs[i].error;
+                }
+            }
+        }
+        parent
+    }
+
+    /// Bakes `count` cards of [`leaf_crown`] and checks every level: the area stays, the errors rise
+    /// from child to parent, and the coarsest level is a few clusters.
+    fn check_leaf_crown(count: usize, leaf_quads: impl Fn(usize) -> usize + Copy) {
+        let mesh = build_cards(&leaf_crown(count, leaf_quads));
+        let cuts = cut_areas(&mesh);
+        let finest: usize = (0..count).map(|card| leaf_quads(card) * 4).sum();
+        assert_eq!(cuts[0].2, finest, "the finest cut is the input");
+        for (error, area, triangles) in &cuts {
+            assert!(
+                (area / cuts[0].1 - 1.0).abs() < 0.05,
+                "{triangles} triangles at error {error} cover {:.3} of the area",
+                area / cuts[0].1
+            );
+        }
+        let parent = parent_errors(&mesh);
+        let own = |m: usize| mesh.meshlet_cull_data[m].aabb.error;
+        for (m, &parent) in parent.iter().enumerate() {
+            assert!(own(m) <= parent, "{} above {parent}", own(m));
+        }
+        let clusters_at = |t: f32| {
+            (0..mesh.meshlets.len())
+                .filter(|&m| own(m) <= t && parent[m] > t)
+                .count()
+        };
+        let coarsest = clusters_at(cuts.last().unwrap().0);
+        assert!(coarsest <= 8, "{coarsest} clusters are left");
+        let finest_clusters = clusters_at(0.0);
+        assert!(
+            finest_clusters <= finest.div_ceil(126) * 5 / 4,
+            "{finest_clusters} clusters for {finest} triangles"
+        );
+    }
+
+    #[test]
+    fn large_cards_with_split_normals_reach_a_few_clusters() {
+        check_leaf_crown(1500, |card| 6 + card * 7 % 5);
+    }
+
+    /// `count` crossed cards scattered through a ball: `blades` blades of `width` that share
+    /// one long edge, two quads long, one vertex per position.
+    fn crossed_crown(count: usize, blades: usize, width: f32) -> Mesh {
+        let quads = 2;
+        let mut state = 7u64;
+        let mut random = move || {
+            state = state * 48271 % 0x7fff_ffff;
+            state as f32 / 0x7fff_ffff as f32 * 2.0 - 1.0
+        };
+        let mut point = move || loop {
+            let p = Vec3::new(random(), random(), random());
+            if p.length_squared() <= 1.0 {
+                break p;
+            }
+        };
+        let (mut positions, mut normals, mut uvs, mut indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..count {
+            let centre = point() * CROWN_RADIUS;
+            let along = point().normalize_or(Vec3::Y);
+            let (right, up) = along.any_orthonormal_pair();
+            let first = positions.len() as u32;
+            for j in 0..=quads {
+                let t = j as f32 / quads as f32;
+                let stem = centre + along * (t - 0.5) * 0.3 + up * 0.05 * t * t;
+                for blade in 0..=blades {
+                    let angle = blade as f32 / blades as f32 * f32::consts::TAU;
+                    let out = right * bevy_math::ops::cos(angle) + up * bevy_math::ops::sin(angle);
+                    let across = if blade == blades { 0.0 } else { width };
+                    positions.push((stem + out * across).to_array());
+                    normals.push(up.to_array());
+                    uvs.push([across / width, t]);
+                }
+            }
+            let row = blades as u32 + 1;
+            for j in 0..quads as u32 {
+                for blade in 0..blades as u32 {
+                    let (stem, edge) = (first + j * row + row - 1, first + j * row + blade);
+                    indices.extend([stem, edge, stem + row, edge, edge + row, stem + row]);
+                }
+            }
+        }
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    #[test]
+    fn a_level_that_cannot_keep_the_area_is_not_built() {
+        // Needle-thin crosses, which meshopt cannot drop (their stems have more than two blades),
+        // between cards it can: once only the needles are left they cannot make up for the cards.
+        let mut mesh = crossed_crown(300, 3, 0.0002);
+        mesh.merge(&leaf_crown(1500, |_| 1)).unwrap();
+        let cuts = cut_areas(&build_cards(&mesh));
+        assert!(cuts.last().unwrap().2 * 2 < cuts[0].2, "it simplifies");
+        for (error, area, triangles) in &cuts {
+            assert!(
+                (area / cuts[0].1 - 1.0).abs() < 0.05,
+                "{triangles} triangles at error {error} cover {:.3} of the area",
+                area / cuts[0].1
+            );
+        }
+    }
+
+    #[test]
+    fn a_masked_sheet_larger_than_a_group_simplifies() {
+        let cuts = cut_areas(&build_cards(&grid()));
+        assert!(cuts.last().unwrap().2 * 16 < cuts[0].2, "{cuts:?}");
+    }
+
+    #[test]
+    fn cards_larger_than_a_cluster_reach_a_few_clusters() {
+        // The leaves of the palms in jungle-ruins: 244 and 136 triangles.
+        check_leaf_crown(200, |_| 61);
+        check_leaf_crown(300, |_| 34);
+    }
+
+    #[test]
+    fn large_cards_keep_their_own_part_of_the_texture() {
+        let mesh = build_cards(&leaf_crown(500, |card| 6 + card * 7 % 5));
+        let mut coarser = 0;
+        for (meshlet, cull) in mesh.meshlets.iter().zip(mesh.meshlet_cull_data.iter()) {
+            coarser += (cull.aabb.error > 0.0) as usize;
+            for t in 0..meshlet.triangle_count as usize {
+                let uv = [0, 1, 2].map(|c| {
+                    let vertex = mesh.indices[meshlet.start_index_id as usize + t * 3 + c];
+                    mesh.vertex_uvs[meshlet.start_vertex_attribute_id as usize + vertex as usize]
+                });
+                for corner in uv {
+                    assert_eq!(corner.x.floor(), uv[0].x.floor(), "one card per triangle");
+                    assert!((0.25..=0.75).contains(&corner.x.fract()));
+                    assert!((0.0..=1.0).contains(&corner.y));
+                }
+                assert!(
+                    (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]) >= 0.0,
+                    "the texture is not mirrored: {uv:?}"
+                );
+            }
+        }
+        assert!(coarser > 0, "there are coarser levels to look at");
+    }
+
+    #[test]
+    fn large_card_meshes_bake_the_same_every_time() {
+        let mesh = leaf_crown(500, |card| if card % 2 == 0 { 7 } else { 61 });
+        let built = build_cards(&mesh);
+        assert!(
+            built.lod_errors_for_test().len() > 3,
+            "there are coarser levels to compare"
+        );
+        let first = baked_bytes(&built);
+        for again in 1..4 {
+            assert!(
+                baked_bytes(&build_cards(&mesh)) == first,
                 "bake {again} differs from the first"
             );
         }
