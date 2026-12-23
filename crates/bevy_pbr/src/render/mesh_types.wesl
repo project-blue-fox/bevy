@@ -75,6 +75,8 @@ struct MorphAttributes {
 
 // [2^0, 2^16)
 const MESH_FLAGS_VISIBILITY_RANGE_INDEX_BITS: u32     = (1u << 16u) - 1u;
+// Forward decals leave the mesh out (`NotDecalReceiver`).
+const MESH_FLAGS_NOT_DECAL_RECEIVER_BIT: u32               = 1u << 22u;
 // Set by the pass that writes the parts of assemblies: the wind has moved the part from its rest transform.
 const MESH_FLAGS_MESHLET_SWAYS_BIT: u32               = 1u << 23u;
 // A dynamic shadow caster for virtual shadow maps (skinned, morphed or `DynamicShadowCaster`).
@@ -87,3 +89,9 @@ const MESH_FLAGS_SHADOW_RECEIVER_BIT: u32             = 1u << 29u;
 const MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT: u32 = 1u << 30u;
 // if the flag is set, the sign is positive, else it is negative
 const MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT: u32  = 1u << 31u;
+
+// The alpha a surface writes into the normal prepass: 1.0, or 0.0 where forward decals leave it out.
+// A material with its own prepass shader writes this too (`decal/forward.wesl` reads it).
+fn normal_prepass_alpha(mesh_flags: u32) -> f32 {
+    return select(1.0, 0.0, (mesh_flags & MESH_FLAGS_NOT_DECAL_RECEIVER_BIT) != 0u);
+}

@@ -7,6 +7,7 @@ import package::{
         pbr_functions,
         pbr_functions::SampleBias,
         mesh_bindings::mesh,
+        mesh_types::normal_prepass_alpha,
         mesh_view_bindings::view,
     },
     prepass::io as prepass_io,
@@ -160,9 +161,13 @@ fn fragment(
 }
 }
 
-        out.normal = vec4(normal * 0.5 + vec3(0.5), 1.0);
+        out.normal = vec4(normal * 0.5 + vec3(0.5), normal_prepass_alpha(mesh_flags));
     } else {
-        out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), 1.0);
+@if(MESHLET_MESH_MATERIAL_PASS)
+        let unlit_mesh_flags = in.mesh_flags;
+@else
+        let unlit_mesh_flags = mesh[in.instance_index].flags;
+        out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), normal_prepass_alpha(unlit_mesh_flags));
     }
 
 @if(MOTION_VECTOR_PREPASS && MESHLET_MESH_MATERIAL_PASS)

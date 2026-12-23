@@ -599,13 +599,17 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                 // select the component with the fewest archetypes
                 .min_by_key(ExactSizeIterator::len);
             if let Some(archetypes) = potential_archetypes {
-                for archetype_id in archetypes {
-                    // exclude archetypes that have already been processed
-                    if archetype_id < &self.archetype_generation.0 {
-                        continue;
-                    }
+                // exclude archetypes that have already been processed
+                let mut new_archetypes: Vec<ArchetypeId> = archetypes
+                    .copied()
+                    .filter(|archetype_id| *archetype_id >= self.archetype_generation.0)
+                    .collect();
+                // The component index is a hash map: without the sort, the order in which a query
+                // iterates would depend on the hashes of the archetype ids.
+                new_archetypes.sort_unstable();
+                for archetype_id in new_archetypes {
                     // SAFETY: get_potential_archetypes only returns archetype ids that are valid for the world
-                    let archetype = &world.archetypes()[*archetype_id];
+                    let archetype = &world.archetypes()[archetype_id];
                     // SAFETY: The validate_world call ensures that the world is the same the QueryState
                     // was initialized from.
                     unsafe {
@@ -2113,6 +2117,7 @@ mod tests {
         system::{QueryLens, RunSystemOnce},
         world::{EntityRef, FilteredEntityMut, FilteredEntityRef},
     };
+    use alloc::vec::Vec;
 
     #[test]
     #[should_panic]
@@ -2627,5 +2632,60 @@ mod tests {
         // But only if the original query was dense
         assert!(!query.is_dense);
         assert_eq!(1, query.query(&world).count());
+    }
+
+    #[test]
+    fn new_archetypes_are_visited_in_id_order() {
+        #[derive(Component)]
+        struct Marker<const N: usize>;
+
+        /// Spawns one entity into each of 32 archetypes that `query` does not know yet, and
+        /// expects the entities back in the order in which the archetypes were created.
+        fn check<C: Component + Default>(expect_dense: bool) {
+            let mut world = World::new();
+            let mut query = QueryState::<(Entity, &C)>::new(&mut world);
+            assert_eq!(query.is_dense, expect_dense);
+
+            // Two rounds: the second one starts from a query that already knows archetypes.
+            let mut spawned = Vec::new();
+            for round in 0..2 {
+                for bits in 0..32 {
+                    let mut entity = world.spawn(C::default());
+                    if round == 1 {
+                        entity.insert(Marker::<5>);
+                    }
+                    if bits & 1 != 0 {
+                        entity.insert(Marker::<0>);
+                    }
+                    if bits & 2 != 0 {
+                        entity.insert(Marker::<1>);
+                    }
+                    if bits & 4 != 0 {
+                        entity.insert(Marker::<2>);
+                    }
+                    if bits & 8 != 0 {
+                        entity.insert(Marker::<3>);
+                    }
+                    if bits & 16 != 0 {
+                        entity.insert(Marker::<4>);
+                    }
+                    spawned.push((entity.archetype().id(), entity.id()));
+                }
+                spawned.sort_unstable_by_key(|(archetype, _)| *archetype);
+
+                let expected: Vec<Entity> = spawned.iter().map(|(_, entity)| *entity).collect();
+                let visited: Vec<Entity> = query.iter(&world).map(|(entity, _)| entity).collect();
+                assert_eq!(visited, expected, "round {round}");
+            }
+        }
+
+        #[derive(Component, Default)]
+        struct InTable;
+        #[derive(Component, Default)]
+        #[component(storage = "SparseSet")]
+        struct InSparseSet;
+
+        check::<InTable>(true);
+        check::<InSparseSet>(false);
     }
 }

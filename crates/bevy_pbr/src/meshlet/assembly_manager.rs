@@ -623,6 +623,8 @@ pub(crate) fn extract_meshlet_assemblies(
                 world_box: manager.world_box(prototype, transform),
                 layers: render_layers.cloned().unwrap_or_default(),
                 not_shadow_receiver,
+                // Vegetation: decals keep drawing on it.
+                not_decal_receiver: false,
                 not_shadow_caster,
                 dynamic_shadow_caster,
                 stand_in_group: StandInGroup::gpu_value(stand_in_group),

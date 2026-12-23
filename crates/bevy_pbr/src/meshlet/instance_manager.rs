@@ -9,8 +9,9 @@ use super::{
     MeshletInstanceTemplate, MeshletMesh, MeshletMesh3d,
 };
 use crate::{
-    meshlet::asset::MeshletAabb, virtual_shadows::material_changes::ShadowCutoutChanges, MeshFlags,
-    MeshTransforms, MeshUniform, PreviousGlobalTransform, RenderMaterialInstances, StandInGroup,
+    decal::NotDecalReceiver, meshlet::asset::MeshletAabb,
+    virtual_shadows::material_changes::ShadowCutoutChanges, MeshFlags, MeshTransforms, MeshUniform,
+    PreviousGlobalTransform, RenderMaterialInstances, StandInGroup,
 };
 use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
 use bevy_camera::visibility::{InheritedVisibility, RenderLayers};
@@ -260,6 +261,7 @@ pub(crate) struct ExtractedInstance {
     pub(crate) world_box: Option<WorldBox>,
     pub(crate) layers: RenderLayers,
     pub(crate) not_shadow_receiver: bool,
+    pub(crate) not_decal_receiver: bool,
     pub(crate) not_shadow_caster: bool,
     /// Assemblies only: a virtual shadow map draws the parts every frame instead of caching them.
     pub(crate) dynamic_shadow_caster: bool,
@@ -347,6 +349,9 @@ impl InstanceManager {
         }
         if instance.dynamic_shadow_caster {
             flags |= MeshFlags::VSM_DYNAMIC_CASTER;
+        }
+        if instance.not_decal_receiver {
+            flags |= MeshFlags::NOT_DECAL_RECEIVER;
         }
         let transforms = MeshTransforms {
             world_from_local: instance.transform.into(),
@@ -888,6 +893,7 @@ type ChangedInstance = Or<(
     Changed<RenderLayers>,
     Added<NotShadowReceiver>,
     Added<NotShadowCaster>,
+    Added<NotDecalReceiver>,
     Changed<StandInGroup>,
     Added<MeshletInstanceTemplate>,
 )>;
@@ -903,6 +909,7 @@ type InstanceData = (
     Has<NotShadowCaster>,
     Option<&'static StandInGroup>,
     Has<MeshletInstanceTemplate>,
+    Has<NotDecalReceiver>,
 );
 
 type ExtractState = SystemState<(
@@ -916,6 +923,7 @@ type ExtractState = SystemState<(
     RemovedComponents<'static, 'static, NotShadowReceiver>,
     RemovedComponents<'static, 'static, NotShadowCaster>,
     RemovedComponents<'static, 'static, StandInGroup>,
+    RemovedComponents<'static, 'static, NotDecalReceiver>,
 )>;
 
 /// Extracts the meshlet instances that changed (all of them in the first frame and after a
@@ -952,6 +960,7 @@ pub fn extract_meshlet_mesh_entities(
         mut removed_not_receivers,
         mut removed_not_casters,
         mut removed_stand_in_groups,
+        mut removed_not_decal_receivers,
     ) = system_state.get_mut(&mut main_world).unwrap();
 
     // Free GPU buffer space for any modified or dropped MeshletMesh assets; the instances are
@@ -974,6 +983,7 @@ pub fn extract_meshlet_mesh_entities(
         removed_not_receivers.clear();
         removed_not_casters.clear();
         removed_stand_in_groups.clear();
+        removed_not_decal_receivers.clear();
         let present: MainEntityHashSet = all_instances
             .iter()
             .map(|item| MainEntity::from(item.0))
@@ -1001,6 +1011,7 @@ pub fn extract_meshlet_mesh_entities(
                 .chain(removed_not_receivers.read())
                 .chain(removed_not_casters.read())
                 .chain(removed_stand_in_groups.read())
+                .chain(removed_not_decal_receivers.read())
                 .chain(instance_manager.pending.iter().map(|entity| entity.id())),
         );
         again.sort_unstable();
@@ -1017,6 +1028,7 @@ pub fn extract_meshlet_mesh_entities(
         not_shadow_caster,
         stand_in_group,
         template,
+        not_decal_receiver,
     ): (
         Entity,
         &MeshletMesh3d,
@@ -1027,6 +1039,7 @@ pub fn extract_meshlet_mesh_entities(
         bool,
         bool,
         Option<&StandInGroup>,
+        bool,
         bool,
     )| {
         let entity = MainEntity::from(entity);
@@ -1076,6 +1089,7 @@ pub fn extract_meshlet_mesh_entities(
                 world_box: (!template).then_some(world_box),
                 layers: render_layers.cloned().unwrap_or_default(),
                 not_shadow_receiver,
+                not_decal_receiver,
                 not_shadow_caster,
                 dynamic_shadow_caster: false,
                 stand_in_group: StandInGroup::gpu_value(stand_in_group),
@@ -1254,6 +1268,7 @@ mod tests {
             )),
             layers: RenderLayers::default(),
             not_shadow_receiver: false,
+            not_decal_receiver: false,
             not_shadow_caster: false,
             dynamic_shadow_caster: false,
             stand_in_group: 0,
@@ -1655,6 +1670,20 @@ mod tests {
         manager.remove_instance(entity(1));
         manager.finish_extraction();
         assert_eq!(manager.scene_instance_count, 1);
+    }
+
+    #[test]
+    fn an_instance_that_decals_leave_out_carries_the_flag() {
+        let mut manager = InstanceManager::new();
+        for left_out in [true, false] {
+            let mut extracted = instance(0.0, 0.0);
+            extracted.not_decal_receiver = left_out;
+            manager.set_instance(entity(0), extracted);
+            // The queue refresh of the frame writes the flags the GPU reads.
+            frame(&mut manager);
+            let flags = MeshFlags::from_bits_retain(manager.instance_uniforms.get(0).flags);
+            assert_eq!(flags.contains(MeshFlags::NOT_DECAL_RECEIVER), left_out);
+        }
     }
 
     #[test]

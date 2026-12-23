@@ -6,6 +6,7 @@ import package::{
     render::{
         mesh_bindings::mesh,
         mesh_functions,
+        mesh_types::normal_prepass_alpha,
         skinning,
         morph,
         morph::{morph_position, morph_normal, morph_tangent},
@@ -185,7 +186,9 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 fn fragment(in: VertexOutput) -> FragmentOutput {
     var out: FragmentOutput;
 
-@if(NORMAL_PREPASS)
+@if(NORMAL_PREPASS && VERTEX_OUTPUT_INSTANCE_INDEX)
+    out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), normal_prepass_alpha(mesh[in.instance_index].flags));
+@if(NORMAL_PREPASS && !VERTEX_OUTPUT_INSTANCE_INDEX)
     out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), 1.0);
 
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
