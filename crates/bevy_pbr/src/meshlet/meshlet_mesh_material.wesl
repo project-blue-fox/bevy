@@ -10,6 +10,7 @@ import package::{
     },
     prepass::io as prepass_io,
     render::{
+        mesh_types::normal_prepass_alpha,
         mesh_view_bindings::view,
         view_transformations::uv_to_ndc,
         pbr_prepass_functions,
@@ -63,7 +64,7 @@ fn prepass_fragment(@builtin(position) frag_coord: vec4<f32>) -> prepass_io::Fra
     var out: prepass_io::FragmentOutput;
 
     @if(NORMAL_PREPASS)
-    out.normal = vec4(vertex_output.world_normal * 0.5 + vec3(0.5), 1.0);
+    out.normal = vec4(vertex_output.world_normal * 0.5 + vec3(0.5), normal_prepass_alpha(vertex_output.mesh_flags));
 
     @if(MOTION_VECTOR_PREPASS)
     out.motion_vector = vertex_output.motion_vector;

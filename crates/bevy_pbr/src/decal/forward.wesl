@@ -10,6 +10,9 @@ import package::{
 };
 import bevy_render::maths::project_onto;
 
+@if(NORMAL_PREPASS)
+import package::render::mesh_view_bindings::normal_prepass_texture;
+
 @group(constants::MATERIAL_BIND_GROUP) @binding(200)
 var<uniform> inv_depth_fade_factor: f32;
 
@@ -20,6 +23,13 @@ struct ForwardDecalInformation {
 }
 
 fn get_forward_decal_info(in: VertexOutput) -> ForwardDecalInformation {
+    // Alpha 0: the surface here takes no decals (`NotDecalReceiver`). Everything else, and the cleared
+    // background, has 1.
+@if(NORMAL_PREPASS) {
+    if textureLoad(normal_prepass_texture, vec2<i32>(in.position.xy), 0).a < 0.5 {
+        discard;
+    }
+}
     let world_from_local = get_world_from_local(in.instance_index);
     let scale = (world_from_local * vec4(1.0, 1.0, 1.0, 0.0)).xyz;
     let scaled_tangent = vec4(in.world_tangent.xyz / scale, in.world_tangent.w);

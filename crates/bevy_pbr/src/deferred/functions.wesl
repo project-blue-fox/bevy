@@ -3,6 +3,7 @@ import package::{
         pbr_types::{PbrInput, pbr_input_new, STANDARD_MATERIAL_FLAGS_UNLIT_BIT},
         pbr_functions,
         rgb9e5,
+        mesh_types::normal_prepass_alpha,
         mesh_view_bindings::view,
         view_transformations::{position_ndc_to_world, frag_coord_to_ndc},
     },
@@ -145,7 +146,7 @@ fn deferred_output(in: VertexOutput, pbr_input: PbrInput) -> FragmentOutput {
     out.deferred_lighting_pass_id = pbr_input.material.deferred_lighting_pass_id;
     // normal if required
     @if(NORMAL_PREPASS)
-    out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), 1.0);
+    out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), normal_prepass_alpha(pbr_input.flags));
     // motion vectors if required
     @if(MOTION_VECTOR_PREPASS && MESHLET_MESH_MATERIAL_PASS)
     out.motion_vector = in.motion_vector;

@@ -1,4 +1,5 @@
 use crate::contact_shadows::ContactShadows;
+use crate::decal::NotDecalReceiver;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
@@ -771,6 +772,9 @@ bitflags::bitflags! {
         /// Meshlet instances only: a part of an assembly that the wind has moved. A virtual shadow
         /// map that caches it draws it where it rests (`meshlet/virtual_shadow_pages.wesl`).
         const MESHLET_SWAYS               = 1 << 23;
+        /// Forward decals leave this mesh out
+        /// ([`NotDecalReceiver`](crate::decal::NotDecalReceiver)).
+        const NOT_DECAL_RECEIVER          = 1 << 22;
         /// Whether visibility ranges use the center of the AABB to compute
         /// distance from the camera.
         ///
@@ -809,6 +813,7 @@ impl MeshFlags {
         not_shadow_receiver: bool,
         transmitted_receiver: bool,
         vsm_dynamic_caster: bool,
+        not_decal_receiver: bool,
     ) -> MeshFlags {
         let mut mesh_flags = if not_shadow_receiver {
             MeshFlags::empty()
@@ -826,6 +831,9 @@ impl MeshFlags {
         }
         if vsm_dynamic_caster {
             mesh_flags |= MeshFlags::VSM_DYNAMIC_CASTER;
+        }
+        if not_decal_receiver {
+            mesh_flags |= MeshFlags::NOT_DECAL_RECEIVER;
         }
         if transform.affine().matrix3.determinant().is_sign_positive() {
             mesh_flags |= MeshFlags::SIGN_DETERMINANT_MODEL_3X3;
@@ -1888,6 +1896,7 @@ pub fn extract_meshes_for_cpu_building(
             Option<&VisibilityRange>,
             Option<&RenderLayers>,
             Option<&Aabb>,
+            Has<NotDecalReceiver>,
         )>,
     >,
 ) {
@@ -1909,6 +1918,7 @@ pub fn extract_meshes_for_cpu_building(
             visibility_range,
             render_layers,
             aabb,
+            not_decal_receiver,
         )| {
             if !view_visibility.get() {
                 return;
@@ -1928,6 +1938,7 @@ pub fn extract_meshes_for_cpu_building(
                 not_shadow_receiver,
                 transmitted_receiver,
                 false,
+                not_decal_receiver,
             );
 
             let mesh_material = mesh_material_ids.mesh_material(MainEntity::from(entity));
@@ -2000,6 +2011,7 @@ type GpuMeshExtractionQuery = (
         Has<NotShadowCaster>,
         Has<NoAutomaticBatching>,
         Has<NoCpuCulling>,
+        Has<NotDecalReceiver>,
     ),
     Option<Read<VisibilityRange>>,
     Option<Read<RenderLayers>>,
@@ -2043,6 +2055,7 @@ pub fn extract_meshes_for_gpu_building(
                     Changed<NoCpuCulling>,
                     Changed<MeshMorphWeights>,
                     Changed<DynamicShadowCaster>,
+                    Changed<NotDecalReceiver>,
                 )>,
                 Changed<VisibilityRange>,
                 Changed<SkinnedMesh>,
@@ -2066,6 +2079,7 @@ pub fn extract_meshes_for_gpu_building(
         mut removed_render_layers_query,
         mut removed_morph_weights_query,
         mut removed_dynamic_shadow_caster_query,
+        mut removed_not_decal_receiver_query,
     ): (
         Extract<RemovedComponents<PreviousGlobalTransform>>,
         Extract<RemovedComponents<Lightmap>>,
@@ -2082,6 +2096,7 @@ pub fn extract_meshes_for_gpu_building(
         Extract<RemovedComponents<RenderLayers>>,
         Extract<RemovedComponents<MeshMorphWeights>>,
         Extract<RemovedComponents<DynamicShadowCaster>>,
+        Extract<RemovedComponents<NotDecalReceiver>>,
     ),
     all_meshes_query: Extract<Query<GpuMeshExtractionQuery>>,
     mut removed_meshes_query: Extract<RemovedComponents<Mesh3d>>,
@@ -2124,7 +2139,8 @@ pub fn extract_meshes_for_gpu_building(
             .chain(removed_skinned_mesh_query.read())
             .chain(removed_render_layers_query.read())
             .chain(removed_morph_weights_query.read())
-            .chain(removed_dynamic_shadow_caster_query.read()),
+            .chain(removed_dynamic_shadow_caster_query.read())
+            .chain(removed_not_decal_receiver_query.read()),
     );
 
     // We have to skip the meshes in the potential reextraction set if we
@@ -2231,6 +2247,7 @@ fn extract_mesh_for_gpu_building(
             not_shadow_caster,
             no_automatic_batching,
             no_cpu_culling,
+            not_decal_receiver,
         ),
         visibility_range,
         render_layers,
@@ -2262,6 +2279,7 @@ fn extract_mesh_for_gpu_building(
         not_shadow_receiver,
         transmitted_receiver,
         skinned || morphed || dynamic_shadow_caster,
+        not_decal_receiver,
     );
 
     // Calculate shared mesh data.
@@ -4971,6 +4989,31 @@ mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{AtomicU64ZeroBitIter, MeshPipelineKey};
+
+    /// The shaders write the normal prepass alpha from this bit, so it has to be the one `mesh_types.wesl` reads.
+    #[test]
+    fn a_mesh_that_decals_leave_out_carries_the_flag() {
+        use super::MeshFlags;
+        use bevy_transform::components::GlobalTransform;
+
+        let flags = |not_decal_receiver| {
+            MeshFlags::from_components(
+                &GlobalTransform::IDENTITY,
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                not_decal_receiver,
+            )
+        };
+        assert_eq!(flags(true).bits() ^ flags(false).bits(), 1 << 22);
+        let shader = include_str!("mesh_types.wesl");
+        assert!(
+            shader.contains("MESH_FLAGS_NOT_DECAL_RECEIVER_BIT: u32               = 1u << 22u;")
+        );
+    }
 
     /// A visibility range with `use_aabb` measures from the AABB's center: the CPU check and the GPU
     /// culling already do, and the shader dither reads it from `MeshUniform::visibility_range_center`.
