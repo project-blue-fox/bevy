@@ -1,7 +1,7 @@
 use crate::meshlet::asset::{MeshletAabb, MeshletAabbErrorOffset, MeshletCullData};
 
 use super::{
-    asset::{BvhNode, Meshlet, MeshletBoundingSphere, MeshletMesh},
+    asset::{BvhNode, FlatMeshletMesh, Meshlet, MeshletBoundingSphere, MeshletMesh},
     pages::snap_uvs,
 };
 use alloc::borrow::Cow;
@@ -462,7 +462,7 @@ impl MeshletMesh {
         snap_uvs(&mut vertex_uvs);
         vertex_positions.set_uninitialized(false);
 
-        Ok(Self {
+        let flat = FlatMeshletMesh {
             vertex_positions: vertex_positions.into_vec().into(),
             vertex_normals: vertex_normals.into(),
             vertex_uvs: vertex_uvs.into(),
@@ -478,7 +478,8 @@ impl MeshletMesh {
                 .collect(),
             aabb,
             bvh_depth: depth,
-        })
+        };
+        Ok(Self::from_flat(&flat).expect("the builder's output lays out in pages"))
     }
 }
 
@@ -488,7 +489,8 @@ impl MeshletMesh {
     /// [`Self::coarse_mesh`].
     pub fn lod_errors(&self) -> Vec<f32> {
         let mut errors: Vec<f32> = self
-            .meshlet_cull_data
+            .paged
+            .cull_data
             .iter()
             .map(|cull_data| cull_data.aabb.error)
             .collect();
@@ -508,6 +510,13 @@ impl MeshletMesh {
     /// [`MeshletAssembly`](super::MeshletAssembly) from its parts' coarse levels: merge the cuts,
     /// placed, and take the largest error times its placement's scale.
     pub fn coarse_mesh(&self, max_error: f32) -> (Mesh, f32) {
+        self.flat().coarse_mesh(max_error)
+    }
+}
+
+impl FlatMeshletMesh {
+    /// [`MeshletMesh::coarse_mesh`] of the flat arrays.
+    fn coarse_mesh(&self, max_error: f32) -> (Mesh, f32) {
         // `f32::MAX` is the "no coarser level" parent error, which must stay above the threshold.
         let max_error = max_error.clamp(0.0, f32::MAX.next_down());
         let (mut positions, mut normals, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
@@ -2366,7 +2375,7 @@ mod tests {
     /// The longest open edge (used by one triangle) along the grid's outer border, in grid steps, over every
     /// cut: all the mesh draws at one error. Longer than a step, it skips border vertices: a crack against
     /// a neighbour that keeps them.
-    fn longest_border_edge(mesh: &MeshletMesh) -> f32 {
+    fn longest_border_edge(mesh: &FlatMeshletMesh) -> f32 {
         mesh.lod_errors()
             .into_iter()
             .flat_map(|error| open_edges(&mesh.coarse_mesh(error).0))
@@ -2381,7 +2390,7 @@ mod tests {
         let mesh = grid();
         let row = SIDE / 2;
         let locks: Vec<bool> = (0..SIDE * SIDE).map(|k| k / SIDE == row).collect();
-        let kept = |meshlets: &MeshletMesh| {
+        let kept = |meshlets: &FlatMeshletMesh| {
             let z = row as f32 * SPACING;
             let row_at = |error| {
                 let positions =
@@ -2558,7 +2567,7 @@ mod tests {
     /// The summed triangle area of the LOD cut at every error the mesh has (a meshlet is in the cut
     /// at `t` when its own error is at most `t` and its group's parent error above `t`), coarsest
     /// last, with the number of triangles of each cut.
-    fn cut_areas(mesh: &MeshletMesh) -> Vec<(f32, f32, usize)> {
+    fn cut_areas(mesh: &FlatMeshletMesh) -> Vec<(f32, f32, usize)> {
         let parent = parent_errors(mesh);
         let triangles = triangles_by_meshlet(mesh);
         let own: Vec<f32> = mesh
@@ -2589,8 +2598,12 @@ mod tests {
             .collect()
     }
 
-    impl MeshletMesh {
+    impl FlatMeshletMesh {
         /// Every error a meshlet of the mesh has, finest first.
+        fn lod_errors(&self) -> Vec<f32> {
+            self.lod_errors_for_test()
+        }
+
         fn lod_errors_for_test(&self) -> Vec<f32> {
             let mut errors: Vec<f32> = self
                 .meshlet_cull_data
@@ -2604,7 +2617,7 @@ mod tests {
     }
 
     /// The triangles of every meshlet as quantized positions.
-    fn triangles_by_meshlet(mesh: &MeshletMesh) -> Vec<Vec<[IVec3; 3]>> {
+    fn triangles_by_meshlet(mesh: &FlatMeshletMesh) -> Vec<Vec<[IVec3; 3]>> {
         let bits = BitVec::<u32, Lsb0>::from_slice(&mesh.vertex_positions);
         mesh.meshlets
             .iter()
@@ -2696,7 +2709,7 @@ mod tests {
         .with_inserted_indices(Indices::U32(indices))
     }
 
-    fn build_cards(mesh: &Mesh) -> MeshletMesh {
+    fn build_cards(mesh: &Mesh) -> FlatMeshletMesh {
         AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
         MeshletMesh::from_mesh_with_options(
             mesh,
@@ -2706,7 +2719,7 @@ mod tests {
                 preserve_card_area: true,
             },
         )
-        .unwrap()
+        .unwrap().flat()
     }
 
     #[test]
@@ -2817,7 +2830,7 @@ mod tests {
         );
     }
 
-    fn baked_bytes(m: &MeshletMesh) -> [Vec<u8>; 7] {
+    fn baked_bytes(m: &FlatMeshletMesh) -> [Vec<u8>; 7] {
         [
             bytemuck::cast_slice::<u32, u8>(&m.vertex_positions).to_vec(),
             bytemuck::cast_slice::<u32, u8>(&m.vertex_normals).to_vec(),
@@ -2836,7 +2849,7 @@ mod tests {
         let build = || {
             baked_bytes(
                 &MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                    .unwrap(),
+                    .unwrap().flat(),
             )
         };
         let expected = build();
@@ -2922,7 +2935,7 @@ mod tests {
     }
 
     /// The error of the coarser meshlets that replace each meshlet, from the BVH leaves.
-    fn parent_errors(mesh: &MeshletMesh) -> Vec<f32> {
+    fn parent_errors(mesh: &FlatMeshletMesh) -> Vec<f32> {
         let mut parent = vec![-1.0; mesh.meshlets.len()];
         for node in mesh.bvh.iter() {
             for i in 0..8 {
@@ -3116,7 +3129,7 @@ mod tests {
 
     /// The triangles of the cut at error `t`, each in one rotation, and the same turned over;
     /// both sorted. Equal where every face has its back.
-    fn faces_and_backs(mesh: &MeshletMesh, t: f32) -> [Vec<[[i32; 3]; 3]>; 2] {
+    fn faces_and_backs(mesh: &FlatMeshletMesh, t: f32) -> [Vec<[[i32; 3]; 3]>; 2] {
         let parent = parent_errors(mesh);
         let turn = |[a, b, c]: [[i32; 3]; 3]| [a, b, c].min([b, c, a]).min([c, a, b]);
         let mut faces = [Vec::new(), Vec::new()];
@@ -3256,7 +3269,7 @@ mod tests {
                     preserve_card_area: cards,
                 },
             )
-            .unwrap()
+            .unwrap().flat()
         };
         let (plain, cards) = (build(false), build(true));
         let plain_cuts = cut_areas(&plain);
@@ -3358,7 +3371,7 @@ mod tests {
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
             &locks,
         )
-        .unwrap();
+        .unwrap().flat();
         let errors = meshlets.lod_errors();
         assert_eq!(errors[0], 0.0);
         assert!(errors.len() > 3 && errors.is_sorted(), "{errors:?}");
@@ -3441,7 +3454,7 @@ mod tests {
             let mesh = moved(&grid(), 100.0, offset);
             let meshlets =
                 MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                    .unwrap();
+                    .unwrap().flat();
             let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
             assert!(meshlets.meshlets.len() > level_0, "it simplifies");
         }
@@ -3575,7 +3588,7 @@ mod tests {
     fn a_meshlet_of_only_degenerate_triangles_builds() {
         AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
         let mesh = with_degenerate_strip(&moved(&grid(), 1.0, Vec3::new(1000.0, 0.0, 0.0)), 126);
-        MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR).unwrap();
+        MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR).unwrap().flat();
     }
 
     /// `side` x `side` bumpy patches of 8 x 8 quads (one cluster each) with a gap between them: pieces
@@ -3622,7 +3635,7 @@ mod tests {
             &patch_field(8),
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
         )
-        .unwrap();
+        .unwrap().flat();
         // The group of every finest cluster, from the BVH leaves: its parent error and its size.
         let mut groups = 0;
         for node in mesh.bvh.iter() {
@@ -3735,14 +3748,14 @@ mod tests {
         solid(positions, normals, uvs, indices)
     }
 
-    fn build_solid(mesh: &Mesh, locks: &[bool]) -> MeshletMesh {
+    fn build_solid(mesh: &Mesh, locks: &[bool]) -> FlatMeshletMesh {
         AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
         MeshletMesh::from_mesh_with_locks(
             mesh,
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
             locks,
         )
-        .unwrap()
+        .unwrap().flat()
     }
 
     #[test]

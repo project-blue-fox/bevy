@@ -157,7 +157,8 @@ pub struct MeshletBufferUse {
 
 /// How full the buffers are that hold the data of all loaded meshlet meshes (CPU side, no readback).
 ///
-/// A mesh that does not fit is not drawn until others are unloaded.
+/// A mesh that does not fit is not drawn until others are unloaded. A full page pool alone does not do
+/// that: the mesh is drawn coarser.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 pub struct MeshletBufferStats {
     /// Meshes in the buffers.
@@ -166,9 +167,13 @@ pub struct MeshletBufferStats {
     pub refused_meshes: u32,
     /// GPU memory of all these buffers, the room they grew ahead included.
     pub allocated_bytes: u64,
-    /// Vertex positions, UVs, indices, BVH nodes and cull data. The normals always hold half as much
-    /// as the UVs, the meshlets two thirds of the cull data, with the same limits in elements.
-    pub buffers: [MeshletBufferUse; 5],
+    /// Pages of positions, normals, UVs and indices in the pool.
+    pub resident_pages: u32,
+    /// Pages the pool has no room for: their meshes are drawn coarser.
+    pub waiting_pages: u32,
+    /// The page pool, the BVH nodes and the cull data. The cluster records always hold two thirds of
+    /// the cull data, with the same limit in elements.
+    pub buffers: [MeshletBufferUse; 3],
 }
 
 impl MeshletBufferStats {

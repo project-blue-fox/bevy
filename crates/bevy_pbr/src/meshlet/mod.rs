@@ -15,6 +15,9 @@ mod lod_error;
 mod material_pipeline_prepare;
 mod material_shade_nodes;
 mod meshlet_mesh_manager;
+mod page_flush;
+mod page_pool;
+mod page_state;
 mod pages;
 mod persistent_buffer;
 mod persistent_buffer_impls;
@@ -43,7 +46,7 @@ pub use self::assembly::{
 };
 pub use self::assembly_wind::MeshletAssemblyWind;
 pub use self::asset::{
-    meshlet_mesh_file_version, MeshletMesh, MeshletMeshLoader, MeshletMeshSaveOrLoadError,
+    meshlet_mesh_file_version, meshlet_mesh_pages_offset, MeshletMesh, MeshletMeshLoader, MeshletMeshSaveOrLoadError,
     MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
 pub use self::capacity::{
@@ -61,6 +64,10 @@ pub use self::instance_producers::{
     MeshletProducerSystems, MeshletProducerTemplate,
 };
 pub use self::lod_error::MeshletLodError;
+pub use self::page_state::{
+    MeshletPageBudget, MeshletPageError, MeshletPageId, MeshletPagePolicy, MeshletPageRequests,
+    MeshletPageSystems, MeshletPagedMesh, MeshletPages, MeshletPoolUse, MESHLET_PAGE_PRIORITY_ONE,
+};
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
     assembly_manager::{
@@ -80,6 +87,7 @@ use self::{
         meshlet_deferred_gbuffer_prepass, meshlet_main_opaque_pass, meshlet_prepass,
     },
     meshlet_mesh_manager::perform_pending_meshlet_mesh_writes,
+    page_flush::{flush_meshlet_pages, init_meshlet_patch_pipeline},
     pipelines::*,
     resource_manager::{
         prepare_meshlet_per_frame_resources, prepare_meshlet_view_bind_groups,
@@ -215,6 +223,7 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "fill_counts.wesl");
         embedded_asset!(app, "raster_bins.wesl");
         embedded_asset!(app, "material_tiles.wesl");
+        embedded_asset!(app, "patch_tables.wesl");
 
         let capacity_report = MeshletCapacityReport::default();
         let assembly_bounds = MeshletAssemblyBounds::default();
@@ -278,7 +287,18 @@ impl Plugin for MeshletPlugin {
             .init_resource::<AssemblyWinds>()
             .init_resource::<MeshletRasterBins>()
             .init_resource::<MeshletLodError>()
+            .init_resource::<MeshletPageRequests>()
             .insert_resource(capacity_report)
+            .configure_sets(
+                Render,
+                (
+                    MeshletPageSystems::Requests,
+                    MeshletPageSystems::Plan,
+                    MeshletPageSystems::Flush,
+                )
+                    .chain()
+                    .in_set(RenderSystems::PrepareResources),
+            )
             .configure_sets(
                 Render,
                 MeshletProducerSystems::Reserve
@@ -316,6 +336,7 @@ impl Plugin for MeshletPlugin {
                         )
                             .chain(),
                         init_meshlet_mesh_manager,
+                        init_meshlet_patch_pipeline,
                     ),
                 )
                     .chain(),
@@ -333,6 +354,9 @@ impl Plugin for MeshletPlugin {
                 Render,
                 (
                     perform_pending_meshlet_mesh_writes.in_set(RenderSystems::PrepareAssets),
+                    flush_meshlet_pages
+                        .in_set(MeshletPageSystems::Flush)
+                        .run_if(resource_exists::<MeshletPages>),
                     configure_meshlet_views
                         .after(prepare_view_targets)
                         .in_set(RenderSystems::PrepareViews),

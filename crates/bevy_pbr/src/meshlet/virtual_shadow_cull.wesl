@@ -9,7 +9,7 @@
 import package::meshlet::bindings::{
     BvhNode, MeshletCullData, MeshletAabb, MeshletAabbErrorOffset, InstancedOffset, get_aabb,
     get_aabb_error, get_aabb_child_offset, MeshletInstanceAabb, INSTANCE_NOT_DRAWN, MeshletRasterBins,
-    MASKED_SOFTWARE_RASTER_BIT,
+    MASKED_SOFTWARE_RASTER_BIT, CLOSED_LEAF,
 };
 import package::meshlet::virtual_shadow_pages::{RestTransforms, casts_at_rest, is_dynamic_caster};
 import package::render::mesh_types::Mesh;
@@ -505,6 +505,8 @@ fn cull_bvh(
     let child_offset = get_aabb_child_offset(&aabb_error_offset);
     let child_count = extractBits((*bvh_node).child_counts[subnode >> 2u], (subnode & 3u) * 8u, 8u);
     if child_count == 0u { return; }
+    // A group whose page is not resident: the coarser clusters made from it are drawn instead.
+    if child_count != 255u && (child_offset & CLOSED_LEAF) != 0u { return; }
 
     let transform = world_from_local(instance_id);
     // A coarser LOD in an ancestor is enough when the parent error is below a texel.

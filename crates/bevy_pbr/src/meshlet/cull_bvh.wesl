@@ -3,6 +3,7 @@ import package::meshlet::bindings::{
     get_aabb,
     get_aabb_error,
     get_aabb_child_offset,
+    CLOSED_LEAF,
     constants,
     meshlet_bvh_nodes,
     meshlet_bvh_cull_count_read,
@@ -67,6 +68,8 @@ fn cull_bvh(
     let bit_offset = subnode & 3u;
     let packed_child_count = (*bvh_node).child_counts[index];
     let child_count = extractBits(packed_child_count, bit_offset * 8u, 8u);
+    // A group whose page is not resident: the coarser clusters made from it are drawn instead.
+    if child_count != 255u && (child_offset & CLOSED_LEAF) != 0u { return; }
     var value = InstancedOffset(instance_id, child_offset);
 
     // If we pass, try occlusion culling

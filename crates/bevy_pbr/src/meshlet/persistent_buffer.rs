@@ -68,6 +68,11 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         refused.map_or(Ok(()), Err)
     }
 
+    #[cfg(test)]
+    pub(super) fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
     pub fn binding(&self) -> BindingResource<'_> {
         self.buffer.as_entire_binding()
     }

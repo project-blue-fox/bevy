@@ -3,6 +3,7 @@ use super::{
     instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
     instance_slots::SlotBuffer,
     meshlet_mesh_manager::MeshletMeshManager,
+    page_state::MeshletPages,
     raster_bins::MeshletRasterBins,
     NoMeshletRendering,
 };
@@ -435,7 +436,6 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
                         texture_storage_2d(TextureFormat::R64Uint, StorageTextureAccess::Atomic),
                         uniform_buffer::<ViewUniform>(true),
                     ),
@@ -446,7 +446,6 @@ impl ResourceManager {
                 &BindGroupLayoutEntries::sequential(
                     ShaderStages::FRAGMENT | ShaderStages::VERTEX | ShaderStages::COMPUTE,
                     (
-                        storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
@@ -490,9 +489,6 @@ impl ResourceManager {
                     ShaderStages::FRAGMENT,
                     (
                         texture_storage_2d(TextureFormat::R64Uint, StorageTextureAccess::ReadOnly),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
@@ -559,11 +555,9 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
                         texture_storage_2d(TextureFormat::R64Uint, StorageTextureAccess::Atomic),
                         uniform_buffer::<ViewUniform>(true),
-                        // UV0 and the raster bins
+                        // The raster bins
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                     ),
@@ -580,14 +574,12 @@ impl ResourceManager {
                             storage_buffer_read_only_sized(false, None),
                             storage_buffer_read_only_sized(false, None),
                             storage_buffer_read_only_sized(false, None),
-                            storage_buffer_read_only_sized(false, None),
-                            storage_buffer_read_only_sized(false, None),
                             texture_storage_2d(
                                 TextureFormat::R32Uint,
                                 StorageTextureAccess::Atomic,
                             ),
                             uniform_buffer::<ViewUniform>(true),
-                            // UV0 and the raster bins
+                            // The raster bins
                             storage_buffer_read_only_sized(false, None),
                             storage_buffer_read_only_sized(false, None),
                         ),
@@ -1341,7 +1333,7 @@ pub fn prepare_meshlet_per_frame_resources(
 }
 
 pub fn prepare_meshlet_view_bind_groups(
-    meshlet_mesh_manager: Res<MeshletMeshManager>,
+    (meshlet_mesh_manager, meshlet_pages): (Res<MeshletMeshManager>, Res<MeshletPages>),
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
     views: Query<(Entity, &MeshletViewResources)>,
@@ -1658,8 +1650,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     .visibility_buffer_raster_clusters
                     .as_entire_binding(),
                 meshlet_mesh_manager.meshlets.binding(),
-                meshlet_mesh_manager.indices.binding(),
-                meshlet_mesh_manager.vertex_positions.binding(),
+                meshlet_pages.buffer().as_entire_binding(),
                 instance_manager.instance_uniforms.binding().unwrap(),
                 resource_manager
                     .visibility_buffer_raster_cluster_prev_counts
@@ -1713,10 +1704,7 @@ pub fn prepare_meshlet_view_bind_groups(
                             .visibility_buffer_raster_clusters
                             .as_entire_binding(),
                         meshlet_mesh_manager.meshlets.binding(),
-                        meshlet_mesh_manager.indices.binding(),
-                        meshlet_mesh_manager.vertex_positions.binding(),
-                        meshlet_mesh_manager.vertex_normals.binding(),
-                        meshlet_mesh_manager.vertex_uvs.binding(),
+                        meshlet_pages.buffer().as_entire_binding(),
                         instance_manager.instance_uniforms.binding().unwrap(),
                         material_tiles.offsets.as_entire_binding(),
                         material_tiles.tiles.as_entire_binding(),
@@ -1819,8 +1807,7 @@ pub fn prepare_meshlet_view_bind_groups(
                         .visibility_buffer_raster_clusters
                         .as_entire_binding(),
                     meshlet_mesh_manager.meshlets.binding(),
-                    meshlet_mesh_manager.indices.binding(),
-                    meshlet_mesh_manager.vertex_positions.binding(),
+                    meshlet_pages.buffer().as_entire_binding(),
                     instance_manager.instance_uniforms.binding().unwrap(),
                     resource_manager
                         .visibility_buffer_raster_cluster_prev_counts
@@ -1830,7 +1817,6 @@ pub fn prepare_meshlet_view_bind_groups(
                         .as_entire_binding(),
                     &view_resources.visibility_buffer.default_view,
                     view_uniforms.clone(),
-                    meshlet_mesh_manager.vertex_uvs.binding(),
                     view_resources.raster_bins.as_entire_binding(),
                 )),
             )

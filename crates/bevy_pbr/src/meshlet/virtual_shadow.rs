@@ -6,6 +6,7 @@ use super::{
     instance_manager::{InstanceManager, InstanceVisibilityBits},
     instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
     meshlet_mesh_manager::MeshletMeshManager,
+    page_state::MeshletPages,
     raster_bins::MeshletRasterBins,
     resource_manager::{InstanceView, ResourceManager},
     virtual_shadow_bins::{
@@ -275,7 +276,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
     (producers, assembly_manager): (Res<MeshletInstanceProducers>, Res<AssemblyManager>),
-    mesh_manager: Res<MeshletMeshManager>,
+    (mesh_manager, mesh_pages): (Res<MeshletMeshManager>, Res<MeshletPages>),
     raster_bins: Res<MeshletRasterBins>,
     view_uniforms: Res<ViewUniforms>,
     mut texture_cache: ResMut<TextureCache>,
@@ -395,8 +396,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             &BindGroupEntries::sequential((
                 raster_clusters.as_entire_binding(),
                 mesh_manager.meshlets.binding(),
-                mesh_manager.indices.binding(),
-                mesh_manager.vertex_positions.binding(),
+                mesh_pages.buffer().as_entire_binding(),
                 instance_uniforms.clone(),
                 prev_counts.as_entire_binding(),
                 sw_count.as_entire_binding(),
@@ -423,6 +423,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             &resource_manager,
             &instance_manager,
             &mesh_manager,
+            &mesh_pages,
             VirtualShadowBinInputs {
                 state: &state_buffer,
                 software_count: &sw_count,

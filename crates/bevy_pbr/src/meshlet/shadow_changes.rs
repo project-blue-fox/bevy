@@ -189,7 +189,7 @@ pub(crate) fn collect_meshlet_assembly_shadow_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meshlet::asset::MeshletAabb;
+    use crate::meshlet::asset::{FlatMeshletMesh, MeshletAabb};
     use bevy_app::{App, Update};
     use bevy_camera::visibility::Visibility;
 
@@ -239,7 +239,7 @@ mod tests {
 
     /// A mesh of the box from -1 to 1, without triangles.
     fn unit_mesh() -> MeshletMesh {
-        MeshletMesh {
+        MeshletMesh::from_flat(&FlatMeshletMesh {
             vertex_positions: [].into(),
             vertex_normals: [].into(),
             vertex_uvs: [].into(),
@@ -252,7 +252,8 @@ mod tests {
                 half_extent: bevy_math::Vec3::ONE,
             },
             bvh_depth: 0,
-        }
+        })
+        .unwrap()
     }
 
     #[test]

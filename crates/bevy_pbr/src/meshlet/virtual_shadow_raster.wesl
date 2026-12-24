@@ -19,6 +19,7 @@ import package::meshlet::bindings::{
     get_meshlet_vertex_count,
     get_meshlet_triangle_count,
     get_meshlet_vertex_id,
+    get_meshlet_start_index_id,
     get_meshlet_vertex_position,
 };
 import package::render::mesh_functions::mesh_position_local_to_world;
@@ -71,7 +72,7 @@ fn rasterize_cluster(
 
     let triangle_id = local_invocation_index;
     if triangle_id >= get_meshlet_triangle_count(&meshlet) { return; }
-    let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
+    let index_ids = get_meshlet_start_index_id(&meshlet) + (triangle_id * 3u) + vec3(0u, 1u, 2u);
     // Mirrored clip space: the reverse of the order Bevy's rasterizer uses.
     let vertex_0 = viewport_vertices[get_meshlet_vertex_id(index_ids[0])];
     let vertex_1 = viewport_vertices[get_meshlet_vertex_id(index_ids[1])];
@@ -158,7 +159,7 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
         out.position = vec4(divide(0.0, 0.0));
         return out;
     }
-    let vertex_id = get_meshlet_vertex_id(meshlet.start_index_id + vertex_index);
+    let vertex_id = get_meshlet_vertex_id(get_meshlet_start_index_id(&meshlet) + vertex_index);
     let world_from_local = caster_world_from_local(instance_id);
     let local = get_meshlet_vertex_position(&meshlet, vertex_id);
     let world = mesh_position_local_to_world(world_from_local, vec4(local, 1.0));

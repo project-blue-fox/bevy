@@ -35,6 +35,7 @@ import package::{
         get_meshlet_vertex_count,
         get_meshlet_triangle_count,
         get_meshlet_vertex_id,
+        get_meshlet_start_index_id,
         get_meshlet_vertex_position,
         get_meshlet_vertex_uv,
     },
@@ -162,7 +163,7 @@ fn begin_masked_triangle(
 
     let triangle_id = local_invocation_index;
     if triangle_id >= get_meshlet_triangle_count(&meshlet) { return false; }
-    let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
+    let index_ids = get_meshlet_start_index_id(&meshlet) + (triangle_id * 3u) + vec3(0u, 1u, 2u);
     @if(!MESHLET_VIRTUAL_SHADOW_RASTER)
     let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[0]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[2]));
     // A level's clip space is mirrored against the other views' (texel rows grow with light-space y): the

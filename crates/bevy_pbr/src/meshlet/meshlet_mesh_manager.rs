@@ -1,8 +1,11 @@
 use super::{
-    asset::{BvhNode, Meshlet, MeshletAabb, MeshletCullData},
-    capacity::{MeshletBufferStats, MeshletBufferUse, MeshletCapacityReport},
+    asset::{BvhNode, MeshletAabb, MeshletCullData},
+    capacity::{MeshletBufferStats, MeshletBufferUse},
+    page_pool::TableBases,
+    page_state::MeshletPages,
+    pages::PagedCluster,
+    pages::PAGE_BYTES,
     persistent_buffer::{BufferRefused, ElementPlanner, GrowableBuffer, PersistentGpuBuffer},
-    persistent_buffer_impls::MeshletDataStart,
     MeshletMesh,
 };
 use alloc::sync::Arc;
@@ -11,7 +14,6 @@ use bevy_ecs::{
     resource::Resource,
     system::{Commands, Res, ResMut},
 };
-use bevy_math::Vec2;
 use bevy_platform::{
     collections::{HashMap, HashSet},
     sync::Mutex,
@@ -24,18 +26,15 @@ use core::ops::Range;
 use thiserror::Error;
 use tracing::error;
 
-/// Manages uploading [`MeshletMesh`] asset data to the GPU.
+/// Manages uploading [`MeshletMesh`] asset data to the GPU: the tables of each mesh in buffers that grow
+/// with them. The payload goes to the page pool ([`MeshletPages`]).
 #[derive(Resource)]
 pub struct MeshletMeshManager {
-    pub vertex_positions: PersistentGpuBuffer<Arc<[u32]>>,
-    pub vertex_normals: PersistentGpuBuffer<Arc<[u32]>>,
-    pub vertex_uvs: PersistentGpuBuffer<Arc<[Vec2]>>,
-    pub indices: PersistentGpuBuffer<Arc<[u8]>>,
-    pub bvh_nodes: PersistentGpuBuffer<Arc<[BvhNode]>>,
-    pub meshlets: PersistentGpuBuffer<Arc<[Meshlet]>>,
-    pub meshlet_cull_data: PersistentGpuBuffer<Arc<[MeshletCullData]>>,
+    pub bvh_nodes: PersistentGpuBuffer<Arc<[u32]>>,
+    pub meshlets: PersistentGpuBuffer<Arc<[u32]>>,
+    pub meshlet_cull_data: PersistentGpuBuffer<Arc<[u32]>>,
     planners: MeshPlanners,
-    meshlet_mesh_slices: HashMap<AssetId<MeshletMesh>, (MeshRanges, MeshletAabb, u32)>,
+    meshlet_mesh_slices: HashMap<AssetId<MeshletMesh>, UploadedMesh>,
     /// Meshes there was no room for. Their instances wait, and ask again every frame.
     refused: HashSet<AssetId<MeshletMesh>>,
     /// Meshes the device had no memory for. Asked for again once a mesh is unloaded: until then
@@ -44,12 +43,17 @@ pub struct MeshletMeshManager {
     uploaded_bounds: UploadedMeshletBounds,
 }
 
+struct UploadedMesh {
+    ranges: MeshRanges,
+    aabb: MeshletAabb,
+    bvh_depth: u32,
+    /// The number of this upload in [`MeshletPages`].
+    pages: u32,
+}
+
 /// The fewest bytes a growth adds to a planner's buffer with the largest elements. Above eight times
 /// this, a buffer grows by an eighth, so that little memory lies unused.
 const GROWTH_STEP: u64 = 16 << 20;
-
-/// Bytes per element of the index planner: a mesh's indices are padded to whole words.
-const INDEX_ELEMENT: u64 = size_of::<u32>() as u64;
 
 /// What the buffers of a planner hold: the one with the largest elements reaches a limit in bytes first.
 #[derive(Clone)]
@@ -111,13 +115,10 @@ struct MeshletBufferFull {
     limit: u64,
 }
 
-/// Where each mesh lies in the shared buffers. Buffers the shaders read with the same index are planned
-/// together: normals with UVs, and meshlets with their cull data.
+/// Where each mesh's tables lie in the shared buffers. Buffers the shaders read with the same index are
+/// planned together: cluster records with their cull data.
 #[derive(Clone)]
 struct MeshPlanners {
-    vertex_positions: PlannedBuffers,
-    vertex_attributes: PlannedBuffers,
-    indices: PlannedBuffers,
     bvh_nodes: PlannedBuffers,
     meshlets: PlannedBuffers,
 }
@@ -125,9 +126,6 @@ struct MeshPlanners {
 /// The sizes or places of a mesh, in elements of each planner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PerPlanner<T> {
-    vertex_positions: T,
-    vertex_attributes: T,
-    indices: T,
     bvh_nodes: T,
     meshlets: T,
 }
@@ -145,14 +143,10 @@ enum Placement<E> {
 
 impl PerPlanner<u64> {
     fn of(mesh: &MeshletMesh) -> Self {
-        debug_assert_eq!(mesh.vertex_normals.len(), mesh.vertex_uvs.len());
-        debug_assert_eq!(mesh.meshlets.len(), mesh.meshlet_cull_data.len());
+        debug_assert_eq!(mesh.paged.clusters.len(), mesh.paged.cull_data.len());
         Self {
-            vertex_positions: mesh.vertex_positions.len() as u64,
-            vertex_attributes: mesh.vertex_normals.len() as u64,
-            indices: (mesh.indices.len() as u64).div_ceil(INDEX_ELEMENT),
-            bvh_nodes: mesh.bvh.len() as u64,
-            meshlets: mesh.meshlets.len() as u64,
+            bvh_nodes: mesh.paged.bvh.len() as u64,
+            meshlets: mesh.paged.clusters.len() as u64,
         }
     }
 }
@@ -160,27 +154,9 @@ impl PerPlanner<u64> {
 impl MeshPlanners {
     /// `max_bytes` is what the device allows for one buffer.
     fn new(max_bytes: BufferAddress) -> Self {
-        // All offsets are `u32`, those of the indices in bytes.
-        let addressable = u64::from(u32::MAX);
+        // All offsets are `u32`, and a leaf's offset keeps its top bit for "not resident".
+        let addressable = u64::from(u32::MAX >> 1);
         Self {
-            vertex_positions: PlannedBuffers::new(
-                "meshlet_vertex_positions",
-                size_of::<u32>(),
-                max_bytes,
-                addressable,
-            ),
-            vertex_attributes: PlannedBuffers::new(
-                "meshlet_vertex_uvs",
-                size_of::<Vec2>(),
-                max_bytes,
-                addressable,
-            ),
-            indices: PlannedBuffers::new(
-                "meshlet_indices",
-                INDEX_ELEMENT as usize,
-                max_bytes,
-                addressable / INDEX_ELEMENT,
-            ),
             bvh_nodes: PlannedBuffers::new(
                 "meshlet_bvh_nodes",
                 size_of::<BvhNode>(),
@@ -198,15 +174,9 @@ impl MeshPlanners {
 
     /// Room for a mesh in every buffer, or in none.
     fn allocate(&mut self, sizes: &PerPlanner<u64>) -> Result<MeshRanges, MeshletBufferFull> {
-        self.vertex_positions.check(sizes.vertex_positions)?;
-        self.vertex_attributes.check(sizes.vertex_attributes)?;
-        self.indices.check(sizes.indices)?;
         self.bvh_nodes.check(sizes.bvh_nodes)?;
         self.meshlets.check(sizes.meshlets)?;
         Ok(PerPlanner {
-            vertex_positions: self.vertex_positions.allocate(sizes.vertex_positions),
-            vertex_attributes: self.vertex_attributes.allocate(sizes.vertex_attributes),
-            indices: self.indices.allocate(sizes.indices),
             bvh_nodes: self.bvh_nodes.allocate(sizes.bvh_nodes),
             meshlets: self.meshlets.allocate(sizes.meshlets),
         })
@@ -246,33 +216,18 @@ impl MeshPlanners {
 
     fn capacities(&self) -> PerPlanner<u64> {
         PerPlanner {
-            vertex_positions: self.vertex_positions.planner.capacity(),
-            vertex_attributes: self.vertex_attributes.planner.capacity(),
-            indices: self.indices.planner.capacity(),
             bvh_nodes: self.bvh_nodes.planner.capacity(),
             meshlets: self.meshlets.planner.capacity(),
         }
     }
 
     fn free(&mut self, ranges: MeshRanges) {
-        self.vertex_positions.planner.free(ranges.vertex_positions);
-        self.vertex_attributes
-            .planner
-            .free(ranges.vertex_attributes);
-        self.indices.planner.free(ranges.indices);
         self.bvh_nodes.planner.free(ranges.bvh_nodes);
         self.meshlets.planner.free(ranges.meshlets);
     }
 
-    fn buffers(&self) -> [MeshletBufferUse; 5] {
-        [
-            &self.vertex_positions,
-            &self.vertex_attributes,
-            &self.indices,
-            &self.bvh_nodes,
-            &self.meshlets,
-        ]
-        .map(|buffers| MeshletBufferUse {
+    fn buffers(&self) -> [MeshletBufferUse; 2] {
+        [&self.bvh_nodes, &self.meshlets].map(|buffers| MeshletBufferUse {
             name: buffers.largest,
             used_bytes: buffers.planner.used() * buffers.largest_element,
             limit_bytes: buffers.planner.max_elements() * buffers.largest_element,
@@ -293,7 +248,7 @@ impl UploadedMeshletBounds {
         assets: &mut Assets<MeshletMesh>,
     ) -> Option<MeshletMesh> {
         let mesh = assets.remove_untracked(asset_id)?;
-        self.0.lock().unwrap().insert(asset_id, mesh.aabb);
+        self.0.lock().unwrap().insert(asset_id, mesh.paged.aabb);
         Some(mesh)
     }
 
@@ -304,7 +259,7 @@ impl UploadedMeshletBounds {
         assets: &Assets<MeshletMesh>,
     ) -> Option<MeshletAabb> {
         match assets.get(asset_id) {
-            Some(mesh) => Some(mesh.aabb),
+            Some(mesh) => Some(mesh.paged.aabb),
             None => self.0.lock().unwrap().get(&asset_id).copied(),
         }
     }
@@ -324,20 +279,17 @@ pub fn init_meshlet_mesh_manager(
         uploaded_bounds.clone(),
         &render_device,
     ));
+    commands.insert_resource(MeshletPages::new(max_bytes, &render_device));
 }
 
 impl MeshletMeshManager {
     /// `max_bytes` is what the device allows for one buffer.
-    fn new(
+    pub(super) fn new(
         max_bytes: BufferAddress,
         uploaded_bounds: UploadedMeshletBounds,
         render_device: &RenderDevice,
     ) -> Self {
         Self {
-            vertex_positions: PersistentGpuBuffer::new("meshlet_vertex_positions", render_device),
-            vertex_normals: PersistentGpuBuffer::new("meshlet_vertex_normals", render_device),
-            vertex_uvs: PersistentGpuBuffer::new("meshlet_vertex_uvs", render_device),
-            indices: PersistentGpuBuffer::new("meshlet_indices", render_device),
             bvh_nodes: PersistentGpuBuffer::new("meshlet_bvh_nodes", render_device),
             meshlets: PersistentGpuBuffer::new("meshlets", render_device),
             meshlet_cull_data: PersistentGpuBuffer::new("meshlet_cull_data", render_device),
@@ -350,12 +302,14 @@ impl MeshletMeshManager {
     }
 
     /// Plans a place for each of `meshes` that has none yet, grows the shared buffers once for all
-    /// of them and queues their data. A mesh without room, in a buffer at its limit or in the
+    /// of them, takes their root blocks and as many pages as there is room for into the pool and
+    /// queues their tables. A mesh without room, in a buffer at its limit, in the pool or in the
     /// device's memory, is reported once and stays an asset.
     pub fn upload(
         &mut self,
         meshes: impl IntoIterator<Item = AssetId<MeshletMesh>>,
         assets: &mut Assets<MeshletMesh>,
+        pages: &mut MeshletPages,
         render_device: &RenderDevice,
         render_queue: &RenderQueue,
     ) {
@@ -389,14 +343,39 @@ impl MeshletMeshManager {
         );
         self.planners = planners;
 
+        // All root blocks of the batch first, then the pages: a mesh is drawn with its root block
+        // alone, but not without it.
+        let mut added = Vec::new();
         for (asset_id, placement) in new.into_iter().zip(placements) {
             match placement {
                 Placement::Placed(ranges) => {
+                    let mesh = assets.get(asset_id).unwrap();
+                    let bases = TableBases {
+                        bvh_node: ranges.bvh_nodes.start as u32,
+                        meshlet: ranges.meshlets.start as u32,
+                    };
+                    let Some(upload) = pages.add(asset_id, &mesh.paged, bases, render_device) else {
+                        self.planners.free(ranges);
+                        if self.refused.insert(asset_id) {
+                            error!(
+                                "Meshlet mesh {asset_id} is not drawn: the page pool has no room for its root block of {} bytes. It is uploaded once other meshlet meshes are unloaded.",
+                                mesh.paged.root.len() * 4
+                            );
+                        }
+                        continue;
+                    };
                     self.refused.remove(&asset_id);
                     let mesh = self.uploaded_bounds.take_mesh(asset_id, assets).unwrap();
-                    self.queue_writes(&mesh, &ranges);
-                    self.meshlet_mesh_slices
-                        .insert(asset_id, (ranges, mesh.aabb, mesh.bvh_depth));
+                    self.meshlet_mesh_slices.insert(
+                        asset_id,
+                        UploadedMesh {
+                            ranges,
+                            aabb: mesh.paged.aabb,
+                            bvh_depth: mesh.paged.bvh_depth,
+                            pages: upload,
+                        },
+                    );
+                    added.push(asset_id);
                 }
                 Placement::Full(full) => {
                     if self.refused.insert(asset_id) {
@@ -414,13 +393,17 @@ impl MeshletMeshManager {
                 }
             }
         }
+        pages.fill();
+        for asset_id in added {
+            self.queue_tables(asset_id, pages);
+        }
     }
 
     /// The index of the root BVH node, the box and the depth of the BVH of an uploaded mesh, or
     /// `None` while the shared buffers have no room for it.
     pub fn get(&self, asset_id: AssetId<MeshletMesh>) -> Option<(u32, MeshletAabb, u32)> {
-        let (ranges, aabb, bvh_depth) = self.meshlet_mesh_slices.get(&asset_id)?;
-        Some((ranges.bvh_nodes.start as u32, *aabb, *bvh_depth))
+        let mesh = self.meshlet_mesh_slices.get(&asset_id)?;
+        Some((mesh.ranges.bvh_nodes.start as u32, mesh.aabb, mesh.bvh_depth))
     }
 
     /// Grows the buffers to the planned sizes, in elements: all of those that have to, or none.
@@ -431,28 +414,12 @@ impl MeshletMeshManager {
         render_queue: &RenderQueue,
     ) -> Result<(), BufferRefused> {
         let PerPlanner {
-            vertex_positions,
-            vertex_attributes,
-            indices,
             bvh_nodes,
             meshlets,
         } = *capacities;
-        let buffers: [(&mut dyn GrowableBuffer, u64); 7] = [
-            (
-                &mut self.vertex_positions,
-                vertex_positions * size_of::<u32>() as u64,
-            ),
-            (
-                &mut self.vertex_normals,
-                vertex_attributes * size_of::<u32>() as u64,
-            ),
-            (
-                &mut self.vertex_uvs,
-                vertex_attributes * size_of::<Vec2>() as u64,
-            ),
-            (&mut self.indices, indices * INDEX_ELEMENT),
+        let buffers: [(&mut dyn GrowableBuffer, u64); 3] = [
             (&mut self.bvh_nodes, bvh_nodes * size_of::<BvhNode>() as u64),
-            (&mut self.meshlets, meshlets * size_of::<Meshlet>() as u64),
+            (&mut self.meshlets, meshlets * size_of::<PagedCluster>() as u64),
             (
                 &mut self.meshlet_cull_data,
                 meshlets * size_of::<MeshletCullData>() as u64,
@@ -478,67 +445,43 @@ impl MeshletMeshManager {
         Ok(())
     }
 
-    fn queue_writes(&mut self, mesh: &MeshletMesh, ranges: &MeshRanges) {
-        // The planners keep every offset within `u32`.
-        let positions = ranges.vertex_positions.start;
-        let attributes = ranges.vertex_attributes.start;
-        let indices = ranges.indices.start * INDEX_ELEMENT;
-        let meshlets = ranges.meshlets.start;
-        self.vertex_positions.queue_write(
-            Arc::clone(&mesh.vertex_positions),
+    fn queue_tables(&mut self, asset_id: AssetId<MeshletMesh>, pages: &mut MeshletPages) {
+        let mesh = &self.meshlet_mesh_slices[&asset_id];
+        let tables = pages
+            .tables(mesh.pages)
+            .expect("the pages of a mesh just added are in memory");
+        let (bvh_start, meshlet_start) = (mesh.ranges.bvh_nodes.start, mesh.ranges.meshlets.start);
+        self.bvh_nodes.queue_write(
+            tables.bvh.into(),
             (),
-            positions * size_of::<u32>() as u64,
+            bvh_start * size_of::<BvhNode>() as u64,
         );
-        self.vertex_normals.queue_write(
-            Arc::clone(&mesh.vertex_normals),
-            (),
-            attributes * size_of::<u32>() as u64,
-        );
-        self.vertex_uvs.queue_write(
-            Arc::clone(&mesh.vertex_uvs),
-            (),
-            attributes * size_of::<Vec2>() as u64,
-        );
-        self.indices
-            .queue_write(Arc::clone(&mesh.indices), (), indices);
         self.meshlets.queue_write(
-            Arc::clone(&mesh.meshlets),
-            MeshletDataStart {
-                vertex_position_word: positions as u32,
-                vertex_attribute: attributes as u32,
-                index: indices as u32,
-            },
-            meshlets * size_of::<Meshlet>() as u64,
+            tables.records.into(),
+            (),
+            meshlet_start * size_of::<PagedCluster>() as u64,
         );
         self.meshlet_cull_data.queue_write(
-            Arc::clone(&mesh.meshlet_cull_data),
+            tables.cull_data.into(),
             (),
-            meshlets * size_of::<MeshletCullData>() as u64,
-        );
-        self.bvh_nodes.queue_write(
-            Arc::clone(&mesh.bvh),
-            meshlets as u32,
-            ranges.bvh_nodes.start * size_of::<BvhNode>() as u64,
+            meshlet_start * size_of::<MeshletCullData>() as u64,
         );
     }
 
-    pub fn remove(&mut self, asset_id: &AssetId<MeshletMesh>) {
+    pub fn remove(&mut self, asset_id: &AssetId<MeshletMesh>, pages: &mut MeshletPages) {
         self.uploaded_bounds.0.lock().unwrap().remove(asset_id);
         self.refused.remove(asset_id);
         self.out_of_memory.remove(asset_id);
-        if let Some((ranges, _, _)) = self.meshlet_mesh_slices.remove(asset_id) {
-            self.planners.free(ranges);
+        if let Some(mesh) = self.meshlet_mesh_slices.remove(asset_id) {
+            pages.remove(mesh.pages);
+            self.planners.free(mesh.ranges);
             self.out_of_memory.clear();
         }
     }
 
     /// Writes what [`Self::upload`] queued.
-    fn write(&mut self, render_queue: &RenderQueue) {
+    pub(super) fn write(&mut self, render_queue: &RenderQueue) {
         for written in [
-            self.vertex_positions.perform_writes(render_queue),
-            self.vertex_normals.perform_writes(render_queue),
-            self.vertex_uvs.perform_writes(render_queue),
-            self.indices.perform_writes(render_queue),
             self.bvh_nodes.perform_writes(render_queue),
             self.meshlets.perform_writes(render_queue),
             self.meshlet_cull_data.perform_writes(render_queue),
@@ -549,15 +492,25 @@ impl MeshletMeshManager {
         }
     }
 
-    fn stats(&self) -> MeshletBufferStats {
+    pub(crate) fn stats(&self, pages: &MeshletPages) -> MeshletBufferStats {
+        let pool = pages.pool();
+        let [bvh_nodes, cull_data] = self.planners.buffers();
+        let pool_use = MeshletBufferUse {
+            name: "meshlet_pool",
+            used_bytes: pool.root_bytes + u64::from(pool.used_slots) * PAGE_BYTES as u64,
+            limit_bytes: if pool.bytes > 0 {
+                pool.bytes
+            } else {
+                pages.limit_bytes()
+            },
+        };
         MeshletBufferStats {
             meshes: self.meshlet_mesh_slices.len() as u32,
             refused_meshes: (self.refused.len() + self.out_of_memory.len()) as u32,
-            buffers: self.planners.buffers(),
-            allocated_bytes: self.vertex_positions.size()
-                + self.vertex_normals.size()
-                + self.vertex_uvs.size()
-                + self.indices.size()
+            resident_pages: pool.resident_pages,
+            waiting_pages: pool.waiting_pages,
+            buffers: [pool_use, bvh_nodes, cull_data],
+            allocated_bytes: pool.bytes
                 + self.bvh_nodes.size()
                 + self.meshlets.size()
                 + self.meshlet_cull_data.size(),
@@ -569,94 +522,58 @@ impl MeshletMeshManager {
 pub fn perform_pending_meshlet_mesh_writes(
     mut meshlet_mesh_manager: ResMut<MeshletMeshManager>,
     render_queue: Res<RenderQueue>,
-    report: Res<MeshletCapacityReport>,
 ) {
     meshlet_mesh_manager.write(&render_queue);
-    report.set_buffers(meshlet_mesh_manager.stats());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::meshlet::test_device::with_buffers_up_to;
-    use bytemuck::Zeroable;
 
     /// The binding limit of wgpu on Vulkan.
     const VULKAN: u64 = 2147483644;
-    /// The binding limit of wgpu on an M5 Pro. `maxBufferLength` is `METAL_BUFFER`, but while indirect calls are
-    /// validated (`InstanceFlags::VALIDATION_INDIRECT_CALL`) wgpu caps it at what a `u32` holds.
-    const METAL: u64 = 4294967292;
-    const METAL_BUFFER: u64 = 41747087360;
 
-    /// A mesh with the shares measured on baked high-poly models (engine #860).
+    /// The tables of a mesh with the shares measured on baked high-poly models (engine #860).
     fn mesh(source_triangles: u64) -> PerPlanner<u64> {
         PerPlanner {
-            vertex_positions: source_triangles * 1021 / 1000,
-            vertex_attributes: source_triangles * 1555 / 1000,
-            indices: source_triangles * 1485 / 1000,
             bvh_nodes: source_triangles / 3700 + 1,
             meshlets: source_triangles / 62 + 1,
         }
     }
 
     #[test]
-    fn many_large_meshes_fit_until_a_buffer_is_at_its_limit() {
-        for (limit, buffer, at_least) in [
-            (VULKAN, "meshlet_vertex_uvs", 115),
-            (METAL, "meshlet_vertex_uvs", 230),
-            (METAL_BUFFER, "meshlet_indices", 480),
-        ] {
-            let mut planners = MeshPlanners::new(limit);
-            let mut meshes = 0;
-            let full = loop {
-                match planners.allocate(&mesh(1_500_000)) {
-                    Ok(ranges) => {
-                        meshes += 1;
-                        let last_byte = ranges.indices.end * INDEX_ELEMENT - 1;
-                        assert!(u32::try_from(last_byte).is_ok(), "index offsets are bytes");
-                    }
-                    Err(full) => break full,
-                }
-            };
-            assert_eq!(full.buffer, buffer);
-            assert!(meshes >= at_least, "{meshes} meshes at a limit of {limit}");
-            assert!(full.used <= full.limit && full.used + full.needed > full.limit);
-            let text = full.to_string();
-            for number in [full.needed, full.used, full.limit] {
-                assert!(text.contains(&number.to_string()), "{text}");
-            }
-            assert!(text.contains(buffer), "{text}");
-            let stats = MeshletBufferStats {
-                buffers: planners.buffers(),
-                ..Default::default()
-            };
-            assert_eq!(stats.fullest().name, buffer);
-            assert_eq!(stats.fullest().used_bytes, full.used);
-        }
-    }
-
-    #[test]
-    fn a_refused_mesh_takes_no_room_and_fits_once_another_is_gone() {
-        let mut planners = MeshPlanners::new(VULKAN);
+    fn the_tables_fill_up_to_their_limit_and_a_refused_mesh_takes_no_room() {
+        let mut planners = MeshPlanners::new(1 << 20);
         let mut live = Vec::new();
-        while let Ok(ranges) = planners.allocate(&mesh(20_000_000)) {
-            live.push(ranges);
+        let full = loop {
+            match planners.allocate(&mesh(150_000)) {
+                Ok(ranges) => live.push(ranges),
+                Err(full) => break full,
+            }
+        };
+        assert_eq!(full.buffer, "meshlet_cull_data");
+        assert!(full.used <= full.limit && full.used + full.needed > full.limit);
+        let text = full.to_string();
+        for number in [full.needed, full.used, full.limit] {
+            assert!(text.contains(&number.to_string()), "{text}");
         }
-        let used = planners.vertex_positions.planner.used();
-        assert!(planners.allocate(&mesh(20_000_000)).is_err());
+        let used = planners.bvh_nodes.planner.used();
+        assert!(planners.allocate(&mesh(150_000)).is_err());
         assert_eq!(
-            planners.vertex_positions.planner.used(),
+            planners.bvh_nodes.planner.used(),
             used,
-            "positions fit, but the mesh did not"
+            "the nodes fit, but the mesh did not"
         );
         let freed = live.swap_remove(2);
         planners.free(freed.clone());
-        assert_eq!(planners.allocate(&mesh(20_000_000)), Ok(freed));
+        assert_eq!(planners.allocate(&mesh(150_000)), Ok(freed));
     }
 
     #[test]
     fn no_buffer_is_planned_past_the_limit_while_meshes_come_and_go() {
-        let mut planners = MeshPlanners::new(VULKAN);
+        let limit = 64 << 20;
+        let mut planners = MeshPlanners::new(limit);
         let mut live = Vec::new();
         let mut random = 1u32;
         let mut refused = 0;
@@ -671,10 +588,8 @@ mod tests {
                     }
                 }
             }
-            let attributes = planners.vertex_attributes.planner.capacity();
-            assert!(attributes * size_of::<Vec2>() as u64 <= VULKAN);
             let meshlets = planners.meshlets.planner.capacity();
-            assert!(meshlets * size_of::<MeshletCullData>() as u64 <= VULKAN);
+            assert!(meshlets * size_of::<MeshletCullData>() as u64 <= limit);
         }
         assert!(refused > 100, "the limit was reached {refused} times");
         for ranges in live {
@@ -686,103 +601,323 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_mesh_is_measured_in_the_elements_of_each_buffer() {
-        let vertices = 1000;
-        let sizes = PerPlanner::of(&MeshletMesh {
-            vertex_positions: vec![0u32; 700].into(),
-            vertex_normals: vec![0u32; vertices].into(),
-            vertex_uvs: vec![Vec2::ZERO; vertices].into(),
-            indices: vec![0u8; 300].into(),
-            bvh: vec![BvhNode::default(); 2].into(),
-            meshlets: vec![Meshlet::zeroed(); 3].into(),
-            meshlet_cull_data: vec![MeshletCullData::zeroed(); 3].into(),
-            aabb: MeshletAabb::default(),
-            bvh_depth: 1,
-        });
-        assert_eq!(
-            sizes,
-            PerPlanner {
-                vertex_positions: 700,
-                vertex_attributes: 1000,
-                indices: 75,
-                bvh_nodes: 2,
-                meshlets: 3,
-            }
-        );
-        // The UVs, 8 bytes each, are the largest of the vertex attributes.
-        let full = MeshPlanners::new(7996).allocate(&sizes).unwrap_err();
-        assert_eq!((full.buffer, full.needed), ("meshlet_vertex_uvs", 8000));
-        assert!(MeshPlanners::new(8000).allocate(&sizes).is_ok());
-    }
+    #[cfg(feature = "meshlet_processor")]
+    mod uploads {
+        use super::*;
+        use crate::meshlet::{
+            page_state::{MeshletPageError, MeshletPageId, MeshletPagePolicy},
+            pages::tests::terrain,
+        };
+        use alloc::{collections::BTreeSet, sync::Arc as SharedArc};
+        use std::sync::LazyLock;
 
-    /// A mesh whose UVs take `8 * vertices` bytes, more than any other of its parts.
-    fn mesh_of(vertices: usize) -> MeshletMesh {
-        MeshletMesh {
-            vertex_positions: vec![0u32; 64].into(),
-            vertex_normals: vec![0u32; vertices].into(),
-            vertex_uvs: vec![Vec2::ZERO; vertices].into(),
-            indices: vec![0u8; 64].into(),
-            bvh: vec![BvhNode::default()].into(),
-            meshlets: vec![Meshlet::zeroed()].into(),
-            meshlet_cull_data: vec![MeshletCullData::zeroed()].into(),
-            aabb: MeshletAabb::default(),
-            bvh_depth: 1,
+        /// A root block of 512 KiB and several pages.
+        static LARGE: LazyLock<MeshletMesh> =
+            LazyLock::new(|| MeshletMesh::from_flat(&terrain(220, 40.0)).unwrap());
+        static SMALL: LazyLock<MeshletMesh> =
+            LazyLock::new(|| MeshletMesh::from_flat(&terrain(32, 6.0)).unwrap());
+
+        struct Fixture {
+            device: RenderDevice,
+            queue: RenderQueue,
+            assets: Assets<MeshletMesh>,
+            manager: MeshletMeshManager,
+            pages: MeshletPages,
         }
-    }
 
-    /// 80 MB of UVs, more than a device of 64 MiB gives.
-    const TOO_LARGE: usize = 10_000_000;
+        /// A renderer on a device that gives no buffer above `buffer_mib`, with a pool of `pool`
+        /// bytes.
+        fn fixture(buffer_mib: u64, pool: u64) -> Fixture {
+            let (device, queue) = with_buffers_up_to(buffer_mib << 20);
+            let manager = MeshletMeshManager::new(VULKAN, Default::default(), &device);
+            let mut pages = MeshletPages::new(buffer_mib << 20, &device);
+            pages.set_budget(pool);
+            Fixture {
+                device,
+                queue,
+                assets: Assets::default(),
+                manager,
+                pages,
+            }
+        }
 
-    #[test]
-    fn a_mesh_the_device_has_no_memory_for_waits_and_the_others_stay() {
-        let (device, queue) = with_buffers_up_to(64 << 20);
-        let mut assets = Assets::<MeshletMesh>::default();
-        let mut manager = MeshletMeshManager::new(VULKAN, Default::default(), &device);
-        let small = assets.add(mesh_of(1000)).id();
-        manager.upload([small], &mut assets, &device, &queue);
-        manager.write(&queue);
-        let placed = manager.get(small).map(|mesh| mesh.0);
-        assert!(placed.is_some(), "the small mesh fits");
-        let before = manager.stats();
+        impl Fixture {
+            fn add(&mut self, mesh: &MeshletMesh) -> AssetId<MeshletMesh> {
+                self.assets.add(mesh.clone()).id()
+            }
 
-        let large = assets.add(mesh_of(TOO_LARGE)).id();
-        manager.upload([large], &mut assets, &device, &queue);
-        manager.write(&queue);
-        assert!(manager.get(large).is_none());
-        assert!(assets.get(large).is_some(), "the mesh stays an asset");
-        assert_eq!(manager.get(small).map(|mesh| mesh.0), placed);
-        assert_eq!(
-            manager.stats(),
-            MeshletBufferStats {
-                refused_meshes: 1,
-                ..before
-            },
-            "a failed growth keeps the buffers and what is planned in them"
-        );
+            fn upload(&mut self, meshes: &[AssetId<MeshletMesh>]) {
+                self.manager.upload(
+                    meshes.iter().copied(),
+                    &mut self.assets,
+                    &mut self.pages,
+                    &self.device,
+                    &self.queue,
+                );
+                self.manager.write(&self.queue);
+                self.pages.write(&self.queue);
+            }
 
-        // Room freed by another mesh is a reason to ask again.
-        manager.remove(&small);
-        assert_eq!(manager.stats().refused_meshes, 0, "to be asked again");
-        manager.upload([large], &mut assets, &device, &queue);
-        assert!(manager.get(large).is_none(), "the device still has no room");
-        assert_eq!(manager.stats().refused_meshes, 1);
-    }
+            fn stats(&self) -> MeshletBufferStats {
+                self.manager.stats(&self.pages)
+            }
+        }
 
-    #[test]
-    fn a_batch_keeps_every_mesh_the_device_has_memory_for() {
-        let (device, queue) = with_buffers_up_to(64 << 20);
-        let mut assets = Assets::<MeshletMesh>::default();
-        let mut manager = MeshletMeshManager::new(VULKAN, Default::default(), &device);
-        let meshes =
-            [1000, TOO_LARGE, 2000, 3000].map(|vertices| assets.add(mesh_of(vertices)).id());
-        manager.upload(meshes, &mut assets, &device, &queue);
-        manager.write(&queue);
-        assert_eq!(
-            meshes.map(|id| manager.get(id).is_some()),
-            [true, false, true, true]
-        );
-        assert_eq!(manager.stats().meshes, 3);
-        assert_eq!(manager.stats().refused_meshes, 1);
+        fn page_count(mesh: &MeshletMesh) -> u32 {
+            mesh.paged.pages.len() as u32
+        }
+
+        #[test]
+        fn a_mesh_that_fits_is_resident_as_a_whole() {
+            let mut f = fixture(256, 64 << 20);
+            let large = f.add(&LARGE);
+            f.upload(&[large]);
+            assert!(f.manager.get(large).is_some());
+            assert!(f.assets.get(large).is_none(), "the mesh left the assets");
+            let stats = f.stats();
+            assert_eq!(
+                (stats.meshes, stats.resident_pages, stats.waiting_pages),
+                (1, page_count(&LARGE), 0)
+            );
+            assert_eq!(stats.buffers[0].name, "meshlet_pool");
+            assert_eq!(stats.buffers[0].limit_bytes, 64 << 20);
+            let mesh = f.pages.meshes().next().unwrap();
+            assert_eq!(mesh.asset(), large);
+            assert!(mesh.memory(0).is_none(), "loaded whole, its bytes are gone");
+            assert!(!f.pages.has_patches(), "its tables were written as they are");
+        }
+
+        #[test]
+        fn a_pool_too_small_takes_coarse_pages_first_and_refuses_nothing() {
+            // Room for the root block and two pages.
+            let mut f = fixture(256, 1 << 20);
+            let meshes = [f.add(&LARGE), f.add(&SMALL)];
+            f.upload(&meshes);
+            assert!(meshes.iter().all(|&mesh| f.manager.get(mesh).is_some()));
+            let stats = f.stats();
+            assert_eq!(stats.refused_meshes, 0);
+            assert!(stats.resident_pages > 0 && stats.waiting_pages > 0);
+            assert_eq!(
+                stats.resident_pages + stats.waiting_pages,
+                page_count(&LARGE)
+            );
+            let mesh = f.pages.meshes().next().unwrap();
+            let resident: Vec<_> = (0..mesh.page_count())
+                .map(|page| mesh.is_resident(page))
+                .collect();
+            assert!(
+                resident.windows(2).all(|pair| pair[0] >= pair[1]),
+                "the coarse pages at the front: {resident:?}"
+            );
+            assert!(mesh.memory(mesh.page_count() - 1).is_some());
+        }
+
+        #[test]
+        fn a_removed_mesh_gives_its_pages_to_those_that_wait() {
+            let mut f = fixture(256, 4 << 20);
+            let first = f.add(&LARGE);
+            f.upload(&[first]);
+            assert_eq!(f.stats().waiting_pages, 0, "one fits");
+            let one = f.stats();
+            let meshes: Vec<_> = (0..4).map(|_| f.add(&LARGE)).collect();
+            f.upload(&meshes);
+            assert!(f.stats().waiting_pages > 0, "five do not");
+            let waiting = f.stats().waiting_pages;
+
+            // Without the patch pass nothing that is on the GPU may change.
+            f.manager.remove(&first, &mut f.pages);
+            f.pages.fill();
+            assert_eq!(f.stats().waiting_pages, waiting);
+            assert!(!f.pages.has_patches());
+
+            f.pages.set_patch_ready(true);
+            f.pages.fill();
+            assert!(f.stats().waiting_pages < waiting);
+            assert!(f.pages.has_patches());
+            f.pages.write(&f.queue);
+
+            for mesh in meshes {
+                f.manager.remove(&mesh, &mut f.pages);
+            }
+            let empty = f.stats();
+            assert_eq!(
+                (empty.resident_pages, empty.waiting_pages, empty.meshes),
+                (0, 0, 0)
+            );
+            assert_eq!(empty.buffers[0].used_bytes, 0);
+            assert!(!f.pages.has_patches(), "no patch for a mesh that is gone");
+            assert!(one.buffers[0].used_bytes > 0);
+        }
+
+        #[test]
+        fn a_mesh_whose_root_block_has_no_room_waits_and_the_others_stay() {
+            let mut f = fixture(256, 768 << 10);
+            let meshes = [f.add(&LARGE), f.add(&LARGE)];
+            f.upload(&meshes);
+            assert!(f.manager.get(meshes[0]).is_some());
+            assert!(f.manager.get(meshes[1]).is_none());
+            assert!(f.assets.get(meshes[1]).is_some(), "the mesh stays an asset");
+            assert_eq!(f.stats().refused_meshes, 1);
+            let used = f.stats().buffers;
+
+            f.upload(&meshes[1..]);
+            assert_eq!(f.stats().buffers, used, "asking again takes no room");
+
+            f.manager.remove(&meshes[0], &mut f.pages);
+            f.upload(&meshes[1..]);
+            assert!(f.manager.get(meshes[1]).is_some());
+            assert_eq!(f.stats().refused_meshes, 0);
+        }
+
+        #[test]
+        fn a_refused_pool_is_made_at_half_the_size() {
+            // The device gives 160 MiB at most, less than the pool is told it may have.
+            let mut f = fixture(160, 0);
+            f.pages = MeshletPages::new(VULKAN, &f.device);
+            f.pages.set_budget(1 << 30);
+            let small = f.add(&SMALL);
+            f.upload(&[small]);
+            assert!(f.manager.get(small).is_some());
+            assert_eq!(f.stats().buffers[0].limit_bytes, 128 << 20);
+        }
+
+        #[test]
+        fn without_a_pool_no_mesh_is_drawn() {
+            let mut f = fixture(1, 64 << 20);
+            f.pages = MeshletPages::new(VULKAN, &f.device);
+            let small = f.add(&SMALL);
+            f.upload(&[small]);
+            assert!(f.manager.get(small).is_none());
+            assert_eq!(f.stats().refused_meshes, 1);
+        }
+
+        #[test]
+        fn a_page_is_resident_only_while_its_parents_are() {
+            let mut f = fixture(256, 64 << 20);
+            f.pages.set_policy(MeshletPagePolicy::Manual);
+            f.pages.set_patch_ready(true);
+            let large = f.add(&LARGE);
+            f.upload(&[large]);
+            assert_eq!(f.stats().resident_pages, 0, "nothing on its own");
+
+            let mesh = f.pages.meshes().next().unwrap();
+            let child = (0..mesh.page_count())
+                .find(|&page| !mesh.parents(page).is_empty())
+                .expect("a page under another");
+            let parent = mesh.parents(child)[0];
+            let words: Vec<SharedArc<[u32]>> = (0..mesh.page_count())
+                .map(|page| mesh.memory(page).unwrap().into())
+                .collect();
+            let id = |page| MeshletPageId {
+                mesh: mesh.id(),
+                page,
+            };
+            let (child_id, parent_id) = (id(child), id(parent));
+            let unknown = MeshletPageId { mesh: 7, page: 0 };
+            let pages = &mut f.pages;
+            assert_eq!(
+                pages.load(child_id, words[child as usize].clone()),
+                Err(MeshletPageError::ParentMissing(parent))
+            );
+            assert_eq!(
+                pages.load(unknown, words[0].clone()),
+                Err(MeshletPageError::UnknownPage)
+            );
+            assert!(matches!(
+                pages.load(parent_id, [0].into()),
+                Err(MeshletPageError::WrongLength { got: 1, .. })
+            ));
+            // In the order of the file every parent comes first.
+            for page in 0..=child {
+                let id = MeshletPageId {
+                    mesh: child_id.mesh,
+                    page,
+                };
+                pages.load(id, words[page as usize].clone()).unwrap();
+            }
+            assert_eq!(
+                pages.load(child_id, words[child as usize].clone()),
+                Err(MeshletPageError::AlreadyResident)
+            );
+            assert_eq!(
+                pages.evict(parent_id),
+                Err(MeshletPageError::ChildResident)
+            );
+            for page in (0..=child).rev() {
+                let id = MeshletPageId {
+                    mesh: child_id.mesh,
+                    page,
+                };
+                pages.evict(id).unwrap();
+            }
+            assert_eq!(pages.evict(parent_id), Err(MeshletPageError::NotResident));
+            assert_eq!(pages.pool().used_slots, 0);
+        }
+
+        #[test]
+        fn a_leaf_names_its_page() {
+            let mut f = fixture(256, 64 << 20);
+            let meshes = [f.add(&SMALL), f.add(&LARGE)];
+            f.upload(&meshes);
+            let large = f.pages.meshes().nth(1).unwrap().id();
+            let first = f.manager.get(meshes[1]).unwrap().0;
+            assert_eq!(
+                f.pages.node_count(),
+                first + LARGE.paged.bvh.len() as u32,
+                "one past the last node"
+            );
+            let mut named = BTreeSet::new();
+            for node in first..f.pages.node_count() {
+                for child in 0..8 {
+                    if let Some(page) = f.pages.page_of_leaf(node, child) {
+                        assert_eq!(page.mesh, large);
+                        named.insert(page.page);
+                    }
+                }
+            }
+            assert_eq!(named.len() as u32, page_count(&LARGE));
+        }
+
+        #[test]
+        fn a_mesh_the_device_has_no_memory_for_waits_and_the_others_stay() {
+            // The pool fits the device, the tables of the large mesh do not.
+            let mut f = fixture(64, 512 << 10);
+            f.pages.set_policy(MeshletPagePolicy::Manual);
+            let small = f.add(&SMALL);
+            f.upload(&[small]);
+            let placed = f.manager.get(small).map(|mesh| mesh.0);
+            assert!(placed.is_some(), "the small mesh fits");
+            let before = f.stats();
+
+            let large = f.add(&huge_tables());
+            f.upload(&[large]);
+            assert!(f.manager.get(large).is_none());
+            assert!(f.assets.get(large).is_some(), "the mesh stays an asset");
+            assert_eq!(f.manager.get(small).map(|mesh| mesh.0), placed);
+            assert_eq!(
+                f.stats(),
+                MeshletBufferStats {
+                    refused_meshes: 1,
+                    ..before
+                },
+                "a failed growth keeps the buffers and what is planned in them"
+            );
+
+            // Room freed by another mesh is a reason to ask again.
+            f.manager.remove(&small, &mut f.pages);
+            assert_eq!(f.stats().refused_meshes, 0, "to be asked again");
+            f.upload(&[large]);
+            assert!(f.manager.get(large).is_none(), "the device still has no room");
+            assert_eq!(f.stats().refused_meshes, 1);
+        }
+
+        /// The small mesh with 180 000 BVH nodes more in its tables: more than 64 MiB of them.
+        fn huge_tables() -> MeshletMesh {
+            let mut mesh = SMALL.clone();
+            let paged = SharedArc::make_mut(&mut mesh.paged);
+            let node = paged.bvh[0];
+            paged.bvh.extend((0..180_000).map(|_| node));
+            mesh
+        }
     }
 }

@@ -10,30 +10,48 @@ struct BvhNode {
     _padding: vec2<u32>,
 }
 
-/// Written by `GpuMeshlet` in `persistent_buffer_impls.rs`.
+/// `PagedCluster` in `pages.rs`: where the payload of a meshlet lies in `meshlet_pool`, and how wide its
+/// values are. The payload is `[positions][normals][uvs][indices]`, each part on a word boundary.
 struct Meshlet {
-    /// The word of `meshlet_vertex_positions` the positions begin in. A bit offset would overflow at 512 MiB.
-    start_vertex_position_word: u32,
-    start_vertex_attribute_id: u32,
-    start_index_id: u32,
-    packed_a: u32,
-    packed_b: u32,
+    /// The word of `meshlet_pool` the payload begins in, written when its page lands.
+    payload_word: u32,
+    /// The smallest U and V of the meshlet on the mesh's UV grid.
+    min_u: i32,
+    min_v: i32,
+    /// Vertex count less one (8 bits), triangle count (8), bits per U (5), bits per V (5), grid exponent (6).
+    counts_and_uv: u32,
+    /// The bits per position channel (8 each) and the position quantization factor.
+    packed_positions: u32,
     min_vertex_position_channel_x: f32,
     min_vertex_position_channel_y: f32,
     min_vertex_position_channel_z: f32,
 }
 
 fn get_meshlet_vertex_count(meshlet: ptr<function, Meshlet>) -> u32 {
-    return extractBits((*meshlet).packed_a, 0u, 8u) + 1u;
+    return extractBits((*meshlet).counts_and_uv, 0u, 8u) + 1u;
 }
 
 fn get_meshlet_triangle_count(meshlet: ptr<function, Meshlet>) -> u32 {
-    return extractBits((*meshlet).packed_a, 8u, 8u);
+    return extractBits((*meshlet).counts_and_uv, 8u, 8u);
 }
 
-/// The bit within the word at `start_vertex_position_word`.
-fn get_meshlet_start_vertex_position_bit(meshlet: ptr<function, Meshlet>) -> u32 {
-    return extractBits((*meshlet).packed_a, 16u, 5u);
+/// The word of `meshlet_pool` the normals begin in, after the positions.
+fn get_meshlet_normal_word(meshlet: ptr<function, Meshlet>) -> u32 {
+    let widths = unpack4xU8((*meshlet).packed_positions);
+    let bits = get_meshlet_vertex_count(meshlet) * (widths.x + widths.y + widths.z);
+    return (*meshlet).payload_word + (bits + 31u) / 32u;
+}
+
+/// The word of `meshlet_pool` the UVs begin in, after one word of normal per vertex.
+fn get_meshlet_uv_word(meshlet: ptr<function, Meshlet>) -> u32 {
+    return get_meshlet_normal_word(meshlet) + get_meshlet_vertex_count(meshlet);
+}
+
+/// The byte of `meshlet_pool` the indices begin at, one byte per triangle corner.
+fn get_meshlet_start_index_id(meshlet: ptr<function, Meshlet>) -> u32 {
+    let bits_per_uv = extractBits((*meshlet).counts_and_uv, 16u, 5u) + extractBits((*meshlet).counts_and_uv, 21u, 5u);
+    let uv_bits = get_meshlet_vertex_count(meshlet) * bits_per_uv;
+    return (get_meshlet_uv_word(meshlet) + (uv_bits + 31u) / 32u) * 4u;
 }
 
 struct MeshletCullData {
@@ -172,6 +190,10 @@ struct MeshletRasterBinsRead {
 /// Set in the `instance_id` of a cluster in `meshlet_masked_staging` that goes to its bin's software
 /// raster (the cluster cull's size test), cleared when the scatter moves it to its bin.
 const MASKED_SOFTWARE_RASTER_BIT = 0x80000000u;
+
+/// Set in the child offset of a BVH leaf whose group is not resident (`page_pool.rs`): the leaf hands
+/// nothing on, and its meshlets are never read.
+const CLOSED_LEAF = 0x80000000u;
 
 const CENTIMETERS_PER_METER = 100.0;
 
@@ -348,113 +370,60 @@ var<immediate> constants: Constants;
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS) {
 @group(0) @binding(0) var<storage, read> meshlet_raster_clusters: array<InstancedOffset>; // Per cluster
 @group(0) @binding(1) var<storage, read> meshlets: array<Meshlet>; // Per meshlet
-@group(0) @binding(2) var<storage, read> meshlet_indices: array<u32>; // Many per meshlet
-@group(0) @binding(3) var<storage, read> meshlet_vertex_positions: array<u32>; // Many per meshlet
-@group(0) @binding(4) var<storage, read> meshlet_instance_uniforms: array<Mesh>; // Per entity instance
-@group(0) @binding(5) var<storage, read> meshlet_previous_raster_counts: array<u32>;
-@group(0) @binding(6) var<storage, read> meshlet_software_raster_cluster_count: u32;
+@group(0) @binding(2) var<storage, read> meshlet_pool: array<u32>; // The payload of all resident meshlets
+@group(0) @binding(3) var<storage, read> meshlet_instance_uniforms: array<Mesh>; // Per entity instance
+@group(0) @binding(4) var<storage, read> meshlet_previous_raster_counts: array<u32>;
+@group(0) @binding(5) var<storage, read> meshlet_software_raster_cluster_count: u32;
 }
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
-@group(0) @binding(7) var meshlet_visibility_buffer: texture_storage_2d<r64uint, atomic>;
+@group(0) @binding(6) var meshlet_visibility_buffer: texture_storage_2d<r64uint, atomic>;
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && !MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
-@group(0) @binding(7) var meshlet_visibility_buffer: texture_storage_2d<r32uint, atomic>;
+@group(0) @binding(6) var meshlet_visibility_buffer: texture_storage_2d<r32uint, atomic>;
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS)
-@group(0) @binding(8) var<uniform> view: View;
+@group(0) @binding(7) var<uniform> view: View;
 // The masked rasters (a bin's pipelines, `MESHLET_MASKED_RASTER`: the hardware raster and the
-// software raster of the material type's mask shader) also read UV0 and their bin's ranges of
+// software raster of the material type's mask shader) also read their bin's ranges of
 // `meshlet_raster_clusters`.
-@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER) {
-@group(0) @binding(9) var<storage, read> meshlet_vertex_uvs: array<vec2<f32>>; // Many per meshlet
-@group(0) @binding(10) var<storage, read> meshlet_raster_bins: MeshletRasterBinsRead;
-}
-
-// TODO: Load only twice, instead of 3x in cases where you load 3 indices per thread?
-@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS)
-fn get_meshlet_vertex_id(index_id: u32) -> u32 {
-    let packed_index = meshlet_indices[index_id / 4u];
-    let bit_offset = (index_id % 4u) * 8u;
-    return extractBits(packed_index, bit_offset, 8u);
-}
-
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER)
-fn get_meshlet_vertex_uv(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec2<f32> {
-    return meshlet_vertex_uvs[(*meshlet).start_vertex_attribute_id + vertex_id];
-}
-
-@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS)
-fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec3<f32> {
-    // Get bitstream start for the vertex
-    let unpacked = unpack4xU8((*meshlet).packed_b);
-    let bits_per_channel = unpacked.xyz;
-    let bits_per_vertex = bits_per_channel.x + bits_per_channel.y + bits_per_channel.z;
-    // Counted from the meshlet's first word, so it stays small wherever the meshlet lies.
-    var start_bit = get_meshlet_start_vertex_position_bit(meshlet) + (vertex_id * bits_per_vertex);
-
-    // Read each vertex channel from the bitstream
-    var vertex_position_packed = vec3(0u);
-    for (var i = 0u; i < 3u; i++) {
-        let lower_word_index = (*meshlet).start_vertex_position_word + start_bit / 32u;
-        let lower_word_bit_offset = start_bit & 31u;
-        var next_32_bits = meshlet_vertex_positions[lower_word_index] >> lower_word_bit_offset;
-        if lower_word_bit_offset + bits_per_channel[i] > 32u {
-            next_32_bits |= meshlet_vertex_positions[lower_word_index + 1u] << (32u - lower_word_bit_offset);
-        }
-        vertex_position_packed[i] = extractBits(next_32_bits, 0u, bits_per_channel[i]);
-        start_bit += bits_per_channel[i];
-    }
-
-    // Remap [0, range_max - range_min] vec3<u32> to [range_min, range_max] vec3<f32>
-    var vertex_position = vec3<f32>(vertex_position_packed) + vec3(
-        (*meshlet).min_vertex_position_channel_x,
-        (*meshlet).min_vertex_position_channel_y,
-        (*meshlet).min_vertex_position_channel_z,
-    );
-
-    // Reverse vertex quantization
-    let vertex_position_quantization_factor = unpacked.w;
-    vertex_position /= f32(1u << vertex_position_quantization_factor) * CENTIMETERS_PER_METER;
-
-    return vertex_position;
-}
+@group(0) @binding(8) var<storage, read> meshlet_raster_bins: MeshletRasterBinsRead;
 
 @if(MESHLET_MESH_MATERIAL_PASS) {
 @group(2) @binding(0) var meshlet_visibility_buffer: texture_storage_2d<r64uint, read>;
 @group(2) @binding(1) var<storage, read> meshlet_raster_clusters: array<InstancedOffset>; // Per cluster
 @group(2) @binding(2) var<storage, read> meshlets: array<Meshlet>; // Per meshlet
-@group(2) @binding(3) var<storage, read> meshlet_indices: array<u32>; // Many per meshlet
-@group(2) @binding(4) var<storage, read> meshlet_vertex_positions: array<u32>; // Many per meshlet
-@group(2) @binding(5) var<storage, read> meshlet_vertex_normals: array<u32>; // Many per meshlet
-@group(2) @binding(6) var<storage, read> meshlet_vertex_uvs: array<vec2<f32>>; // Many per meshlet
-@group(2) @binding(7) var<storage, read> meshlet_instance_uniforms: array<Mesh>; // Per entity instance
-@group(2) @binding(8) var<storage, read> meshlet_material_tile_offsets: array<u32>; // Per material
-@group(2) @binding(9) var<storage, read> meshlet_material_tiles: array<u32>; // Many per material
+@group(2) @binding(3) var<storage, read> meshlet_pool: array<u32>; // The payload of all resident meshlets
+@group(2) @binding(4) var<storage, read> meshlet_instance_uniforms: array<Mesh>; // Per entity instance
+@group(2) @binding(5) var<storage, read> meshlet_material_tile_offsets: array<u32>; // Per material
+@group(2) @binding(6) var<storage, read> meshlet_material_tiles: array<u32>; // Many per material
 }
 
+// The payload of a meshlet, read by the rasters and the material passes.
+
 // TODO: Load only twice, instead of 3x in cases where you load 3 indices per thread?
-@if(MESHLET_MESH_MATERIAL_PASS)
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS || MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_vertex_id(index_id: u32) -> u32 {
-    let packed_index = meshlet_indices[index_id / 4u];
+    let packed_index = meshlet_pool[index_id / 4u];
     let bit_offset = (index_id % 4u) * 8u;
     return extractBits(packed_index, bit_offset, 8u);
 }
 
-@if(MESHLET_MESH_MATERIAL_PASS)
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS || MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec3<f32> {
     // Get bitstream start for the vertex
-    let unpacked = unpack4xU8((*meshlet).packed_b);
+    let unpacked = unpack4xU8((*meshlet).packed_positions);
     let bits_per_channel = unpacked.xyz;
     let bits_per_vertex = bits_per_channel.x + bits_per_channel.y + bits_per_channel.z;
     // Counted from the meshlet's first word, so it stays small wherever the meshlet lies.
-    var start_bit = get_meshlet_start_vertex_position_bit(meshlet) + (vertex_id * bits_per_vertex);
+    var start_bit = vertex_id * bits_per_vertex;
 
     // Read each vertex channel from the bitstream
     var vertex_position_packed = vec3(0u);
     for (var i = 0u; i < 3u; i++) {
-        let lower_word_index = (*meshlet).start_vertex_position_word + start_bit / 32u;
+        let lower_word_index = (*meshlet).payload_word + start_bit / 32u;
         let lower_word_bit_offset = start_bit & 31u;
-        var next_32_bits = meshlet_vertex_positions[lower_word_index] >> lower_word_bit_offset;
+        var next_32_bits = meshlet_pool[lower_word_index] >> lower_word_bit_offset;
         if lower_word_bit_offset + bits_per_channel[i] > 32u {
-            next_32_bits |= meshlet_vertex_positions[lower_word_index + 1u] << (32u - lower_word_bit_offset);
+            next_32_bits |= meshlet_pool[lower_word_index + 1u] << (32u - lower_word_bit_offset);
         }
         vertex_position_packed[i] = extractBits(next_32_bits, 0u, bits_per_channel[i]);
         start_bit += bits_per_channel[i];
@@ -476,11 +445,35 @@ fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) 
 
 @if(MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_vertex_normal(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec3<f32> {
-    let packed_normal = meshlet_vertex_normals[(*meshlet).start_vertex_attribute_id + vertex_id];
+    let packed_normal = meshlet_pool[get_meshlet_normal_word(meshlet) + vertex_id];
     return octahedral_decode_signed(unpack2x16snorm(packed_normal));
 }
 
-@if(MESHLET_MESH_MATERIAL_PASS)
+/// `width` bits, at most 31, from the bit `bit` after the word `word` of the pool on.
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER || MESHLET_MESH_MATERIAL_PASS)
+fn get_meshlet_pool_bits(word: u32, bit: u32, width: u32) -> u32 {
+    let lower_word_index = word + bit / 32u;
+    let lower_word_bit_offset = bit & 31u;
+    var next_32_bits = meshlet_pool[lower_word_index] >> lower_word_bit_offset;
+    if lower_word_bit_offset + width > 32u {
+        next_32_bits |= meshlet_pool[lower_word_index + 1u] << (32u - lower_word_bit_offset);
+    }
+    return extractBits(next_32_bits, 0u, width);
+}
+
+/// A UV is a point of the mesh's grid of `2^-exponent`: the meshlet's smallest one plus an offset.
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER || MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_vertex_uv(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec2<f32> {
-    return meshlet_vertex_uvs[(*meshlet).start_vertex_attribute_id + vertex_id];
+    let bits_u = extractBits((*meshlet).counts_and_uv, 16u, 5u);
+    let bits_v = extractBits((*meshlet).counts_and_uv, 21u, 5u);
+    let uv_word = get_meshlet_uv_word(meshlet);
+    let bit = vertex_id * (bits_u + bits_v);
+    let offset = vec2(
+        get_meshlet_pool_bits(uv_word, bit, bits_u),
+        get_meshlet_pool_bits(uv_word, bit + bits_u, bits_v),
+    );
+    let grid = vec2((*meshlet).min_u, (*meshlet).min_v) + vec2<i32>(offset);
+    // 2^-exponent, exact.
+    let step = bitcast<f32>((127u - ((*meshlet).counts_and_uv >> 26u)) << 23u);
+    return vec2<f32>(grid) * step;
 }

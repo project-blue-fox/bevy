@@ -1,5 +1,5 @@
-//! The paged form of a [`MeshletMesh`](super::MeshletMesh): what a file of format 4 holds, and what
-//! geometry streaming loads (engine `docs/superpowers/specs/2026-12-24-geometry-streaming-design.md`).
+//! The paged form of a mesh: what a [`MeshletMesh`](super::MeshletMesh) holds, what a file of format 4
+//! holds, and what geometry streaming loads (engine `docs/superpowers/specs/2026-12-24-geometry-streaming-design.md`).
 //!
 //! The *tables* (BVH, cull data, cluster records) always go together. The *payload* of the clusters
 //! (positions, normals, UVs, indices) lies in a root block, which always stays loaded, and in pages of
@@ -21,7 +21,7 @@ use lz4_flex::frame::{FrameDecoder, FrameEncoder, FrameInfo};
 use std::io::{Read, Write};
 
 use super::asset::{
-    read_slice, write_slice, BvhNode, Meshlet, MeshletAabb, MeshletCullData, MeshletMesh,
+    read_slice, write_slice, BvhNode, FlatMeshletMesh, Meshlet, MeshletAabb, MeshletCullData,
     MeshletMeshSaveOrLoadError as Error,
 };
 
@@ -122,6 +122,7 @@ pub(crate) struct Page {
 }
 
 /// The paged form of a mesh.
+#[derive(Clone)]
 pub(crate) struct PagedMeshletMesh {
     pub aabb: MeshletAabb,
     pub bvh_depth: u32,
@@ -399,7 +400,7 @@ fn with_parents(units: &[Unit], unit: usize, taken: &[bool]) -> Vec<usize> {
 impl PagedMeshletMesh {
     /// Lays out the pages of a mesh: the one way there is to do it, for a fresh build as for a file
     /// of format 3, which give the same bytes.
-    pub fn lay_out(mesh: &MeshletMesh) -> Result<Self, Error> {
+    pub fn lay_out(mesh: &FlatMeshletMesh) -> Result<Self, Error> {
         let count = mesh.meshlets.len();
         if mesh.meshlet_cull_data.len() != count
             || mesh.vertex_normals.len() != mesh.vertex_uvs.len()
@@ -638,9 +639,109 @@ impl PagedMeshletMesh {
             .ok_or(Error::Damaged("a page reaches past the pages"))
     }
 
-    /// Everything unpacked into the flat arrays the renderer takes, the payload in the order of the
-    /// clusters.
-    pub fn to_flat(&self) -> Result<MeshletMesh, Error> {
+    /// What the renderer relies on, so that a damaged file is an error at load and not a panic or a
+    /// hole later: every cluster lies in one group, every group is a leaf of the BVH and lies with
+    /// its payload inside the root block or its page, and a page lists every page that its groups'
+    /// parents lie on, all of them before it.
+    pub fn validate(&self) -> Result<(), Error> {
+        let count = self.clusters.len();
+        if self.cull_data.len() != count || self.sources.len() != count {
+            return Err(Error::Damaged("the tables do not fit together"));
+        }
+        let leaves = leaves(&self.bvh, count)?;
+
+        let mut next_word = 0u64;
+        for (index, page) in self.pages.iter().enumerate() {
+            if u64::from(page.first_word) != next_word || page.words as usize > PAGE_BYTES / 4 {
+                return Err(Error::Damaged("the pages do not follow each other"));
+            }
+            next_word += u64::from(page.words);
+            let parents = self
+                .parents
+                .get(page.first_parent as usize..)
+                .and_then(|rest| rest.get(..page.parent_count as usize))
+                .ok_or(Error::Damaged("a page names parents there are not"))?;
+            if parents.iter().any(|&parent| parent as usize >= index) {
+                return Err(Error::Damaged("a page comes before one it needs"));
+            }
+        }
+        if next_word != self.page_words.len() as u64 {
+            return Err(Error::Damaged("the pages do not fill their section"));
+        }
+
+        // Each group is a leaf, and each leaf a group.
+        if self.groups.len() != leaves.len() {
+            return Err(Error::Damaged("the groups are not those of the BVH"));
+        }
+        let mut grouped = vec![false; count];
+        let mut unit_pages = BTreeMap::new();
+        for group in &self.groups {
+            let leaf = leaves
+                .binary_search_by_key(&group.first_cluster, |leaf| leaf.first)
+                .map_err(|_| Error::Damaged("a group begins at no leaf"))?;
+            if leaves[leaf].count != group.cluster_count || group.unit == NONE {
+                return Err(Error::Damaged("a group is not its leaf"));
+            }
+            if *unit_pages.entry(group.unit).or_insert(group.page) != group.page {
+                return Err(Error::Damaged("a unit lies on two pages"));
+            }
+            let block = self.block(group)?;
+            let clusters = group.first_cluster as usize..;
+            for (cluster, seen) in self.clusters[clusters.clone()]
+                .iter()
+                .zip(&mut grouped[clusters])
+                .take(group.cluster_count as usize)
+            {
+                if core::mem::replace(seen, true) {
+                    return Err(Error::Damaged("two groups share a cluster"));
+                }
+                let payload = block
+                    .get(cluster.payload_word as usize..)
+                    .and_then(|rest| rest.get(..cluster.payload_words()))
+                    .ok_or(Error::Damaged("a cluster reaches past its block"))?;
+                if cluster.uv_exponent() > UV_EXPONENT
+                    || cluster.position_bits.iter().any(|&width| width > 32)
+                {
+                    return Err(Error::Damaged("a cluster's widths are out of range"));
+                }
+                let index_words = cluster.part_words()[3];
+                let bytes: &[u8] = bytemuck::cast_slice(&payload[payload.len() - index_words..]);
+                if bytes[..cluster.triangle_count() * 3]
+                    .iter()
+                    .any(|&i| usize::from(i) >= cluster.vertex_count())
+                {
+                    return Err(Error::Damaged("a triangle names a vertex there is not"));
+                }
+            }
+        }
+
+        // A coarser cluster is drawn while its source is not: the source's page needs the cluster's.
+        for group in &self.groups {
+            let first = group.first_cluster as usize;
+            for &source in &self.sources[first..first + group.cluster_count as usize] {
+                if source == NONE || source == group.unit {
+                    continue;
+                }
+                let &page = unit_pages
+                    .get(&source)
+                    .ok_or(Error::Damaged("a cluster was made from no group"))?;
+                let listed = group.page == NONE
+                    || page == group.page
+                    || (page != NONE && {
+                        let page = &self.pages[page as usize];
+                        self.parents[page.first_parent as usize..][..page.parent_count as usize]
+                            .contains(&group.page)
+                    });
+                if !listed || (page == NONE && group.page != NONE) {
+                    return Err(Error::Damaged("a page does not list a page it needs"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything unpacked into flat arrays, the payload in the order of the clusters.
+    pub fn to_flat(&self) -> Result<FlatMeshletMesh, Error> {
         let count = self.clusters.len();
         if self.cull_data.len() != count || self.sources.len() != count {
             return Err(Error::Damaged("the tables do not fit together"));
@@ -730,7 +831,7 @@ impl PagedMeshletMesh {
         }
 
         leaves(&self.bvh, count)?;
-        Ok(MeshletMesh {
+        Ok(FlatMeshletMesh {
             vertex_positions: positions.words.into(),
             vertex_normals: normals.into(),
             vertex_uvs: uvs.into(),
@@ -812,6 +913,13 @@ impl PagedMeshletMesh {
     }
 }
 
+/// The bytes of a file of format 4 from the version's end to the pages, from the header at the start
+/// of `bytes`.
+pub(crate) fn length_before_pages(bytes: &[u8]) -> Option<u64> {
+    let header: Header = bytemuck::pod_read_unaligned(bytes.get(..size_of::<Header>())?);
+    Some(size_of::<Header>() as u64 + u64::from(header.table_bytes) + u64::from(header.root_words) * 4)
+}
+
 /// What a file of format 4 says before its tables.
 #[derive(Copy, Clone, Pod, Zeroable)]
 #[repr(C)]
@@ -825,7 +933,7 @@ struct Header {
 
 /// The record of a meshlet of a flat mesh, with the widths of its UVs on the grid.
 fn paged_cluster(
-    mesh: &MeshletMesh,
+    mesh: &FlatMeshletMesh,
     meshlet: &Meshlet,
     exponent: u32,
 ) -> Result<PagedCluster, Error> {
@@ -869,7 +977,7 @@ fn paged_cluster(
 
 /// Appends the payload of one meshlet of a flat mesh to a block.
 fn pack_payload(
-    mesh: &MeshletMesh,
+    mesh: &FlatMeshletMesh,
     meshlet: &Meshlet,
     cluster: &PagedCluster,
     block: &mut Vec<u32>,
@@ -924,8 +1032,9 @@ fn pack_payload(
 }
 
 #[cfg(all(test, feature = "meshlet_processor"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::meshlet::{meshlet_mesh_pages_offset, MeshletMesh};
     use crate::meshlet::MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR as FACTOR;
     use bevy_asset::RenderAssetUsages;
     use bevy_math::ops;
@@ -934,7 +1043,7 @@ mod tests {
     use std::sync::LazyLock;
 
     /// A bumpy square of `side` x `side` cells, `size` metres wide.
-    fn terrain(side: u32, size: f32) -> MeshletMesh {
+    pub(crate) fn terrain(side: u32, size: f32) -> FlatMeshletMesh {
         let step = size / side as f32;
         let (mut positions, mut normals, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
         for z in 0..=side {
@@ -964,21 +1073,21 @@ mod tests {
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
         .with_inserted_indices(Indices::U32(indices));
         bevy_tasks::AsyncComputeTaskPool::get_or_init(Default::default);
-        MeshletMesh::from_mesh(&mesh, FACTOR).unwrap()
+        MeshletMesh::from_mesh(&mesh, FACTOR).unwrap().flat()
     }
 
     /// Large enough for a root block and several pages.
-    static LARGE: LazyLock<MeshletMesh> = LazyLock::new(|| terrain(220, 40.0));
-    static SMALL: LazyLock<MeshletMesh> = LazyLock::new(|| terrain(32, 6.0));
+    static LARGE: LazyLock<FlatMeshletMesh> = LazyLock::new(|| terrain(220, 40.0));
+    static SMALL: LazyLock<FlatMeshletMesh> = LazyLock::new(|| terrain(32, 6.0));
 
-    fn large() -> PagedMeshletMesh {
+    pub(crate) fn large() -> PagedMeshletMesh {
         let paged = PagedMeshletMesh::lay_out(&LARGE).unwrap();
         assert!(paged.pages.len() >= 4, "only {} pages", paged.pages.len());
         paged
     }
 
     /// The file format 3 of a mesh, as the version before wrote it.
-    fn flat_file(mesh: &MeshletMesh) -> Vec<u8> {
+    fn flat_file(mesh: &FlatMeshletMesh) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&1717551717668u64.to_le_bytes());
         bytes.extend_from_slice(&3u64.to_le_bytes());
@@ -996,7 +1105,7 @@ mod tests {
     }
 
     /// Everything a cluster draws: per corner its position bits, normal and UV.
-    fn corners(mesh: &MeshletMesh, meshlet: &Meshlet) -> (Vec<[u32; 4]>, Vec<Vec2>) {
+    fn corners(mesh: &FlatMeshletMesh, meshlet: &Meshlet) -> (Vec<[u32; 4]>, Vec<Vec2>) {
         let widths = [
             meshlet.bits_per_vertex_position_channel_x,
             meshlet.bits_per_vertex_position_channel_y,
@@ -1021,6 +1130,11 @@ mod tests {
                 )
             })
             .unzip()
+    }
+
+    /// The file format 4 of a freshly built mesh.
+    fn file(mesh: &FlatMeshletMesh) -> Vec<u8> {
+        MeshletMesh::from_flat(mesh).unwrap().to_file_bytes().unwrap()
     }
 
     fn cluster_range(group: &PageGroup) -> core::ops::Range<usize> {
@@ -1231,7 +1345,7 @@ mod tests {
             .unwrap()
             .to_file_bytes()
             .unwrap();
-        let new = MeshletMesh::from_file_bytes(&v4).unwrap();
+        let new = MeshletMesh::from_file_bytes(&v4).unwrap().flat();
 
         assert_eq!(super::super::meshlet_mesh_file_version(&v4), Some(4));
         assert_eq!(new.meshlets.len(), old.meshlets.len());
@@ -1252,7 +1366,7 @@ mod tests {
             bytemuck::cast_slice::<_, u8>(&new.meshlet_cull_data)
         );
         // And once more gives the same file.
-        assert!(new.to_file_bytes().unwrap() == v4);
+        assert!(MeshletMesh::from_flat(&new).unwrap().to_file_bytes().unwrap() == v4);
     }
 
     #[test]
@@ -1261,12 +1375,12 @@ mod tests {
             .unwrap()
             .to_file_bytes()
             .unwrap();
-        assert!(converted == LARGE.to_file_bytes().unwrap());
+        assert!(converted == file(&LARGE));
     }
 
     #[test]
     fn a_cut_or_damaged_file_is_an_error_and_never_a_panic() {
-        for file in [SMALL.to_file_bytes().unwrap(), flat_file(&SMALL)] {
+        for file in [file(&SMALL), flat_file(&SMALL)] {
             let cuts = (0..64).chain((64..file.len() - 8).step_by(131));
             for length in cuts {
                 assert!(
@@ -1278,13 +1392,13 @@ mod tests {
             for at in (0..96).chain((96..file.len()).step_by(61)) {
                 let mut damaged = file.clone();
                 damaged[at] ^= 0xa5;
-                // Damage in the payload cannot be told; what reads must also lay out again.
+                // Damage in the payload cannot be told; what reads must also unpack.
                 if let Ok(mesh) = MeshletMesh::from_file_bytes(&damaged) {
-                    let _ = mesh.to_file_bytes();
+                    mesh.flat();
                 }
             }
         }
-        let mut v4 = SMALL.to_file_bytes().unwrap();
+        let mut v4 = file(&SMALL);
         v4.push(0);
         assert!(
             MeshletMesh::from_file_bytes(&v4).is_err(),
@@ -1295,5 +1409,31 @@ mod tests {
             MeshletMesh::from_file_bytes(&v4),
             Err(Error::WrongVersion { found: 9 })
         ));
+    }
+
+    #[test]
+    fn the_pages_of_a_file_are_where_its_start_says() {
+        let paged = MeshletMesh::from_flat(&LARGE).unwrap();
+        let file = paged.to_file_bytes().unwrap();
+        let offset = meshlet_mesh_pages_offset(&file[..64]).unwrap() as usize;
+        assert_eq!(
+            bytemuck::cast_slice::<u32, u8>(&paged.paged.page_words),
+            &file[offset..]
+        );
+        assert_eq!(meshlet_mesh_pages_offset(&file[..20]), None);
+        assert_eq!(meshlet_mesh_pages_offset(&flat_file(&LARGE)), None);
+    }
+
+    #[test]
+    fn a_page_list_that_lacks_a_parent_is_an_error() {
+        let mut paged = large();
+        paged.validate().unwrap();
+        let page = paged
+            .pages
+            .iter_mut()
+            .find(|page| page.parent_count > 0)
+            .expect("a page under another page");
+        page.parent_count -= 1;
+        assert!(paged.validate().is_err());
     }
 }
