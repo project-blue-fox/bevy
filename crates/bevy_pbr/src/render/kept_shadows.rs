@@ -3,6 +3,7 @@
 //! and whether a face was drawn with all it needs.
 //! The main world decides which faces are drawn ([`bevy_light::update_kept_point_shadows`]).
 
+#[cfg(feature = "meshlet")]
 use bevy_camera::primitives::{CubemapFrusta, Frustum};
 use bevy_ecs::{
     prelude::*,
