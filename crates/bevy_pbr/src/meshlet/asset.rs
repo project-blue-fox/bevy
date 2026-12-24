@@ -18,7 +18,7 @@ use super::pages::{length_before_pages, PagedMeshletMesh};
 const MESHLET_MESH_ASSET_MAGIC: u64 = 1717551717668;
 
 /// The current version of the [`MeshletMesh`] asset format: the payload in pages (`pages.rs`).
-pub const MESHLET_MESH_ASSET_VERSION: u64 = 4;
+pub const MESHLET_MESH_ASSET_VERSION: u64 = 5;
 
 /// The format before pages, which is still read: the flat arrays as one LZ4 frame.
 const MESHLET_MESH_FLAT_VERSION: u64 = 3;
@@ -309,7 +309,7 @@ impl AssetLoader for MeshletMeshLoader {
     ) -> Result<MeshletMesh, MeshletMeshSaveOrLoadError> {
         let mut bytes = Vec::new();
         if *without_pages {
-            // Enough for the header of a file of format 4.
+            // Enough for the header of a file of format 5.
             bytes.resize(64, 0);
             reader.read_exact(&mut bytes).await?;
             if let Some(length) = meshlet_mesh_pages_offset(&bytes) {
