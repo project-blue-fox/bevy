@@ -7,7 +7,7 @@
 //! pages are. [`MeshletPages::load`] and [`MeshletPages::evict`] refuse anything else, so no caller can
 //! open a hole in the surface.
 
-use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bevy_asset::AssetId;
 use bevy_ecs::{resource::Resource, schedule::SystemSet};
 use bevy_render::{
@@ -191,6 +191,15 @@ pub(crate) struct MeshTables {
     pub records: Vec<u32>,
 }
 
+/// Why a mesh got no room for its root block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NoRoot {
+    /// The root blocks alone would pass the pool, or there is no pool (both 0).
+    Full { pool_bytes: u64, root_bytes: u64 },
+    /// Pages have to leave for it, and the tables cannot be patched yet: ask again.
+    NotYet,
+}
+
 /// The pages of all uploaded meshlet meshes, in the render world.
 #[derive(Resource)]
 pub struct MeshletPages {
@@ -208,6 +217,9 @@ pub struct MeshletPages {
     /// Pages to load under [`MeshletPagePolicy::Everything`], in the order to load them.
     waiting: BTreeSet<(Reverse<u32>, u32, u32)>,
     resident_pages: u32,
+    /// Pages that left for a root block under [`MeshletPagePolicy::Manual`], until
+    /// [`MeshletPages::take_displaced`] fetches them.
+    displaced: Vec<MeshletPageId>,
     /// Words to write into the pool, by their first word.
     writes: Vec<(u32, PageWords)>,
     /// Words to patch into the tables on the GPU, by table and word.
@@ -231,6 +243,7 @@ impl MeshletPages {
             next_mesh: 0,
             waiting: BTreeSet::new(),
             resident_pages: 0,
+            displaced: Vec::new(),
             writes: Vec::new(),
             patches: Default::default(),
             patch_ready: false,
@@ -245,7 +258,25 @@ impl MeshletPages {
     /// Set it before the meshes are uploaded: under [`MeshletPagePolicy::Manual`] their pages stay in
     /// memory and none of them is loaded on its own.
     pub fn set_policy(&mut self, policy: MeshletPagePolicy) {
+        if policy == self.policy {
+            return;
+        }
         self.policy = policy;
+        self.waiting.clear();
+        if policy != MeshletPagePolicy::Everything {
+            return;
+        }
+        for (&id, mesh) in &self.meshes {
+            if mesh.memory.as_ref().is_some_and(|m| !m.without_pages) {
+                self.waiting.extend(
+                    mesh.pages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, state)| state.slot.is_none())
+                        .map(|(page, state)| (state.order, id, page as u32)),
+                );
+            }
+        }
     }
 
     /// Takes effect if the pool has not been made.
@@ -363,6 +394,112 @@ impl MeshletPages {
         Ok(())
     }
 
+    /// The pages that left the pool to make room for root blocks since the last call. Nothing else evicts
+    /// on its own: whoever plans residency under [`MeshletPagePolicy::Manual`] hears of them here, and may
+    /// load them again into other slots.
+    pub fn take_displaced(&mut self) -> Vec<MeshletPageId> {
+        core::mem::take(&mut self.displaced)
+    }
+
+    /// Room for a root block of `words`. Root blocks come before pages: where there is none, the pages in
+    /// the slots it needs leave the pool, with all that need them.
+    fn make_root(&mut self, words: u32) -> Result<Range<u32>, NoRoot> {
+        let Pool::Ready { plan, .. } = &mut self.pool else {
+            return Err(NoRoot::Full {
+                pool_bytes: 0,
+                root_bytes: 0,
+            });
+        };
+        if let Some(root) = plan.allocate_root(words) {
+            return Ok(root);
+        }
+        let full = NoRoot::Full {
+            pool_bytes: u64::from(plan.words()) * 4,
+            root_bytes: u64::from(plan.root_words()) * 4,
+        };
+        let floor = plan.floor_for_root(words).ok_or(full)?;
+        let leaving = self.pages_below(floor);
+        if !self.patch_ready && leaving.iter().any(|page| self.meshes[&page.mesh].on_gpu) {
+            return Err(NoRoot::NotYet);
+        }
+        let mut lost = 0;
+        for &page in &leaving {
+            let evicted = self.evict(page);
+            debug_assert!(evicted.is_ok(), "{page:?}: {evicted:?}");
+            match self.policy {
+                MeshletPagePolicy::Manual => self.displaced.push(page),
+                MeshletPagePolicy::Everything => {
+                    let mesh = &self.meshes[&page.mesh];
+                    if mesh.memory.is_some() {
+                        let order = mesh.pages[page.page as usize].order;
+                        self.waiting.insert((order, page.mesh, page.page));
+                    } else {
+                        lost += 1;
+                    }
+                }
+            }
+        }
+        if lost > 0 {
+            warn!(
+                "{lost} meshlet pages gave way to a root block, and their meshes keep no copy of them: they are drawn coarser until they are loaded again."
+            );
+        }
+        let Pool::Ready { plan, .. } = &mut self.pool else {
+            return Err(full);
+        };
+        plan.raise_floor(floor);
+        plan.allocate_root(words).ok_or(full)
+    }
+
+    /// The resident pages in slots below `floor` and all resident pages that need them, those that need
+    /// others first.
+    fn pages_below(&self, floor: u32) -> Vec<MeshletPageId> {
+        let mut leaving = Vec::new();
+        for (&id, mesh) in &self.meshes {
+            let first = leaving.len();
+            let mut gone = vec![false; mesh.pages.len()];
+            // Every parent comes before its children.
+            for (page, state) in mesh.pages.iter().enumerate() {
+                let Some(slot) = state.slot else { continue };
+                let parents =
+                    &mesh.parents[state.parents.start as usize..state.parents.end as usize];
+                if slot < floor || parents.iter().any(|&parent| gone[parent as usize]) {
+                    gone[page] = true;
+                    leaving.push(MeshletPageId {
+                        mesh: id,
+                        page: page as u32,
+                    });
+                }
+            }
+            leaving[first..].reverse();
+        }
+        leaving
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_memory(&self, mesh: u32) -> bool {
+        self.meshes[&mesh].memory.is_some()
+    }
+
+    /// Root blocks and slots lie apart, and no page is resident without its parents.
+    #[cfg(test)]
+    pub(crate) fn assert_sound(&self) {
+        let mut used: Vec<(u32, u32)> = Vec::new();
+        for mesh in self.meshes.values() {
+            used.push((mesh.root.start, mesh.root.end));
+            for (page, state) in mesh.pages.iter().enumerate() {
+                let Some(slot) = state.slot else { continue };
+                used.push((slot, slot + super::page_pool::SLOT_WORDS));
+                assert_eq!(missing_parent(mesh, page as u32), None, "page {page}");
+            }
+        }
+        used.sort_unstable();
+        assert!(
+            used.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "{used:?}"
+        );
+    }
+
     fn page(&self, id: MeshletPageId) -> Result<(&Uploaded, &PageState), MeshletPageError> {
         let mesh = self
             .meshes
@@ -445,19 +582,16 @@ impl MeshletPages {
     }
 
     /// Takes in a mesh whose tables are planned at `bases`: room for its root block, its pages to
-    /// wait for [`Self::fill`]. `None` when the pool has no room for the root block.
+    /// wait for [`Self::fill`].
     pub(crate) fn add(
         &mut self,
         asset: AssetId<MeshletMesh>,
         mesh: &Arc<PagedMeshletMesh>,
         bases: TableBases,
         render_device: &RenderDevice,
-    ) -> Option<u32> {
+    ) -> Result<u32, NoRoot> {
         self.ensure_pool(render_device);
-        let Pool::Ready { plan, .. } = &mut self.pool else {
-            return None;
-        };
-        let root = plan.allocate_root(u32::try_from(mesh.root.len()).ok()?)?;
+        let root = self.make_root(u32::try_from(mesh.root.len()).unwrap_or(u32::MAX))?;
 
         let id = self.next_mesh;
         self.next_mesh += 1;
@@ -485,15 +619,17 @@ impl MeshletPages {
             .collect();
         pages.reverse();
         // Pages left in the file never load on their own.
-        if !mesh.without_pages {
-            self.waiting.extend(
-                pages
-                    .iter()
-                    .enumerate()
-                    .map(|(page, state)| (state.order, id, page as u32)),
-            );
-        } else if self.policy == MeshletPagePolicy::Everything && !pages.is_empty() {
-            warn!("A meshlet mesh without its pages is drawn coarse: only the manual page policy loads them.");
+        if self.policy == MeshletPagePolicy::Everything {
+            if !mesh.without_pages {
+                self.waiting.extend(
+                    pages
+                        .iter()
+                        .enumerate()
+                        .map(|(page, state)| (state.order, id, page as u32)),
+                );
+            } else if !pages.is_empty() {
+                warn!("A meshlet mesh without its pages is drawn coarse: only the manual page policy loads them.");
+            }
         }
         if !root.is_empty() {
             self.writes
@@ -515,7 +651,7 @@ impl MeshletPages {
                 on_gpu: false,
             },
         );
-        Some(id)
+        Ok(id)
     }
 
     /// Loads waiting pages, in their order, while there is room.
@@ -569,7 +705,7 @@ impl MeshletPages {
     }
 
     /// The tables of a mesh that is being uploaded, as its residency has them now. From now on they
-    /// change by patches, and a mesh that is loaded whole lets go of its pages in memory.
+    /// change by patches, and a mesh lets go of its memory unless pages can still be loaded from it.
     pub(crate) fn tables(&mut self, id: u32) -> Option<MeshTables> {
         let everything = self.policy == MeshletPagePolicy::Everything;
         let mesh = self.meshes.get_mut(&id)?;
@@ -612,7 +748,8 @@ impl MeshletPages {
             }
         }
         mesh.on_gpu = true;
-        if everything && mesh.pages.iter().all(|page| page.slot.is_some()) {
+        let loaded_whole = everything && mesh.pages.iter().all(|page| page.slot.is_some());
+        if paged.without_pages || mesh.pages.is_empty() || loaded_whole {
             mesh.memory = None;
         }
         Some(tables)
@@ -634,6 +771,7 @@ impl MeshletPages {
             plan.free_root(mesh.root.clone());
         }
         self.waiting.retain(|&(_, mesh, _)| mesh != id);
+        self.displaced.retain(|page| page.mesh != id);
         // Its places in the tables go to other meshes.
         let ranges = [
             (mesh.bases.bvh_node, mesh.nodes, BVH_NODE_WORDS),
