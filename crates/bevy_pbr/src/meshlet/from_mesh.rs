@@ -1,6 +1,9 @@
 use crate::meshlet::asset::{MeshletAabb, MeshletAabbErrorOffset, MeshletCullData};
 
-use super::asset::{BvhNode, Meshlet, MeshletBoundingSphere, MeshletMesh};
+use super::{
+    asset::{BvhNode, Meshlet, MeshletBoundingSphere, MeshletMesh},
+    pages::snap_uvs,
+};
 use alloc::borrow::Cow;
 use bevy_asset::RenderAssetUsages;
 use bevy_math::{ops::log2, IVec3, Isometry3d, Vec2, Vec3, Vec3A, Vec3Swizzles};
@@ -455,6 +458,8 @@ impl MeshletMesh {
             );
         }
         check_vertex_position_bits(vertex_positions.len())?;
+        // As the file will store them.
+        snap_uvs(&mut vertex_uvs);
         vertex_positions.set_uninitialized(false);
 
         Ok(Self {
