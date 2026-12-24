@@ -237,6 +237,7 @@ impl Plugin for MeshRenderPlugin {
                 .init_gpu_resource::<MorphIndices>()
                 .init_gpu_resource::<MorphUniforms>()
                 .init_gpu_resource::<ViewKeyCache>()
+                .init_gpu_resource::<DiffuseIndirectFallback>()
                 .init_resource::<GpuPreprocessingSupport>()
                 .init_resource::<RenderGpuCulledEntities>()
                 .add_systems(RenderStartup, skin_uniforms_from_world)
@@ -390,6 +391,7 @@ pub fn check_views_need_specialization(
             Has<ContactShadows>,
             Has<virtual_shadows::ViewVirtualShadowMap>,
             Has<virtual_shadows::ViewVirtualShadowMask>,
+            Has<ViewDiffuseIndirect>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -416,6 +418,7 @@ pub fn check_views_need_specialization(
             has_contact_shadows,
             has_virtual_shadow_map,
             has_virtual_shadow_mask,
+            has_diffuse_indirect,
         ),
     ) in views.iter_mut()
     {
@@ -473,6 +476,9 @@ pub fn check_views_need_specialization(
         }
         if has_virtual_shadow_mask {
             view_key |= MeshPipelineKey::VIRTUAL_SHADOW_MASK;
+        }
+        if has_diffuse_indirect {
+            view_key |= MeshPipelineKey::DIFFUSE_INDIRECT;
         }
 
         if view.invert_culling {
@@ -3229,7 +3235,8 @@ bitflags::bitflags! {
         const VIRTUAL_SHADOW_MAP                = 1 << 25; // The view samples a directional light's virtual shadow map
         const VIRTUAL_SHADOW_MAP_PASS           = 1 << 26; // The view renders a clipmap level of a virtual shadow map
         const VIRTUAL_SHADOW_MASK               = 1 << 27; // The view's virtual shadow map is projected into a screen-space mask
-        const LAST_FLAG                         = Self::VIRTUAL_SHADOW_MASK.bits();
+        const DIFFUSE_INDIRECT                  = 1 << 28; // The view has a texture of diffuse indirect light (`ViewDiffuseIndirect`)
+        const LAST_FLAG                         = Self::DIFFUSE_INDIRECT.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3627,6 +3634,9 @@ impl SpecializedMeshPipeline for MeshPipeline {
             && key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS) == MeshPipelineKey::BLEND_OPAQUE
         {
             shader_defs.push("VIRTUAL_SHADOW_MASK".into());
+        }
+        if reads_diffuse_indirect(key) {
+            shader_defs.push("DIFFUSE_INDIRECT".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {

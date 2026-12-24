@@ -34,6 +34,7 @@ import bevy_render::maths::{E, powsafe};
 @else import package::render::forward_io::VertexOutput;
 
 @if(ENVIRONMENT_MAP) import package::light_probe::environment_map;
+@if(DIFFUSE_INDIRECT) import package::render::diffuse_indirect::{diffuse_indirect_covers, diffuse_indirect_light};
 
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::{tone_mapping, screen_space_dither};
 
@@ -717,8 +718,9 @@ fn apply_pbr_lighting(
     // priority goes like this:
     //
     // 1. Lightmap (highest)
-    // 2. Irradiance volume
-    // 3. Environment map (lowest)
+    // 2. The view's diffuse indirect texture
+    // 3. Irradiance volume
+    // 4. Environment map (lowest)
     //
     // When we find a source of diffuse indirect lighting, we stop accumulating
     // any more diffuse indirect light. This avoids double-counting if, for
@@ -731,6 +733,13 @@ fn apply_pbr_lighting(
     indirect_light += in.lightmap_light * diffuse_color;
     found_diffuse_indirect = true;
 }
+
+    @if(DIFFUSE_INDIRECT)
+    // The view's diffuse indirect texture (`ViewDiffuseIndirect`)
+    if (!found_diffuse_indirect && diffuse_indirect_covers(in.frag_coord)) {
+        indirect_light += diffuse_indirect_light(&lighting_input, in.frag_coord.xy) * diffuse_occlusion;
+        found_diffuse_indirect = true;
+    }
 
     @if(IRRADIANCE_VOLUME)
     // Irradiance volume light (indirect)

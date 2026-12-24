@@ -121,6 +121,9 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 // The screen-space mask the virtual shadow map's projection traced (`virtual_shadows/projection.rs`).
 @if(VIRTUAL_SHADOW_MASK)
 @group(0) @binding(42) var virtual_shadow_mask: texture_2d<f32>;
+// Diffuse irradiance over pi, RGB9E5 (`ViewDiffuseIndirect`).
+@if(DIFFUSE_INDIRECT)
+@group(0) @binding(43) var diffuse_indirect_texture: texture_2d<u32>;
 
 @if(ENVIRONMENT_MAP && MULTIPLE_LIGHT_PROBES_IN_ARRAY) {
 @group(1) @binding(0) var diffuse_environment_maps: binding_array<texture_cube<f32>, 8u>;
