@@ -14,7 +14,7 @@ import package::meshlet::bindings::{
 import package::meshlet::virtual_shadow_pages::{RestTransforms, casts_at_rest, is_dynamic_caster};
 import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
+    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_STATIC_RENDER, ENTRY_COARSE, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
     VirtualShadowUniform, entry_index, mask_level_size, mask_mip_offset, page_slot,
 };
 import bevy_render::maths::affine3_to_square;
@@ -442,6 +442,22 @@ fn mark_dynamic(level_index: u32, pages: vec4<u32>) {
     }
 }
 
+/// Marks the pages of `level_index` in the region-relative rectangle `pages` that draw their static
+/// casters this frame as drawn coarser than asked for (`ENTRY_COARSE`). Cached pages are left alone:
+/// what they hold was drawn before. Nothing for an empty rectangle.
+fn mark_coarse(level_index: u32, pages: vec4<u32>) {
+    let n = vsm.pages_per_side;
+    let origin = vsm.levels[level_index].origin_page;
+    for (var y = pages.y; y <= pages.w; y += 1u) {
+        for (var x = pages.x; x <= pages.z; x += 1u) {
+            let e = entry_index(level_index, page_slot(origin + vec2<i32>(vec2(x, y)), n), n);
+            if (atomicLoad(&page_table[e]) & (ENTRY_STATIC_RENDER | ENTRY_COARSE)) == ENTRY_STATIC_RENDER {
+                atomicOr(&page_table[e], ENTRY_COARSE);
+            }
+        }
+    }
+}
+
 fn push_bvh_node(write_to_a: bool, value: InstancedOffset) {
     let slot = select(1u, 0u, write_to_a);
     let id = atomicAdd(&state.bvh_count[slot], 1u);
@@ -536,7 +552,18 @@ fn cull_bvh(
     if child_count != 255u {
         request_page(entry.offset * 8u + subnode, parent_error, transform, level);
         // A group whose page is not resident: the coarser clusters made from it are drawn instead.
-        if (child_offset & CLOSED_LEAF) != 0u { return; }
+        if (child_offset & CLOSED_LEAF) != 0u {
+            // Static casters are cached, so their pages are drawn again once the group is there;
+            // dynamic ones are drawn every frame anyway. The coarser surface lies within the parent
+            // error of the group's box.
+            if page_class(instance_id) == MASK_STATIC_RENDER {
+                let around = MeshletAabb(aabb.center, aabb.half_extent + vec3(parent_error));
+                let pages = render_rects(level, light_bounds(around, transform), MASK_STATIC_RENDER);
+                mark_coarse(level, pages.a);
+                mark_coarse(level, pages.b);
+            }
+            return;
+        }
     }
 
     atomicAdd(&state.bvh_nodes, 1u);

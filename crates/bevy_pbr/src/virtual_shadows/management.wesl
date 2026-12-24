@@ -3,7 +3,7 @@
 //!
 //! Order of the passes each frame:
 //! 1. `update_entries`: forget last frame's per-frame flags (and turn last frame's dynamic marks into
-//!    `ENTRY_DYNAMIC`), release pages that scrolled out of their level's region or whose level's depth
+//!    `ENTRY_DYNAMIC`), queue the coarse pages for a redraw when their geometry has landed, release pages that scrolled out of their level's region or whose level's depth
 //!    mapping changed; `invalidate`: mark pages under changed casters dirty.
 //! 2. `mark_depth`: every depth pixel requests the page it reads (and the neighbour when it is near a
 //!    page edge, for filtering), once per run of equal requests in its 16 x 16 pixel tile.
@@ -24,7 +24,7 @@
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED,
     ENTRY_STATIC_RENDER, ENTRY_DYNAMIC, ENTRY_STATIC_VALID, NO_ENTRY, FLAG_INVALIDATE_ALL,
-    FLAG_STATIC_SEPARATION,
+    FLAG_STATIC_SEPARATION, ENTRY_COARSE, ENTRY_STALE, FLAG_REDRAW_COARSE, COARSE_REDRAWS_PER_FRAME,
     LEVEL_FLAG_RESET, MASK_RENDER, MASK_STATIC_RENDER, MASK_REQUESTED, VirtualShadowUniform,
     level_for_distance,
     world_page, page_slot, region_page_in_slot, entry_index, pool_page_origin, mask_level_size,
@@ -64,6 +64,12 @@ struct AllocState {
     static_render_count: atomic<u32>,
     /// Pages that render only their dynamic casters this frame.
     dynamic_render_count: atomic<u32>,
+    /// Requested pages that hold coarser meshlet geometry than asked for.
+    coarse_count: atomic<u32>,
+    /// Requested stale pages this frame, those beyond `COARSE_REDRAWS_PER_FRAME` included.
+    stale_count: atomic<u32>,
+    /// Coarse pages drawn again since the map was made: the CPU clears the words before it only.
+    coarse_redrawn: atomic<u32>,
 }
 
 @group(0) @binding(0) var<uniform> vsm: VirtualShadowUniform;
@@ -121,8 +127,13 @@ fn update_entries(@builtin(global_invocation_id) id: vec3<u32>) {
             // Scrolled out of the region, or the level's depth moved: give the page back.
             physical_pages[entry & ENTRY_PHYS_MASK].entry = NO_ENTRY;
             entry = 0u;
-        } else if (vsm.flags & FLAG_INVALIDATE_ALL) != 0u {
-            entry |= ENTRY_DIRTY;
+        } else {
+            if (vsm.flags & FLAG_INVALIDATE_ALL) != 0u {
+                entry |= ENTRY_DIRTY;
+            }
+            if (vsm.flags & FLAG_REDRAW_COARSE) != 0u && (entry & ENTRY_COARSE) != 0u {
+                entry = (entry & ~ENTRY_COARSE) | ENTRY_STALE;
+            }
         }
     }
     atomicStore(&page_table[e], entry);
@@ -311,11 +322,21 @@ fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
         physical_pages[entry & ENTRY_PHYS_MASK].last_requested = vsm.frame;
         let separation = (vsm.flags & FLAG_STATIC_SEPARATION) != 0u;
         let dynamic = (entry & ENTRY_DYNAMIC) != 0u && separation;
-        if (entry & ENTRY_DIRTY) != 0u || (dynamic && (entry & ENTRY_STATIC_VALID) == 0u) {
+        var full = (entry & ENTRY_DIRTY) != 0u || (dynamic && (entry & ENTRY_STATIC_VALID) == 0u);
+        if !full && (entry & ENTRY_STALE) != 0u {
+            full = atomicAdd(&alloc.stale_count, 1u) < COARSE_REDRAWS_PER_FRAME;
+            if full {
+                atomicAdd(&alloc.coarse_redrawn, 1u);
+            }
+        }
+        if !full && (entry & (ENTRY_COARSE | ENTRY_STALE)) != 0u {
+            atomicAdd(&alloc.coarse_count, 1u);
+        }
+        if full {
             // The static casters render; a page under dynamic casters keeps them in its static
-            // layer too.
-            entry = (entry & ~(ENTRY_DIRTY | ENTRY_STATIC_VALID)) | ENTRY_RENDER | ENTRY_STATIC_RENDER
-                | select(0u, ENTRY_STATIC_VALID, dynamic);
+            // layer too. The cull marks it coarse again if geometry is still missing.
+            entry = (entry & ~(ENTRY_DIRTY | ENTRY_STATIC_VALID | ENTRY_COARSE | ENTRY_STALE))
+                | ENTRY_RENDER | ENTRY_STATIC_RENDER | select(0u, ENTRY_STATIC_VALID, dynamic);
             render_list[atomicAdd(&alloc.render_count, 1u)] = e;
             atomicAdd(&alloc.static_render_count, 1u);
         } else if dynamic {

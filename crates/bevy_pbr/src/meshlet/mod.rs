@@ -397,6 +397,7 @@ impl Plugin for MeshletPlugin {
                         .after(prepare_meshlet_assembly_bind_groups),
                     virtual_shadow::collect_meshlet_virtual_shadow_changes
                         .in_set(RenderSystems::PrepareResources)
+                        .after(MeshletPageSystems::Flush)
                         .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
                     crate::redraw_for_late_meshlets

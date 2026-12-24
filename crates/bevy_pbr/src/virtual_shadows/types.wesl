@@ -31,6 +31,12 @@ const ENTRY_DYNAMIC_NEXT: u32 = 0x02000000u;
 /// static casters of other pages write only the combined layer, and such a page renders its static
 /// casters again (`ENTRY_STATIC_RENDER`) when a dynamic caster first comes over it.
 const ENTRY_STATIC_VALID: u32 = 0x01000000u;
+/// The page's static casters were drawn while a wanted meshlet page was missing: from coarser geometry
+/// than asked for. Set by the meshlet cull, gone once the page is drawn in full again or freed.
+const ENTRY_COARSE: u32 = 0x00010000u;
+/// A coarse page whose batch has come (`FLAG_REDRAW_COARSE`): it is drawn again when requested, at
+/// most `COARSE_REDRAWS_PER_FRAME` of these a frame.
+const ENTRY_STALE: u32 = 0x00020000u;
 
 /// A physical page that no entry owns.
 const NO_ENTRY: u32 = 0xFFFFFFFFu;
@@ -43,6 +49,11 @@ const FLAG_STATIC_SEPARATION: u32 = 2u;
 /// Uniform flag: the raster passes count their fragments that write a page and those that do not
 /// (debug statistics, an atomic per fragment).
 const FLAG_COUNT_FRAGMENTS: u32 = 4u;
+/// Uniform flag: meshlet pages have landed; `update_entries` turns `ENTRY_COARSE` into `ENTRY_STALE`.
+const FLAG_REDRAW_COARSE: u32 = 8u;
+
+/// The most stale pages drawn again in a frame: a redraw of everything at once would be a spike.
+const COARSE_REDRAWS_PER_FRAME: u32 = 128u;
 
 /// Render mask bits (all mips): a page under the cell is rendered this frame / its static casters are
 /// / it is requested this frame.

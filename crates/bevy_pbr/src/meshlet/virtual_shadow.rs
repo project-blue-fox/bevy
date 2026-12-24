@@ -209,12 +209,15 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
 /// Render world: invalidates virtual shadow map pages under meshlet instances that entered or left the
 /// GPU scene, or changed their box, since the last frame. The main world reports a meshlet caster when
 /// its asset is loaded, but the instance reaches the GPU scene frames later; pages rendered in between
-/// would stay cached without it.
+/// would stay cached without it. And has the pages drawn from too coarse geometry drawn again once
+/// finer pages have landed ([`CoarseRedrawClock`]).
 pub(crate) fn collect_meshlet_virtual_shadow_changes(
     instance_manager: Res<InstanceManager>,
     mut boxes: ResMut<crate::virtual_shadows::VirtualShadowCasterBoxes>,
     mut had_views: Local<bool>,
     mut last_texels: Local<Option<f32>>,
+    mut clock: Local<CoarseRedrawClock>,
+    pages: Option<Res<MeshletPages>>,
     lod_error: Res<MeshletLodError>,
     mut page_debug: ResMut<MeshletPageDebugState>,
     views: Query<(), With<ViewVirtualShadowMap>>,
@@ -224,6 +227,10 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
         | shadow_threshold_changed(&mut last_texels, lod_error.shadow_texels)
     {
         boxes.invalidate_all();
+    }
+    // After the frame's pages have landed and been patched in: the culls of this frame see them.
+    if pages.is_some_and(|pages| clock.tick(pages.landed())) {
+        boxes.redraw_coarse();
     }
     if views.is_empty() {
         *had_views = false;
@@ -243,14 +250,36 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
     *had_views = true;
 }
 
-/// When the cached shadow pages drawn from too coarse meshlet geometry are drawn again.
+/// When the cached shadow pages drawn from too coarse meshlet geometry (`ENTRY_COARSE`) are drawn
+/// again: after pages have landed, in batches while they keep landing and once after the last. Without
+/// a landed page there is no redraw, so a page whose geometry never comes (a full pool, a damaged
+/// file) costs nothing.
 #[derive(Default)]
-pub(crate) struct CoarseRedrawClock {}
+pub(crate) struct CoarseRedrawClock {
+    /// `MeshletPages::landed` of the last frame.
+    landed: u64,
+    /// While landed pages wait for their redraw: the frames since the first of them, and since the
+    /// last one.
+    waiting: Option<(u32, u32)>,
+}
 
 impl CoarseRedrawClock {
     /// Called once a frame with the pages that have landed so far: whether to redraw in this frame.
-    fn tick(&mut self, _landed: u64) -> bool {
-        false
+    fn tick(&mut self, landed: u64) -> bool {
+        let new = core::mem::replace(&mut self.landed, landed) != landed;
+        if new && self.waiting.is_none() {
+            self.waiting = Some((0, 0));
+        }
+        let Some((since_first, quiet)) = &mut self.waiting else {
+            return false;
+        };
+        *since_first += 1;
+        *quiet = if new { 0 } else { *quiet + 1 };
+        let due = *quiet >= COARSE_QUIET_FRAMES || *since_first >= COARSE_REDRAW_FRAMES;
+        if due {
+            self.waiting = None;
+        }
+        due
     }
 }
 
@@ -742,7 +771,11 @@ mod tests {
         let first = 2 + COARSE_REDRAW_FRAMES as usize - 1;
         assert_eq!(
             frames,
-            [first, first + COARSE_REDRAW_FRAMES as usize, 70 + COARSE_QUIET_FRAMES as usize]
+            [
+                first,
+                first + COARSE_REDRAW_FRAMES as usize,
+                70 + COARSE_QUIET_FRAMES as usize
+            ]
         );
     }
 

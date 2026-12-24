@@ -208,6 +208,8 @@ pub struct MeshletPages {
     /// Pages to load under [`MeshletPagePolicy::Everything`], in the order to load them.
     waiting: BTreeSet<(Reverse<u32>, u32, u32)>,
     resident_pages: u32,
+    /// Pages landed since the start: a reader knows from a new number that there is finer geometry.
+    landed: u64,
     /// Words to write into the pool, by their first word.
     writes: Vec<(u32, PageWords)>,
     /// Words to patch into the tables on the GPU, by table and word.
@@ -231,6 +233,7 @@ impl MeshletPages {
             next_mesh: 0,
             waiting: BTreeSet::new(),
             resident_pages: 0,
+            landed: 0,
             writes: Vec::new(),
             patches: Default::default(),
             patch_ready: false,
@@ -393,6 +396,7 @@ impl MeshletPages {
             );
         }
         self.resident_pages += 1;
+        self.landed += 1;
         self.waiting
             .remove(&(mesh.pages[id.page as usize].order, id.mesh, id.page));
         self.writes.push((slot, words));
@@ -688,6 +692,11 @@ impl MeshletPages {
 }
 
 impl MeshletPages {
+    /// Counts up with every page that lands.
+    pub(crate) fn landed(&self) -> u64 {
+        self.landed
+    }
+
     /// Changes whenever a mesh is uploaded or goes: numbers are never given twice.
     pub(crate) fn upload_signature(&self) -> (u32, usize) {
         (self.next_mesh, self.meshes.len())

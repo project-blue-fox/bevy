@@ -26,6 +26,15 @@
 //! (`raster.wesl`'s `selected_is_dynamic`). Without static separation there is one layer and every
 //! caster draws into every page rendered.
 //!
+//! # Coarse pages
+//!
+//! With meshlet geometry streaming a page can be drawn while a wanted geometry page is not resident
+//! yet. The meshlet cull marks such a page (`ENTRY_COARSE`, only pages that draw their static
+//! casters that frame: a dynamic caster is drawn every frame anyway). Once geometry pages have
+//! landed, the marked pages become `ENTRY_STALE` in batches and are drawn again when requested, at
+//! most `COARSE_REDRAWS_PER_FRAME` a frame; what is still missing marks them again. Without a
+//! landed page nothing is redrawn.
+//!
 //! The camera needs a [`DepthPrepass`]; [`VirtualShadowMapPlugin`] adds one to 3D cameras while a light
 //! has a virtual shadow map, and a [`NormalPrepass`] while it traces (the ray-traced filter): the
 //! screen-space projection (`projection`) then traces once per pixel into a mask that the lighting
@@ -235,6 +244,11 @@ pub struct VirtualShadowMapFrameStats {
     pub static_rendered: u32,
     /// Rendered pages that rendered only their dynamic casters (static separation).
     pub dynamic_rendered: u32,
+    /// Requested pages drawn from coarser meshlet geometry than asked for, whose geometry pages had
+    /// not landed or whose redraw is still waiting.
+    pub coarse: u32,
+    /// Coarse pages drawn again because meshlet pages had landed, since the map was made (wraps).
+    pub coarse_redrawn: u32,
     /// Dynamic standard-mesh casters seen by the preprocessing (static separation).
     pub standard_dynamic_instances: u32,
     /// Standard-mesh draws of static casters.
@@ -363,13 +377,16 @@ pub(crate) fn mask_level_size(pages_per_side: u32) -> u32 {
 const FLAG_INVALIDATE_ALL: u32 = 1;
 const FLAG_STATIC_SEPARATION: u32 = 2;
 const FLAG_COUNT_FRAGMENTS: u32 = 4;
+const FLAG_REDRAW_COARSE: u32 = 8;
 const LEVEL_FLAG_RESET: u32 = 1;
 /// Physical pages per row of the pool texture (8192 texels).
 const POOL_COLUMNS: u32 = 64;
 /// More changed casters than this in a frame invalidate every page.
 const MAX_INVALIDATIONS: usize = 4096;
 /// Size of `AllocState` in `management.wesl`, and the offsets of its fields read here.
-const ALLOC_STATE_SIZE: u64 = 116;
+const ALLOC_STATE_SIZE: u64 = 128;
+/// The bytes of `AllocState` cleared every frame: all but its last word, `coarse_redrawn`.
+const ALLOC_CLEARED_SIZE: u64 = ALLOC_STATE_SIZE - 4;
 const ALLOC_DISPATCH_OFFSET: u64 = 76;
 const CLEAR_DISPATCH_OFFSET: u64 = 88;
 /// Bytes of raster counters read back after the page statistics.
@@ -390,7 +407,7 @@ const READBACK_SIZE: u64 = ALLOC_STATE_SIZE + RASTER_STATS_SIZE + STANDARD_STATS
 /// [`ShadowCasterChanges`], plus what render-world code adds before [`VirtualShadowSystems::Prepare`]
 /// (meshlet instances that appear in or leave the GPU scene, which can lag the main world's change).
 #[derive(Resource, Default)]
-pub struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>, bool);
+pub struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>, bool, bool);
 
 impl VirtualShadowCasterBoxes {
     /// Marks the pages under `world_box` stale in every virtual shadow map this frame.
@@ -402,6 +419,12 @@ impl VirtualShadowCasterBoxes {
     /// all casters rasterize (their LOD threshold), so that cached and fresh pages do not mix.
     pub fn invalidate_all(&mut self) {
         self.1 = true;
+    }
+
+    /// Renders the pages marked coarse (`ENTRY_COARSE`) again, a few a frame: geometry that was
+    /// missing when they were drawn may be there now.
+    pub(crate) fn redraw_coarse(&mut self) {
+        self.2 = true;
     }
 }
 
@@ -465,6 +488,7 @@ fn extract_virtual_shadow_views(
 ) {
     boxes.0.clear();
     boxes.1 = false;
+    boxes.2 = false;
     boxes.0.extend(changes.boxes.iter().copied());
     let supported = pipelines.is_some();
     for (
@@ -943,13 +967,13 @@ fn prepare_virtual_shadow_maps(
                 let standard = &r[RASTER_STATS_SIZE as usize / 4..];
                 bevy_log::debug!(
                     "virtual shadow pages: requested {} cached {} rendered {} (static {} dynamic-only {}) \
-                     allocated {} overflow {}; \
+                     allocated {} overflow {} coarse {} (redrawn so far {}); \
                      meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {} masked sw {}) \
                      dropped {}; \
                      standard: instances tested {} drawn {} dropped {} dynamic instances {} \
                      static draws {} dynamic draws {} split draws {}; \
                      fragments written/discarded: standard {}/{} meshlet hw {}/{}",
-                    w[25], w[26], w[1], w[27], w[28], w[0], w[2], r[20], r[21], r[22], r[13], r[17],
+                    w[25], w[26], w[1], w[27], w[28], w[0], w[2], w[29], w[31], r[20], r[21], r[22], r[13], r[17],
                     r[26], r[3], standard[0], standard[1], standard[2], standard[3], standard[4], standard[5],
                     standard[6], standard[8], standard[9], standard[10], standard[11]
                 );
@@ -970,6 +994,8 @@ fn prepare_virtual_shadow_maps(
                     standard_draws_dropped: standard[2],
                     static_rendered: w[27],
                     dynamic_rendered: w[28],
+                    coarse: w[29],
+                    coarse_redrawn: w[31],
                     standard_dynamic_instances: standard[3],
                     standard_static_draws: standard[4],
                     standard_dynamic_draws: standard[5],
@@ -1017,6 +1043,9 @@ fn prepare_virtual_shadow_maps(
             || state.incomplete.swap(false, Ordering::Relaxed)
         {
             flags |= FLAG_INVALIDATE_ALL;
+        }
+        if boxes.2 {
+            flags |= FLAG_REDRAW_COARSE;
         }
         let mut levels = [GpuVirtualShadowLevel::default(); VSM_MAX_LEVELS as usize];
         for (index, level) in clipmap.levels.iter().enumerate() {
@@ -1248,7 +1277,7 @@ pub fn virtual_shadow_page_management(
 
     let encoder = ctx.command_encoder();
     encoder.push_debug_group("virtual_shadow_page_management");
-    encoder.clear_buffer(&gpu.alloc, 0, None);
+    encoder.clear_buffer(&gpu.alloc, 0, Some(ALLOC_CLEARED_SIZE));
     encoder.clear_buffer(&gpu.standard_stats, 0, None);
     // The page management's dispatches, in order: one compute pass; with GPU timers one pass per
     // label, so that their times show apart. The entry update (and invalidation, both a few
@@ -1445,8 +1474,8 @@ mod tests {
 
     #[test]
     fn alloc_state_offsets_match_the_shader() {
-        // u32 fields: new_request_count .. dynamic_render_count (29 words).
-        assert_eq!(ALLOC_STATE_SIZE, 29 * 4);
+        // u32 fields: new_request_count .. coarse_redrawn (32 words).
+        assert_eq!(ALLOC_STATE_SIZE, 32 * 4);
         assert_eq!(ALLOC_DISPATCH_OFFSET, 19 * 4);
         assert_eq!(CLEAR_DISPATCH_OFFSET, 22 * 4);
     }
