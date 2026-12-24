@@ -55,7 +55,7 @@ pub use caster_changes::{
 };
 pub use kept_shadows::{
     faces_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap, KeptShadowStats,
-    PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES,
+    PointShadowFaceBudget, PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES,
 };
 pub use virtual_shadow::{
     classify_animated_shadow_casters, AnimatedShadowCaster, DynamicShadowCaster,
@@ -183,6 +183,7 @@ impl Plugin for LightPlugin {
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
             .init_resource::<PointShadowSlots>()
+            .init_resource::<PointShadowFaceBudget>()
             .init_resource::<KeptPointShadows>()
             .init_resource::<KeptShadowStats>()
             .init_resource::<PointShadowRedraws>()

@@ -19,6 +19,7 @@ impl Scene {
             .init_resource::<KeptShadowStats>()
             .init_resource::<PointShadowSlots>()
             .init_resource::<PointShadowRedraws>()
+            .init_resource::<PointShadowFaceBudget>()
             .init_resource::<PointLightShadowMap>()
             .add_systems(
                 Update,
@@ -29,7 +30,11 @@ impl Scene {
                 )
                     .chain(),
             );
-        let view = app.world_mut().spawn(VisibleEntities::default()).id();
+        // The camera at the origin.
+        let view = app
+            .world_mut()
+            .spawn((VisibleEntities::default(), GlobalTransform::default()))
+            .id();
         let mut scene = Self {
             app,
             view,
@@ -282,4 +287,90 @@ fn the_render_world_can_ask_for_faces_again() {
         .push(light, mask(&[NEG_X]));
     assert_eq!(scene.frame(), [mask(&[NEG_X])]);
     assert_eq!(scene.frame(), [0]);
+}
+
+impl Scene {
+    fn budget(&mut self, faces: u32) {
+        self.app.world_mut().resource_mut::<PointShadowFaceBudget>().0 = faces;
+    }
+}
+
+fn faces_in(drawn: &[u8]) -> u32 {
+    drawn.iter().map(|faces| faces.count_ones()).sum()
+}
+
+#[test]
+fn no_frame_draws_more_faces_than_the_budget() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0, Vec3::X * 80.0]);
+    scene.budget(4);
+    let mut drawn = [0u8; 3];
+    // 18 faces at 4 a frame.
+    for _ in 0..5 {
+        let frame = scene.frame();
+        assert!(faces_in(&frame) <= 4, "{frame:?}");
+        assert_eq!(scene.stats().faces_drawn, faces_in(&frame));
+        for (all, now) in drawn.iter_mut().zip(frame) {
+            assert_eq!(*all & now, 0, "no face twice while others wait");
+            *all |= now;
+        }
+    }
+    assert_eq!(drawn, [ALL_FACES; 3]);
+    assert_eq!(scene.frame(), [0, 0, 0]);
+    assert_eq!(scene.stats().faces_waiting, 0);
+}
+
+#[test]
+fn the_nearest_and_largest_light_is_drawn_first() {
+    // Spawned farthest first: the order comes from the camera, not from the entities.
+    let mut scene = Scene::new(&[Vec3::X * 60.0, Vec3::X * 30.0, Vec3::X * 20.0]);
+    let large = scene.lights[1];
+    scene
+        .app
+        .world_mut()
+        .get_mut::<PointLight>(large)
+        .unwrap()
+        .range = 25.0;
+    scene.budget(6);
+    assert_eq!(scene.frame(), [0, ALL_FACES, 0]);
+    assert_eq!(scene.stats().faces_waiting, 12);
+    assert_eq!(scene.frame(), [0, 0, ALL_FACES]);
+    assert_eq!(scene.frame(), [ALL_FACES, 0, 0]);
+    assert_eq!(scene.frame(), [0, 0, 0]);
+}
+
+#[test]
+fn a_face_that_waits_is_drawn_within_a_bound_beside_a_moving_caster() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0]);
+    // It reaches all six faces of the near light and deforms: they are stale again after every draw.
+    let hero = scene.add_crate(Vec3::X * 5.0);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(hero)
+        .insert(DynamicShadowCaster);
+    scene.budget(6);
+    let mut far = 0u8;
+    // What a face waits before it goes first, plus the frames for all faces.
+    for _ in 0..=PointShadowFaceBudget::PATIENCE + 2 {
+        let frame = scene.frame();
+        assert!(faces_in(&frame) <= 6, "{frame:?}");
+        far |= frame[1];
+    }
+    assert_eq!(far, ALL_FACES);
+}
+
+#[test]
+fn faces_out_of_view_take_nothing_of_the_budget_and_none_draws_none() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0]);
+    scene.budget(6);
+    scene.look_at(alloc::vec![scene.lights[1]]);
+    assert_eq!(scene.frame(), [0, ALL_FACES]);
+    scene.budget(0);
+    scene.look_at(alloc::vec![scene.lights[0]]);
+    for _ in 0..3 {
+        assert_eq!(scene.frame(), [0, 0]);
+    }
+    assert_eq!(scene.stats().faces_waiting, 6);
+    scene.budget(6);
+    assert_eq!(scene.frame(), [ALL_FACES, 0]);
 }

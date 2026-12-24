@@ -7,6 +7,9 @@
 //! left, moved or changed ([`ShadowCasterChanges`]). Colour and intensity do not count, so a
 //! flickering flame redraws nothing.
 //!
+//! [`PointShadowFaceBudget`] bounds the faces drawn in one frame; a stale face that has to wait shows
+//! its old map.
+//!
 //! Casters that deform without moving (skinned, morphed, [`DynamicShadowCaster`]) count as changed
 //! in every frame. Casters animated only in a shader (wind) count as still and keep the pose of the
 //! last redraw. Changes to a caster's material are not seen.
@@ -53,6 +56,25 @@ impl Default for PointShadowSlots {
     }
 }
 
+/// The most faces of kept maps drawn in one frame. A stale face that does not fit keeps its old map
+/// and waits: the lights that look largest from the camera go first, and a face that has waited
+/// [`Self::PATIENCE`] frames goes before all others. Without a limit (the default) every stale face
+/// of a light in view is drawn at once.
+#[derive(Resource, Reflect, Clone, Copy, Debug, PartialEq)]
+#[reflect(Resource, Default, Clone, PartialEq)]
+pub struct PointShadowFaceBudget(pub u32);
+
+impl PointShadowFaceBudget {
+    /// Frames a stale face of a light in view waits before it goes before every younger one.
+    pub const PATIENCE: u32 = 8;
+}
+
+impl Default for PointShadowFaceBudget {
+    fn default() -> Self {
+        Self(u32::MAX)
+    }
+}
+
 /// Written by [`update_kept_point_shadows`] on every light that keeps its map.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointShadowFaces {
@@ -76,7 +98,8 @@ pub struct KeptShadowStats {
     pub faces_drawn: u32,
     /// Faces whose kept map is used.
     pub faces_kept: u32,
-    /// Faces that need a draw but get none: their light lights nothing in view or has no slot.
+    /// Faces that need a draw but get none: their light lights nothing in view or has no slot, or
+    /// the frame's budget is used up.
     pub faces_waiting: u32,
 }
 
@@ -106,6 +129,8 @@ struct KeptLight {
     slot: u32,
     state: Option<LightState>,
     dirty: u8,
+    /// Frames each stale face has waited for the budget.
+    waited: [u32; 6],
 }
 
 /// The slots and the state of every light that keeps its map.
@@ -134,6 +159,26 @@ pub fn faces_touched(
         .fold(0, |faces, (face, _)| faces | 1 << face)
 }
 
+/// A stale face that could be drawn this frame.
+struct Candidate {
+    light: Entity,
+    face: usize,
+    /// Frames it has waited, if it has waited long enough to go first; else 0.
+    overdue: u32,
+    /// How large the light looks from the camera.
+    score: f32,
+}
+
+/// How large the lit ball of a light with `range` at `position` looks from the nearest of `cameras`.
+fn light_score(position: Vec3A, range: f32, cameras: &[Vec3A]) -> f32 {
+    let distance_squared = cameras
+        .iter()
+        .map(|camera| camera.distance_squared(position))
+        .reduce(f32::min)
+        .unwrap_or(0.0);
+    range * range / distance_squared.max(1.0)
+}
+
 /// Gives lights with [`KeptShadowMap`] their slots and decides which faces are drawn this frame.
 pub fn update_kept_point_shadows(
     mut commands: Commands,
@@ -143,7 +188,8 @@ pub fn update_kept_point_shadows(
     map: Res<PointLightShadowMap>,
     changes: Res<ShadowCasterChanges>,
     redraws: Res<PointShadowRedraws>,
-    views: Query<&VisibleEntities>,
+    budget: Res<PointShadowFaceBudget>,
+    views: Query<(&VisibleEntities, Option<&GlobalTransform>)>,
     lights: Query<
         (
             Entity,
@@ -181,11 +227,16 @@ pub fn update_kept_point_shadows(
     }
 
     // The lights `check_point_light_mesh_visibility` looks at: only their casters are collected.
-    let in_view: bevy_ecs::entity::EntityHashSet = views
-        .iter()
-        .flat_map(|view| view.get(TypeId::of::<ClusterVisibilityClass>()))
-        .copied()
-        .collect();
+    let mut in_view = bevy_ecs::entity::EntityHashSet::default();
+    let mut cameras: Vec<Vec3A> = Vec::new();
+    for (view, transform) in &views {
+        let lights = view.get(TypeId::of::<ClusterVisibilityClass>());
+        if lights.is_empty() {
+            continue;
+        }
+        in_view.extend(lights.iter().copied());
+        cameras.extend(transform.map(GlobalTransform::translation_vec3a));
+    }
 
     let capacity = slots.0;
     for light in kept.0.values_mut() {
@@ -233,6 +284,7 @@ pub fn update_kept_point_shadows(
             slot,
             state: None,
             dirty: ALL_FACES,
+            waited: [0; 6],
         });
         light.slot = slot;
         light.state = None;
@@ -255,7 +307,7 @@ pub fn update_kept_point_shadows(
             .collect()
     };
 
-    *stats = KeptShadowStats::default();
+    let mut candidates: Vec<Candidate> = Vec::new();
     for (&entity, light) in &mut kept.0 {
         let Ok((_, point_light, transform, frusta, layers)) = lights.get(entity) else {
             continue;
@@ -278,12 +330,55 @@ pub fn update_kept_point_shadows(
             light.dirty |= faces_touched(frusta, state.position, state.range, world_box);
         }
 
-        let has_slot = light.slot != PointShadowFaces::NO_SLOT;
-        let draw = if has_slot && in_view.contains(&entity) {
-            core::mem::take(&mut light.dirty)
-        } else {
-            0
+        if light.slot != PointShadowFaces::NO_SLOT && in_view.contains(&entity) {
+            let score = light_score(state.position, state.range, &cameras);
+            for face in 0..6 {
+                if light.dirty & (1 << face) != 0 {
+                    let waited = light.waited[face];
+                    candidates.push(Candidate {
+                        light: entity,
+                        face,
+                        overdue: if waited >= PointShadowFaceBudget::PATIENCE {
+                            waited
+                        } else {
+                            0
+                        },
+                        score,
+                    });
+                }
+            }
+        }
+    }
+
+    // Those that have waited longest first, then those of the lights that look largest. Faces of
+    // one light stay together: a map is shown only once all six are drawn.
+    candidates.sort_unstable_by(|a, b| {
+        b.overdue
+            .cmp(&a.overdue)
+            .then(b.score.total_cmp(&a.score))
+            .then(a.light.cmp(&b.light))
+            .then(a.face.cmp(&b.face))
+    });
+    let mut drawn = EntityHashMap::<u8>::default();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(light) = kept.0.get_mut(&candidate.light) else {
+            continue;
         };
+        if index < budget.0 as usize {
+            *drawn.entry(candidate.light).or_default() |= 1 << candidate.face;
+            light.dirty &= !(1 << candidate.face);
+            light.waited[candidate.face] = 0;
+        } else {
+            light.waited[candidate.face] = light.waited[candidate.face].saturating_add(1);
+        }
+    }
+
+    *stats = KeptShadowStats::default();
+    for (&entity, light) in &kept.0 {
+        if !lights.contains(entity) {
+            continue;
+        }
+        let draw = drawn.get(&entity).copied().unwrap_or(0);
         stats.faces_drawn += draw.count_ones();
         stats.faces_waiting += light.dirty.count_ones();
         stats.faces_kept += 6 - draw.count_ones() - light.dirty.count_ones();
