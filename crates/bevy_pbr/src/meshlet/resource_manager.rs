@@ -555,10 +555,10 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
                         texture_storage_2d(TextureFormat::R64Uint, StorageTextureAccess::Atomic),
                         uniform_buffer::<ViewUniform>(true),
                         // The raster bins
-                        storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                     ),
                 ),
@@ -574,13 +574,13 @@ impl ResourceManager {
                             storage_buffer_read_only_sized(false, None),
                             storage_buffer_read_only_sized(false, None),
                             storage_buffer_read_only_sized(false, None),
+                            storage_buffer_read_only_sized(false, None),
                             texture_storage_2d(
                                 TextureFormat::R32Uint,
                                 StorageTextureAccess::Atomic,
                             ),
                             uniform_buffer::<ViewUniform>(true),
                             // The raster bins
-                            storage_buffer_read_only_sized(false, None),
                             storage_buffer_read_only_sized(false, None),
                         ),
                     ),
