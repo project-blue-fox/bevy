@@ -7,11 +7,12 @@ use bevy_ecs::{
     resource::Resource,
     system::{Commands, Res, ResMut},
 };
+use bevy_shader::ShaderCacheError;
 use bevy_render::{
     render_resource::{
         binding_types::{storage_buffer_read_only_sized, storage_buffer_sized},
         BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindingResource, BufferInitDescriptor,
-        BufferUsages, CachedComputePipelineId, CommandEncoderDescriptor, ComputePassDescriptor,
+        BufferUsages, CachedComputePipelineId, CachedPipelineState, CommandEncoderDescriptor, ComputePassDescriptor,
         ComputePipeline, ComputePipelineDescriptor, PipelineCache, ShaderStages,
     },
     renderer::{RenderDevice, RenderQueue},
@@ -67,6 +68,13 @@ pub fn flush_meshlet_pages(
 ) {
     let pipeline = pipeline_cache.get_compute_pipeline(patch_pipeline.pipeline);
     pages.set_patch_ready(pipeline.is_some());
+    // A shader that is still loading is an error too, and passes.
+    if let CachedPipelineState::Err(
+        error @ (ShaderCacheError::ProcessShaderError(_) | ShaderCacheError::CreateShaderModule(_)),
+    ) = pipeline_cache.get_compute_pipeline_state(patch_pipeline.pipeline)
+    {
+        error_once!("The meshlet page patch pipeline failed, meshlet meshes stay coarse: {error}");
+    }
     pages.fill();
     pages.write(&render_queue);
     if let Some(pipeline) = pipeline

@@ -249,6 +249,18 @@ impl MeshletPages {
         self.policy = policy;
     }
 
+    /// Whether pages can be loaded and evicted. Not while the pipeline that patches the tables is not
+    /// compiled: [`MeshletPageError::NotReady`].
+    pub fn is_ready(&self) -> bool {
+        self.patch_ready
+    }
+
+    /// Changes whenever a mesh is uploaded or unloaded, so that whoever follows the meshes does not have
+    /// to list them each frame.
+    pub fn mesh_set(&self) -> (u32, usize) {
+        (self.next_mesh, self.meshes.len())
+    }
+
     /// Takes effect if the pool has not been made.
     pub(crate) fn set_budget(&mut self, bytes: u64) {
         self.budget = bytes;
