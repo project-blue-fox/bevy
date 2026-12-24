@@ -294,7 +294,10 @@ fn the_render_world_can_ask_for_faces_again() {
 
 impl Scene {
     fn budget(&mut self, faces: u32) {
-        self.app.world_mut().resource_mut::<PointShadowFaceBudget>().0 = faces;
+        self.app
+            .world_mut()
+            .resource_mut::<PointShadowFaceBudget>()
+            .0 = faces;
     }
 }
 
@@ -453,7 +456,10 @@ fn spot_and_point_lights_have_slots_of_their_own_and_share_the_budget() {
     let mut scene = Scene::new(&[Vec3::X * 5.0]);
     scene.add_spot(Vec3::X * 40.0);
     scene.budget(6);
-    assert_eq!((scene.frame(), scene.stats().faces_waiting), (alloc::vec![ALL_FACES, 0], 1));
+    assert_eq!(
+        (scene.frame(), scene.stats().faces_waiting),
+        (alloc::vec![ALL_FACES, 0], 1)
+    );
     assert_eq!(scene.frame(), [0, 1]);
     assert_eq!((scene.slot(0), scene.slot(1)), (0, 0));
 }

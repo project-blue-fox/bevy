@@ -329,7 +329,7 @@ pub fn update_kept_point_shadows(
     let redraws = core::mem::take(&mut *redraws.0.lock().unwrap());
     for (entity, asked) in redraws {
         if let Some(light) = kept.0.get_mut(&entity) {
-            light.dirty |= asked;
+            light.dirty |= asked & all_faces(light.spot);
         }
     }
 

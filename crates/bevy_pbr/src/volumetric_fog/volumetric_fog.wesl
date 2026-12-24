@@ -508,7 +508,7 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
     return sample_shadow_map(
         shadow_uv,
         depth,
-        i32(light_id) + lights.spot_light_shadowmap_offset,
+        i32((*light).flags >> 16u) + lights.spot_light_shadowmap_offset,
         frag_coord_xy,
         SPOT_SHADOW_TEXEL_SIZE
     );

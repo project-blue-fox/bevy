@@ -1,12 +1,16 @@
-//! The render world's half of kept point shadow maps ([`bevy_light::KeptShadowMap`]): which
-//! layers of the cube array hold a light's faces, and whether a face was drawn with all it needs.
+//! The render world's half of kept shadow maps ([`bevy_light::KeptShadowMap`]): which layers of
+//! the cube array hold a point light's faces and which of the directional array a spot light's map,
+//! and whether a face was drawn with all it needs.
 //! The main world decides which faces are drawn ([`bevy_light::update_kept_point_shadows`]).
 
+use bevy_camera::primitives::{CubemapFrusta, Frustum};
 use bevy_ecs::{
     prelude::*,
     system::{SystemParam, SystemState},
 };
-use bevy_light::{PointLight, PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES};
+use bevy_light::{
+    PointLight, PointShadowFaces, PointShadowRedraws, PointShadowSlots, SpotLight, ALL_FACES,
+};
 use bevy_platform::collections::HashSet;
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
@@ -28,6 +32,8 @@ use crate::{
 pub struct ExtractedKeptShadow {
     pub slot: u32,
     pub draw: u8,
+    /// A spot light: its slot is among the spot maps.
+    pub spot: bool,
 }
 
 /// A face view of a light that keeps its map: it is shared by all cameras and drawn once.
@@ -37,16 +43,22 @@ pub struct KeptShadowView;
 pub fn extract_kept_point_shadows(
     mut commands: Commands,
     slots: Extract<Res<PointShadowSlots>>,
-    lights: Extract<Query<(RenderEntity, &PointShadowFaces), With<PointLight>>>,
+    lights: Extract<
+        Query<
+            (RenderEntity, &PointShadowFaces, Has<SpotLight>),
+            Or<(With<PointLight>, With<SpotLight>)>,
+        >,
+    >,
     extracted: Query<Entity, With<ExtractedKeptShadow>>,
 ) {
     commands.insert_resource(**slots);
     let mut kept = HashSet::<Entity>::default();
-    for (render_entity, faces) in &lights {
+    for (render_entity, faces, spot) in &lights {
         if let Ok(mut entity) = commands.get_entity(render_entity) {
             entity.insert(ExtractedKeptShadow {
                 slot: faces.slot,
                 draw: faces.draw,
+                spot,
             });
             kept.insert(render_entity);
         }
@@ -70,25 +82,39 @@ pub struct KeptLayerRecord {
     drawn_error: [f32; 6],
 }
 
-/// The point light shadow map array as the last frames left it.
-#[derive(Resource, Default)]
-pub struct KeptShadowLayers {
+/// One shadow map array with slots of `FACES` as the last frames left it.
+#[derive(Default)]
+pub struct KeptArray<const FACES: u8> {
     texture: Option<TextureId>,
-    /// Cubes in front of the lights without kept maps.
+    /// The layer of the first slot (spot maps lie behind the cascades).
+    base: u32,
+    /// Cubes in front of the point lights without kept maps, or the slots of the kept spot lights.
     pub(crate) offset: u32,
-    /// Cubes held for lights without kept maps: only grows, so that the array keeps its size.
+    /// Places held for lights without kept maps: only grows, so that the array keeps its size.
     pub(crate) reserved_unkept: u32,
     pub(crate) lights: MainEntityHashMap<KeptLayerRecord>,
 }
 
-impl KeptShadowLayers {
+impl<const FACES: u8> KeptArray<FACES> {
+    fn forget(&mut self) {
+        for record in self.lights.values_mut() {
+            record.valid = 0;
+        }
+    }
+
     /// Forgets all content if the array is another texture than last frame's.
     pub(crate) fn begin_frame(&mut self, texture: TextureId) {
         if self.texture != Some(texture) {
             self.texture = Some(texture);
-            for record in self.lights.values_mut() {
-                record.valid = 0;
-            }
+            self.forget();
+        }
+    }
+
+    /// Forgets all content if the slots start at another layer than last frame.
+    pub(crate) fn set_base(&mut self, base: u32) {
+        if self.base != base {
+            self.base = base;
+            self.forget();
         }
     }
 
@@ -110,15 +136,22 @@ impl KeptShadowLayers {
             record.valid = 0;
         }
         record.valid |= draw;
-        ALL_FACES & !record.valid
+        FACES & !record.valid
     }
 
     /// Whether every face of `light` holds a map.
     pub(crate) fn complete(&self, light: MainEntity) -> bool {
         self.lights
             .get(&light)
-            .is_some_and(|record| record.valid == ALL_FACES)
+            .is_some_and(|record| record.valid == FACES)
     }
+}
+
+/// The point light shadow map array and the spot maps of the directional one.
+#[derive(Resource, Default)]
+pub struct KeptShadowLayers {
+    pub(crate) cubes: KeptArray<ALL_FACES>,
+    pub(crate) spots: KeptArray<1>,
 }
 
 fn is_compiling(state: &CachedPipelineState) -> bool {
@@ -181,12 +214,16 @@ pub fn check_kept_shadow_faces(world: &mut World, state: &mut SystemState<KeptSh
         || preprocess_pipelines.is_some_and(|p| p.pipelines_are_loaded(&pipeline_cache, &support));
 
     for (light_entity, view) in &views {
-        let LightEntity::Point { face_index, .. } = *light_entity else {
-            continue;
-        };
         let retained: RetainedViewEntity = view.retained_view_entity;
         let light = retained.main_entity;
-        let Some(record) = layers.lights.get_mut(&light) else {
+        let (record, face_index) = match *light_entity {
+            LightEntity::Point { face_index, .. } => {
+                (layers.cubes.lights.get_mut(&light), face_index)
+            }
+            LightEntity::Spot { .. } => (layers.spots.lights.get_mut(&light), 0),
+            LightEntity::Directional { .. } => continue,
+        };
+        let Some(record) = record else {
             continue;
         };
         let face = 1u8 << face_index;
@@ -231,7 +268,8 @@ pub fn redraw_for_late_meshlets(
     lights: Query<(
         &MainEntity,
         &crate::ExtractedPointLight,
-        &bevy_camera::primitives::CubemapFrusta,
+        Option<&CubemapFrusta>,
+        Option<&Frustum>,
     )>,
 ) {
     let Some(instances) = instances else {
@@ -241,13 +279,31 @@ pub fn redraw_for_late_meshlets(
     if boxes.is_empty() {
         return;
     }
-    for (main_entity, light, frusta) in &lights {
-        let Some(record) = layers.lights.get(main_entity) else {
+    for (main_entity, light, cube, cone) in &lights {
+        let position = light.transform.translation().into();
+        let spot = light.spot_light_angles.is_some();
+        let record = if spot {
+            layers.spots.lights.get(main_entity)
+        } else {
+            layers.cubes.lights.get(main_entity)
+        };
+        let Some(record) = record else {
             continue;
         };
-        let position = light.transform.translation().into();
         let touched = boxes.iter().fold(0, |faces, world_box| {
-            faces | bevy_light::faces_touched(frusta, position, light.range, world_box)
+            faces
+                | match (cube, cone) {
+                    (Some(frusta), _) if !spot => {
+                        bevy_light::faces_touched(frusta, position, light.range, world_box)
+                    }
+                    (_, Some(frustum)) if spot => u8::from(bevy_light::map_touched(
+                        frustum,
+                        position,
+                        light.range,
+                        world_box,
+                    )),
+                    _ => 0,
+                }
         });
         // The faces that run this frame draw them anyway.
         let faces = touched & record.valid & !record.rooted;
@@ -267,7 +323,7 @@ mod tests {
 
     #[test]
     fn a_light_counts_as_complete_only_with_all_faces_in_its_own_layers() {
-        let mut layers = KeptShadowLayers::default();
+        let mut layers = KeptArray::<ALL_FACES>::default();
         let texture = TextureId::new();
         layers.begin_frame(texture);
 
@@ -291,7 +347,7 @@ mod tests {
 
     #[test]
     fn a_light_whose_layers_another_drew_into_holds_no_map() {
-        let mut layers = KeptShadowLayers::default();
+        let mut layers = KeptArray::<ALL_FACES>::default();
         layers.begin_frame(TextureId::new());
         layers.draw(light(1), 0, ALL_FACES);
         // The other takes the slot and, with a budget, draws one face of it so far.
@@ -303,11 +359,24 @@ mod tests {
 
     #[test]
     fn a_light_that_takes_a_slot_without_drawing_leaves_its_layers() {
-        let mut layers = KeptShadowLayers::default();
+        let mut layers = KeptArray::<ALL_FACES>::default();
         layers.begin_frame(TextureId::new());
         layers.draw(light(1), 0, ALL_FACES);
         layers.draw(light(2), 0, 0);
         layers.draw(light(1), 0, 0);
         assert!(layers.complete(light(1)));
+    }
+
+    #[test]
+    fn spot_maps_are_forgotten_when_the_cascades_move_them() {
+        let mut maps = KeptArray::<1>::default();
+        maps.begin_frame(TextureId::new());
+        maps.set_base(4);
+        maps.draw(light(1), 0, 1);
+        maps.set_base(4);
+        assert!(maps.complete(light(1)));
+        maps.set_base(3);
+        assert!(!maps.complete(light(1)));
+        assert_eq!(maps.draw(light(1), 0, 0), 1);
     }
 }

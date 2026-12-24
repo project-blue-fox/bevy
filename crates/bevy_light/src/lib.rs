@@ -54,8 +54,9 @@ pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
 };
 pub use kept_shadows::{
-    faces_touched, map_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap, KeptShadowStats,
-    PointShadowFaceBudget, PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES,
+    faces_touched, map_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap,
+    KeptShadowStats, PointShadowFaceBudget, PointShadowFaces, PointShadowRedraws, PointShadowSlots,
+    ALL_FACES,
 };
 pub use virtual_shadow::{
     classify_animated_shadow_casters, AnimatedShadowCaster, DynamicShadowCaster,
