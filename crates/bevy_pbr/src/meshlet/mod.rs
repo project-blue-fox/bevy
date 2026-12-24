@@ -91,7 +91,7 @@ use self::{
         meshlet_deferred_gbuffer_prepass, meshlet_main_opaque_pass, meshlet_prepass,
     },
     meshlet_mesh_manager::perform_pending_meshlet_mesh_writes,
-    page_flush::{flush_meshlet_pages, init_meshlet_patch_pipeline},
+    page_flush::{check_meshlet_patch_pipeline, flush_meshlet_pages, init_meshlet_patch_pipeline},
     pipelines::*,
     resource_manager::{
         prepare_meshlet_per_frame_resources, prepare_meshlet_view_bind_groups,
@@ -373,6 +373,9 @@ impl Plugin for MeshletPlugin {
                     requests::prepare_meshlet_page_requests
                         .in_set(MeshletPageSystems::Requests)
                         .run_if(resource_exists::<ResourceManager>)
+                        .run_if(resource_exists::<MeshletPages>),
+                    check_meshlet_patch_pipeline
+                        .in_set(MeshletPageSystems::Requests)
                         .run_if(resource_exists::<MeshletPages>),
                     random_pages::hold_random_meshlet_pages
                         .in_set(MeshletPageSystems::Plan)

@@ -16,7 +16,7 @@ use bevy_ecs::{
 use bevy_platform::sync::Mutex;
 use bevy_render::{
     render_resource::{Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, MapMode},
-    renderer::{PendingCommandBuffers, RenderDevice},
+    renderer::{PendingCommandBuffers, RenderDevice, RenderQueue},
 };
 use bevy_tasks::ComputeTaskPool;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -84,6 +84,15 @@ struct RequestSlots {
 }
 
 impl RequestSlots {
+    /// Whether a mesh of these slots is not among `now`: its slots may be another mesh's since.
+    fn lost_a_mesh(&self, now: &RequestSlots) -> bool {
+        self.meshes.iter().any(|slots| {
+            now.meshes
+                .binary_search_by_key(&slots.mesh, |other| other.mesh)
+                .is_err()
+        })
+    }
+
     /// The pages of a request array and their priorities, sorted by page: a page has the largest
     /// priority of its groups.
     fn pages(&self, requests: &[u32]) -> Vec<(MeshletPageId, u32)> {
@@ -259,6 +268,7 @@ pub(crate) fn prepare_meshlet_page_requests(
     pages: Res<MeshletPages>,
     debug: Res<MeshletPageDebugState>,
     render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
 ) {
     let finished = core::mem::take(&mut *readback.finished.lock().unwrap());
     if !finished.is_empty() {
@@ -285,6 +295,7 @@ pub(crate) fn prepare_meshlet_page_requests(
     let sizes = debug.log_wanted_every() != 0;
     // Asked every frame, so it must not walk the meshes.
     let signature = Some((pages.upload_signature(), sizes));
+    let mut lost = false;
     if readback.signature != signature {
         readback.signature = signature;
         let known = &readback.meshes.meshes;
@@ -313,13 +324,24 @@ pub(crate) fn prepare_meshlet_page_requests(
                 })
             })
             .collect();
-        readback.meshes = Arc::new(RequestSlots { meshes });
+        let meshes = RequestSlots { meshes };
+        lost = readback.meshes.lost_a_mesh(&meshes);
+        readback.meshes = Arc::new(meshes);
     }
 
     let classes = if sizes { REQUEST_CLASSES } else { 1 };
-    resource_manager
-        .capacity
-        .size_request_arrays(pages.node_count() * 8, classes, &render_device);
+    resource_manager.capacity.size_request_arrays(
+        pages.node_count() * 8,
+        classes,
+        &render_device,
+        &render_queue,
+    );
+    // Marks that waited for a free staging buffer would be read as those of the mesh that has their slots now.
+    if lost {
+        resource_manager
+            .capacity
+            .clear_request_arrays(&render_device, &render_queue);
+    }
 }
 
 /// Logs what each kind of view asked for since the last log, which is what a loader that holds pages
@@ -534,6 +556,18 @@ mod tests {
             (4, 70),
             "with the parents of mesh 4's page 2"
         );
+    }
+
+    /// Marks of an unloaded mesh must not be read as those of the mesh that gets its slots.
+    #[test]
+    fn a_mesh_that_left_the_slots_is_noticed() {
+        let slots = |ids: &[u32]| RequestSlots {
+            meshes: ids.iter().map(|&id| mesh(id, 0, &[0])).collect(),
+        };
+        assert!(slots(&[1, 2]).lost_a_mesh(&slots(&[2])));
+        assert!(slots(&[1]).lost_a_mesh(&slots(&[2])));
+        assert!(!slots(&[1, 2]).lost_a_mesh(&slots(&[1, 2, 3])));
+        assert!(!slots(&[]).lost_a_mesh(&slots(&[1])));
     }
 
     #[test]
