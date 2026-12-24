@@ -1,5 +1,5 @@
 //! The arithmetic of the page pool of geometry streaming (engine
-//! `docs/superpowers/specs/2026-12-24-geometry-streaming-design.md`, package P2): where root blocks and
+//! `docs/superpowers/specs/2026-12-24-geometry-streaming-design.md`): where root blocks and
 //! pages lie in the one payload buffer, and which words of the BVH, cull data and cluster record tables
 //! change when a page lands or leaves. No GPU work happens here; `page_state.rs` does that.
 

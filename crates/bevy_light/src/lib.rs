@@ -46,11 +46,16 @@ mod volumetric;
 pub use volumetric::{FogVolume, VolumetricFog, VolumetricLight};
 pub mod cascade;
 mod caster_changes;
+mod kept_shadows;
 pub mod virtual_shadow;
 use cascade::build_directional_light_cascades;
 pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades, StaggeredCascades};
 pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
+};
+pub use kept_shadows::{
+    faces_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap, KeptShadowStats,
+    PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES,
 };
 pub use virtual_shadow::{
     classify_animated_shadow_casters, AnimatedShadowCaster, DynamicShadowCaster,
@@ -177,6 +182,10 @@ impl Plugin for LightPlugin {
             .init_resource::<ShadowCasterChanges>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
+            .init_resource::<PointShadowSlots>()
+            .init_resource::<KeptPointShadows>()
+            .init_resource::<KeptShadowStats>()
+            .init_resource::<PointShadowRedraws>()
             .init_asset::<ScatteringMedium>()
             .register_required_components::<Camera3d, Clusters>()
             .configure_sets(
@@ -224,6 +233,12 @@ impl Plugin for LightPlugin {
                         .in_set(SimulationLightSystems::UpdateLightFrusta)
                         .after(TransformSystems::Propagate)
                         .after(SimulationLightSystems::AssignLightsToClusters),
+                    update_kept_point_shadows
+                        .after(SimulationLightSystems::CollectShadowCasterChanges)
+                        .after(SimulationLightSystems::UpdateDirectionalLightCascades)
+                        .after(SimulationLightSystems::AssignLightsToClusters)
+                        .after(SimulationLightSystems::UpdateLightFrusta)
+                        .before(SimulationLightSystems::CheckLightVisibility),
                     (
                         check_dir_light_mesh_visibility,
                         check_point_light_mesh_visibility,
@@ -248,7 +263,8 @@ impl Plugin for LightPlugin {
                     collect_shadow_caster_changes
                         .run_if(
                             any_with_component::<StaggeredCascades>
-                                .or_else(any_with_component::<VirtualShadowMap>),
+                                .or_else(any_with_component::<VirtualShadowMap>)
+                                .or_else(any_with_component::<KeptShadowMap>),
                         )
                         .in_set(SimulationLightSystems::CollectShadowCasterChanges)
                         .after(TransformSystems::Propagate)
@@ -355,7 +371,7 @@ pub enum SimulationLightSystems {
     /// After this set, all lights have been clustered.
     AssignLightsToClusters,
     /// After this set, [`ShadowCasterChanges`] holds the shadow casters that changed this frame
-    /// (only while a light has [`StaggeredCascades`]). Plugins that add their own changes do so
+    /// (only while a light has [`StaggeredCascades`], [`VirtualShadowMap`] or [`KeptShadowMap`]). Plugins that add their own changes do so
     /// after it and before [`SimulationLightSystems::UpdateDirectionalLightCascades`].
     CollectShadowCasterChanges,
     /// After this set, all directional light cascades are up to date.
@@ -556,6 +572,7 @@ pub fn check_point_light_mesh_visibility(
         &CubemapFrusta,
         &mut CubemapVisibleEntities,
         Option<&RenderLayers>,
+        Option<&PointShadowFaces>,
     )>,
     mut spot_lights: Query<(
         &SpotLight,
@@ -612,10 +629,17 @@ pub fn check_point_light_mesh_visibility(
                 cubemap_frusta,
                 mut cubemap_visible_entities,
                 maybe_view_mask,
+                kept_faces,
             )) = point_lights.get_mut(light_entity)
             {
                 // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
                 if !point_light.shadow_maps_enabled {
+                    continue;
+                }
+                // A light that keeps its map only needs the casters of the faces drawn this
+                // frame; the other faces' lists stay as they are.
+                let drawn = kept_faces.map_or(ALL_FACES, |faces| faces.draw);
+                if drawn == 0 {
                     continue;
                 }
 
@@ -666,10 +690,14 @@ pub fn check_point_light_mesh_visibility(
                                 return;
                             }
 
-                            for (frustum, visible_entities) in cubemap_frusta
+                            for (face, (frustum, visible_entities)) in cubemap_frusta
                                 .iter()
                                 .zip(cubemap_visible_entities_local_queue.iter_mut())
+                                .enumerate()
                             {
+                                if drawn & (1 << face) == 0 {
+                                    continue;
+                                }
                                 if has_no_frustum_culling
                                     || frustum.intersects_obb(aabb, &model_to_world, true, true)
                                 {
@@ -679,9 +707,12 @@ pub fn check_point_light_mesh_visibility(
                             }
                         } else {
                             view_visibility.set_visible();
-                            for visible_entities in cubemap_visible_entities_local_queue.iter_mut()
+                            for (face, visible_entities) in
+                                cubemap_visible_entities_local_queue.iter_mut().enumerate()
                             {
-                                visible_entities.push(entity);
+                                if drawn & (1 << face) != 0 {
+                                    visible_entities.push(entity);
+                                }
                             }
                         }
                     },
@@ -690,6 +721,9 @@ pub fn check_point_light_mesh_visibility(
                 // Collect the entities from each parallel queue.
                 for (view_dest_index, view_dest) in cubemap_visible_entities.iter_mut().enumerate()
                 {
+                    if drawn & (1 << view_dest_index) == 0 {
+                        continue;
+                    }
                     view_dest.entities.clear();
                     for thread_entity_queue in cubemap_visible_entities_queue.iter_mut() {
                         view_dest

@@ -16,6 +16,9 @@ use tracing::info_span;
 
 const LIGHT_NOT_PRESENT_THIS_FRAME: u32 = u32::MAX;
 
+/// The most triangles of an emissive mesh that is sampled as a light.
+pub const MAX_EMISSIVE_TRIANGLES: u32 = u16::MAX as u32;
+
 #[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuLightSource {
@@ -87,15 +90,15 @@ impl LightIndex {
 }
 
 impl GpuLightSource {
-    pub fn new_emissive_mesh_light(instance_id: u32, triangle_count: u32) -> GpuLightSource {
-        if triangle_count > u16::MAX as u32 {
-            panic!("Too many triangles ({triangle_count}) in an emissive mesh, maximum is 65535.");
-        }
-
-        Self {
+    /// `None` for a mesh with more triangles than a light source can name ([`MAX_EMISSIVE_TRIANGLES`]).
+    pub fn new_emissive_mesh_light(
+        instance_id: u32,
+        triangle_count: u32,
+    ) -> Option<GpuLightSource> {
+        (triangle_count <= MAX_EMISSIVE_TRIANGLES).then_some(Self {
             kind: triangle_count << 1,
             id: instance_id,
-        }
+        })
     }
 
     fn new_directional_light(directional_light_id: u32) -> GpuLightSource {
@@ -284,8 +287,16 @@ impl LightState {
 
 #[cfg(test)]
 mod tests {
-    use super::{LightIndex, LightSourceId};
+    use super::{GpuLightSource, LightIndex, LightSourceId, MAX_EMISSIVE_TRIANGLES};
     use bevy_ecs::entity::Entity;
+
+    #[test]
+    fn an_oversized_emissive_mesh_is_no_light_source() {
+        let light = GpuLightSource::new_emissive_mesh_light(7, MAX_EMISSIVE_TRIANGLES)
+            .expect("the largest that fits");
+        assert_eq!((light.id, light.kind >> 1), (7, MAX_EMISSIVE_TRIANGLES));
+        assert!(GpuLightSource::new_emissive_mesh_light(7, MAX_EMISSIVE_TRIANGLES + 1).is_none());
+    }
 
     #[test]
     fn light_index_keeps_sources_on_the_same_entity_independent() {

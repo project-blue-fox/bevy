@@ -534,7 +534,7 @@ mod tests {
     /// The binding limit of wgpu on Vulkan.
     const VULKAN: u64 = 2147483644;
 
-    /// The tables of a mesh with the shares measured on baked high-poly models (engine #860).
+    /// The tables of a mesh with the shares measured on baked high-poly models.
     fn mesh(source_triangles: u64) -> PerPlanner<u64> {
         PerPlanner {
             bvh_nodes: source_triangles / 3700 + 1,
@@ -710,6 +710,22 @@ mod tests {
                 "the coarse pages at the front: {resident:?}"
             );
             assert!(mesh.memory(mesh.page_count() - 1).is_some());
+        }
+
+        #[test]
+        fn the_warning_about_a_full_pool_keeps_up_with_the_waiting_pages() {
+            let mut f = fixture(256, 16 << 20);
+            for _ in 0..24 {
+                let mesh = f.add(&LARGE);
+                f.upload(&[mesh]);
+                let waiting = f.stats().waiting_pages;
+                let reported = f.pages.reported_waiting();
+                assert!(
+                    waiting < 2 * reported.max(1),
+                    "{waiting} pages wait, the last warning counted {reported}"
+                );
+            }
+            assert!(f.stats().waiting_pages > 0, "they do not all fit");
         }
 
         #[test]
