@@ -93,7 +93,7 @@ fn tlas_capacity_for(instance_count: u32) -> u32 {
 ///
 /// An acceleration structure is only bindable once it has been built. Nothing here owns a BLAS:
 /// keeping the ones a built structure points at alive is [`BlasManager`]'s job, which defers every
-/// retirement until [`BlasManager::note_tlas_build`] has seen both structures rebuilt.
+/// retirement until [`BlasManager::note_settled_frame`] has seen both structures rebuilt or out of use.
 pub struct TlasState {
     /// The backend to build through, or `None` to go through `wgpu-core`.
     raw: Option<&'static dyn tlas_build::RawTlasBackend>,
@@ -105,8 +105,12 @@ pub struct TlasState {
     capacity: [u32; 2],
     /// Whether each structure has had a build recorded since its latest allocation.
     pub built: [bool; 2],
-    /// Which of [`Self::structures`] this frame builds into. The other holds last frame's.
+    /// Which of [`Self::structures`] holds this frame's scene. The other holds an earlier one.
     pub current_index: usize,
+    /// Whether this frame builds. Otherwise the current structure still matches the scene.
+    building: bool,
+    /// Builds recorded so far.
+    pub build_count: u64,
     pub instance_descriptors: Option<Buffer>,
     instance_descriptor_capacity: u32,
     pub scratch: Option<Buffer>,
@@ -125,6 +129,8 @@ impl TlasState {
             capacity: [0, 0],
             built: [false, false],
             current_index: 0,
+            building: false,
+            build_count: 0,
             instance_descriptors: None,
             instance_descriptor_capacity: 0,
             scratch: None,
@@ -140,7 +146,8 @@ impl TlasState {
         self.raw.is_some()
     }
 
-    /// Brings the acceleration structure up to date with this frame's changes.
+    /// Brings the acceleration structure up to date with this frame's changes. Without any, the
+    /// current structure stays.
     ///
     /// While `double_buffered`, the two structures alternate: this frame's is rebuilt, and last
     /// frame's stays intact so the shaders can trace against it. Otherwise the single structure is
@@ -161,6 +168,11 @@ impl TlasState {
 
         // Free the retained structure as soon as nothing wants it
         self.set_double_buffered(double_buffered, bind_groups);
+        self.building = false;
+
+        if !instances.tlas_stale && self.built[self.current_index] {
+            return;
+        }
 
         // An empty scene must not allocate an unbuilt TLAS that could resurface as a later
         // previous-frame entry
@@ -190,6 +202,7 @@ impl TlasState {
         }
         let current_index = self.current_index;
         self.reserve_tlas(current_index, instance_count, render_device, bind_groups);
+        self.building = true;
     }
 
     /// Switches between retaining last frame's structure and rebuilding a single one in place,
@@ -217,10 +230,15 @@ impl TlasState {
         }
     }
 
-    /// Whether the previous-frame slot's binding will still be correct next frame, and so whether
-    /// a bind group using it can be cached.
-    pub fn previous_binding_is_stable(&self) -> bool {
-        !self.double_buffered || self.built[self.current_index ^ 1]
+    /// Which of [`Self::structures`] holds last frame's scene. That is the current one where nothing
+    /// changed since, or where no other was kept.
+    pub fn previous_index(&self) -> usize {
+        let other_index = self.current_index ^ 1;
+        if self.double_buffered && self.building && self.built[other_index] {
+            other_index
+        } else {
+            self.current_index
+        }
     }
 
     /// Rebuilds the setup shader's bind group only when one of its three buffers moves.
@@ -328,7 +346,7 @@ impl TlasState {
     }
 }
 
-/// Records this frame's TLAS build into the render graph's command encoder.
+/// Records this frame's TLAS build into the render graph's command encoder, if the scene changed.
 pub fn build_raytracing_tlas(
     mut bindings: ResMut<RaytracingSceneBindings>,
     mut blas_manager: ResMut<BlasManager>,
@@ -338,6 +356,13 @@ pub fn build_raytracing_tlas(
 ) {
     let bindings = &mut *bindings;
     let current_index = bindings.tlas.current_index;
+
+    if !bindings.tlas.building {
+        if !bindings.instances.tlas_stale {
+            blas_manager.note_settled_frame();
+        }
+        return;
+    }
 
     let built = match bindings.tlas.raw {
         Some(backend) => {
@@ -349,9 +374,16 @@ pub fn build_raytracing_tlas(
 
     if built {
         bindings.tlas.built[current_index] = true;
-        // This structure no longer points at whatever was retired before it, which is what lets the
-        // oldest retirements go
-        blas_manager.note_tlas_build();
+        bindings.tlas.build_count += 1;
+        // The raw path reads the instances from GPU buffers. While an upload to them is late, the
+        // structure lacks this frame's changes and has to be built again.
+        bindings.instances.tlas_stale =
+            bindings.tlas.uses_raw_build() && bindings.instances.are_tlas_uploads_pending();
+        if !bindings.instances.tlas_stale {
+            // This structure no longer points at whatever was retired before it, which is what lets
+            // the oldest retirements go
+            blas_manager.note_settled_frame();
+        }
     }
 }
 
@@ -474,7 +506,7 @@ fn build_tlas_raw(
 
 /// Builds from instance descriptors filled in on the CPU, through `wgpu-core`.
 ///
-/// The portable path, and the only one Metal can use. It costs work per instance every frame rather
+/// The portable path, and the only one Metal can use. It costs work per instance in every build rather
 /// than only for the ones that moved, and `wgpu-core` then re-derives the whole build from what it
 /// is handed here, which is the cost [`tlas_build`] exists to avoid.
 fn build_tlas_through_wgpu_core(
@@ -500,7 +532,7 @@ fn build_tlas_through_wgpu_core(
         let capacity = tlas.get().len();
         tlas[0..capacity].iter_mut().for_each(|entry| *entry = None);
 
-        for (slot, mesh, transform) in bindings.instances.drawable() {
+        for (slot, mesh, transform) in bindings.instances.traced() {
             // A mesh can lose its acceleration structure after the instance resolved against it,
             // which leaves the slot with nothing to point at for a frame
             let Some(blas) = blas_manager.get(&mesh) else {

@@ -1,3 +1,4 @@
+use super::range::Bounds;
 use alloc::collections::VecDeque;
 use bevy_asset::AssetId;
 use bevy_ecs::{
@@ -5,7 +6,8 @@ use bevy_ecs::{
     system::{Res, ResMut},
     world::{Mut, World},
 };
-use bevy_mesh::{Indices, Mesh};
+use bevy_math::Vec3A;
+use bevy_mesh::{Indices, Mesh, VertexAttributeValues};
 use bevy_platform::collections::HashMap;
 use bevy_render::{
     diagnostic::{DiagnosticsRecorder, RecordDiagnostics},
@@ -23,42 +25,50 @@ use bevy_render::{
 const MAX_COMPACTION_VERTICES_PER_FRAME: u32 = 400_000;
 
 /// Under the `wgpu_hal` build path, we need to manage BLAS lifetimes ourselves.
-/// Since solari keeps both current and previous frame TLAS's around, only after
-/// two TLAS builds since we marked it for deletion is it safe to delete a BLAS.
-const TLAS_BUILDS_BEFORE_DELETION_ALLOWED: usize = 2;
+/// A frame can trace the TLAS built in it and the one of the frame before, so only after two frames
+/// whose TLAS matched the scene (built then, or still up to date) is it safe to delete a BLAS that was
+/// marked for deletion.
+const SETTLED_FRAMES_BEFORE_DELETION_ALLOWED: usize = 2;
 
 #[derive(Resource, Default)]
 pub struct BlasManager {
-    blas: HashMap<AssetId<Mesh>, Blas>,
+    blas: HashMap<AssetId<Mesh>, (Blas, Bounds)>,
     compaction_queue: VecDeque<(AssetId<Mesh>, u32, bool)>,
     changed: Vec<AssetId<Mesh>>,
-    /// BLAS that are pending deletion, one batch per TLAS build. The back batch collects
-    /// retirements since the last build, and every batch ahead of it has one more build to wait
-    /// out.
+    /// BLAS that are pending deletion, one batch per frame noted with [`Self::note_settled_frame`].
+    /// The back batch collects retirements since the last such frame, and every batch ahead of it
+    /// has one more frame to wait out.
     pending_deletions: VecDeque<Vec<Blas>>,
 }
 
 impl BlasManager {
     pub fn get(&self, mesh: &AssetId<Mesh>) -> Option<&Blas> {
-        self.blas.get(mesh)
+        self.blas.get(mesh).map(|(blas, _)| blas)
     }
 
     pub fn device_address(&self, mesh: &AssetId<Mesh>) -> Option<u64> {
-        self.blas.get(mesh)?.handle()
+        self.get(mesh)?.handle()
+    }
+
+    /// The bounding sphere of a mesh that has an acceleration structure, in the mesh's own space.
+    pub fn bounds(&self, mesh: &AssetId<Mesh>) -> Option<Bounds> {
+        self.blas.get(mesh).map(|&(_, bounds)| bounds)
     }
 
     pub fn changed_meshes(&self) -> &[AssetId<Mesh>] {
         &self.changed
     }
 
-    pub fn note_tlas_build(&mut self) {
+    /// Records a frame at whose end the current TLAS matches the scene, whether it was built in
+    /// this frame or needed no build. It points at no BLAS retired before.
+    pub fn note_settled_frame(&mut self) {
         if !self.pending_deletions.is_empty() {
             self.pending_deletions.push_back(Vec::new());
         }
     }
 
-    fn insert(&mut self, mesh: AssetId<Mesh>, blas: Blas) {
-        if let Some(old) = self.blas.insert(mesh, blas) {
+    fn insert(&mut self, mesh: AssetId<Mesh>, blas: Blas, bounds: Bounds) {
+        if let Some((old, _)) = self.blas.insert(mesh, (blas, bounds)) {
             self.retire(old);
         }
 
@@ -68,7 +78,7 @@ impl BlasManager {
     fn remove(&mut self, mesh: AssetId<Mesh>) {
         self.changed.push(mesh);
 
-        if let Some(removed) = self.blas.remove(&mesh) {
+        if let Some((removed, _)) = self.blas.remove(&mesh) {
             self.retire(removed);
         }
     }
@@ -109,14 +119,14 @@ pub fn prepare_raytracing_blas(
         .extracted
         .iter()
         .filter(|(_, mesh)| is_mesh_raytracing_compatible(mesh))
-        .map(|(asset_id, _)| {
+        .map(|(asset_id, mesh)| {
             let vertex_slice = mesh_allocator.mesh_vertex_slice(asset_id).unwrap();
             let index_slice = mesh_allocator.mesh_index_slice(asset_id).unwrap();
 
             let (blas, blas_size) =
                 allocate_blas(&vertex_slice, &index_slice, asset_id, &render_device);
 
-            blas_manager.insert(*asset_id, blas);
+            blas_manager.insert(*asset_id, blas, mesh_bounds(mesh));
             blas_manager
                 .compaction_queue
                 .push_back((*asset_id, blas_size.vertex_count, false));
@@ -140,7 +150,7 @@ pub fn prepare_raytracing_blas(
                 transform_buffer_offset: None,
             };
             BlasBuildEntry {
-                blas: &blas_manager.blas[asset_id],
+                blas: &blas_manager.blas[asset_id].0,
                 geometry: BlasGeometries::TriangleGeometries(vec![geometry]),
             }
         })
@@ -185,7 +195,7 @@ fn compact_some(blas_manager: &mut BlasManager, render_queue: &RenderQueue) {
         let (mesh, vertex_count, compaction_started) =
             blas_manager.compaction_queue.pop_front().unwrap();
 
-        let Some(blas) = blas_manager.get(&mesh) else {
+        let Some((blas, bounds)) = blas_manager.blas.get(&mesh) else {
             continue;
         };
 
@@ -195,7 +205,8 @@ fn compact_some(blas_manager: &mut BlasManager, render_queue: &RenderQueue) {
 
         if blas.ready_for_compaction() {
             let compacted_blas = render_queue.compact_blas(blas);
-            blas_manager.insert(mesh, compacted_blas);
+            let bounds = *bounds;
+            blas_manager.insert(mesh, compacted_blas, bounds);
 
             vertices_compacted += vertex_count;
             continue;
@@ -212,7 +223,7 @@ pub fn delete_raytracing_blas(
     mut blas_manager: ResMut<BlasManager>,
     render_queue: Res<RenderQueue>,
 ) {
-    if blas_manager.pending_deletions.len() <= TLAS_BUILDS_BEFORE_DELETION_ALLOWED {
+    if blas_manager.pending_deletions.len() <= SETTLED_FRAMES_BEFORE_DELETION_ALLOWED {
         return;
     }
 
@@ -254,6 +265,26 @@ fn allocate_blas(
     );
 
     (blas, blas_size)
+}
+
+/// The sphere around the box around a mesh.
+fn mesh_bounds(mesh: &Mesh) -> Bounds {
+    let corners = match mesh.final_aabb {
+        Some(aabb) => Some((aabb.min, aabb.max)),
+        None => mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(VertexAttributeValues::as_float3)
+            .and_then(|positions| {
+                let points = positions.iter().map(|&p| Vec3A::from_array(p));
+                points
+                    .map(|p| (p, p))
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            }),
+    };
+    corners.map_or_else(Bounds::default, |(min, max)| Bounds {
+        center: ((min + max) * 0.5).into(),
+        radius: min.distance(max) * 0.5,
+    })
 }
 
 fn is_mesh_raytracing_compatible(mesh: &Mesh) -> bool {
