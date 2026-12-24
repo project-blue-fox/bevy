@@ -210,7 +210,8 @@ pub struct MeshletPages {
     patches: [BTreeMap<u32, u32>; 3],
     /// Whether the patch pass can run.
     patch_ready: bool,
-    full_reported: bool,
+    /// The waiting pages as the last warning about a full pool counted them, zero while none waits.
+    reported_waiting: usize,
 }
 
 impl MeshletPages {
@@ -229,7 +230,7 @@ impl MeshletPages {
             writes: Vec::new(),
             patches: Default::default(),
             patch_ready: false,
-            full_reported: false,
+            reported_waiting: 0,
         }
     }
 
@@ -489,7 +490,9 @@ impl MeshletPages {
     /// Loads waiting pages, in their order, while there is room.
     pub(crate) fn fill(&mut self) {
         if self.policy != MeshletPagePolicy::Everything || self.waiting.is_empty() {
-            self.full_reported &= !self.waiting.is_empty();
+            if self.waiting.is_empty() {
+                self.reported_waiting = 0;
+            }
             return;
         }
         let mut full = false;
@@ -511,7 +514,9 @@ impl MeshletPages {
                 .next()
                 .copied();
         }
-        if full && !self.full_reported {
+        // Meshes load one after another: again only when the backlog has doubled, so that the last
+        // line is never off by more than that and the log stays a few lines.
+        if full && self.waiting.len() >= (2 * self.reported_waiting).max(1) {
             let meshes = self.waiting.iter().map(|w| w.1).collect::<BTreeSet<_>>();
             warn!(
                 "The meshlet page pool of {} bytes is full: {} pages of {} meshes are not loaded, and these meshes are drawn coarser.",
@@ -519,9 +524,16 @@ impl MeshletPages {
                 self.waiting.len(),
                 meshes.len()
             );
-            self.full_reported = true;
+            self.reported_waiting = self.waiting.len();
         }
-        self.full_reported &= !self.waiting.is_empty();
+        if self.waiting.is_empty() {
+            self.reported_waiting = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reported_waiting(&self) -> u32 {
+        self.reported_waiting as u32
     }
 
     /// The tables of a mesh that is being uploaded, as its residency has them now. From now on they

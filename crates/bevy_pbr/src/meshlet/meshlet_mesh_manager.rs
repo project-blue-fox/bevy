@@ -713,6 +713,22 @@ mod tests {
         }
 
         #[test]
+        fn the_warning_about_a_full_pool_keeps_up_with_the_waiting_pages() {
+            let mut f = fixture(256, 16 << 20);
+            for _ in 0..24 {
+                let mesh = f.add(&LARGE);
+                f.upload(&[mesh]);
+                let waiting = f.stats().waiting_pages;
+                let reported = f.pages.reported_waiting();
+                assert!(
+                    waiting < 2 * reported.max(1),
+                    "{waiting} pages wait, the last warning counted {reported}"
+                );
+            }
+            assert!(f.stats().waiting_pages > 0, "they do not all fit");
+        }
+
+        #[test]
         fn a_removed_mesh_gives_its_pages_to_those_that_wait() {
             let mut f = fixture(256, 4 << 20);
             let first = f.add(&LARGE);
