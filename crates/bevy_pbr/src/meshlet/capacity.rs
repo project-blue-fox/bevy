@@ -283,16 +283,45 @@ impl CapacityStats {
         slots: u32,
         classes: u32,
         render_device: &RenderDevice,
+        render_queue: &RenderQueue,
     ) {
         let words = u64::from(slots) * u64::from(classes);
         // Arrays of several classes move when the slots change: what they hold is dropped with them.
         let moved = classes > 1 && (slots, classes) != (self.request_slots, self.request_classes);
         if STATS_SIZE + words * 4 > self.stats.size() || moved {
             let words = words.max(MIN_REQUEST_WORDS).next_power_of_two();
-            self.stats = stats_buffer(render_device, STATS_SIZE + words * 4);
+            let old = core::mem::replace(
+                &mut self.stats,
+                stats_buffer(render_device, STATS_SIZE + words * 4),
+            );
+            // Requests not copied out yet stay where they are: a cached shadow page asks only once.
+            let kept = old.size().min(self.stats.size()) - STATS_SIZE;
+            if !moved && kept > 0 {
+                let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("meshlet_page_requests_grow"),
+                });
+                encoder.copy_buffer_to_buffer(&old, STATS_SIZE, &self.stats, STATS_SIZE, kept);
+                render_queue.submit([encoder.finish()]);
+            }
         }
         self.request_slots = slots;
         self.request_classes = classes;
+    }
+
+    /// Forgets the requests that were not copied out.
+    pub(crate) fn clear_request_arrays(
+        &self,
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) {
+        if self.stats.size() == STATS_SIZE {
+            return;
+        }
+        let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("meshlet_page_requests_clear"),
+        });
+        encoder.clear_buffer(&self.stats, STATS_SIZE, None);
+        render_queue.submit([encoder.finish()]);
     }
 
     /// The buffer, the byte the request arrays begin at, the slots of each and their number.
@@ -508,5 +537,48 @@ mod tests {
         assert_eq!(report.get().unwrap().readback, 1);
         report.set(MeshletCapacity::default());
         assert_eq!(report.get().unwrap().readback, 2);
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use crate::meshlet::test_device::with_buffers_up_to;
+    use alloc::vec::Vec;
+    use bevy_render::render_resource::PollType;
+
+    fn read(
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        buffer: &Buffer,
+        offset: u64,
+        words: u64,
+    ) -> Vec<u32> {
+        let copy = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: words * 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(buffer, offset, &copy, 0, words * 4);
+        queue.submit([encoder.finish()]);
+        copy.slice(..).map_async(MapMode::Read, Result::unwrap);
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        bytemuck::cast_slice(&copy.slice(..).get_mapped_range().unwrap()).to_vec()
+    }
+
+    /// A cached shadow page asks once: a request not copied yet has to survive the growth.
+    #[test]
+    fn growing_the_request_array_keeps_what_was_asked_for() {
+        let (device, queue) = with_buffers_up_to(1 << 26);
+        let mut capacity = CapacityStats::new(&device);
+        capacity.size_request_arrays(100, 1, &device, &queue);
+        let (buffer, offset, ..) = capacity.request_arrays();
+        queue.write_buffer(buffer, offset + 7 * 4, bytemuck::cast_slice(&[9_u32]));
+        queue.submit([]);
+        capacity.size_request_arrays(MIN_REQUEST_WORDS as u32 + 1, 1, &device, &queue);
+        let (buffer, offset, ..) = capacity.request_arrays();
+        assert_eq!(read(&device, &queue, buffer, offset, 10)[7], 9);
     }
 }
