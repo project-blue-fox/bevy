@@ -451,4 +451,31 @@ mod tests {
         assert_eq!(planner.allocate(64), Some(first));
         assert_eq!(planner.capacity(), size);
     }
+
+    /// Buffers are made on a system's thread while shaders are compiled on others, and both put error
+    /// scopes around their calls. Without wgpu's `std` feature the scopes are one stack for all threads.
+    #[test]
+    fn the_error_scopes_of_one_thread_leave_those_of_another_alone() {
+        use std::sync::mpsc::channel;
+        let (device, _) = crate::meshlet::test_device::with_buffers_up_to(1 << 20);
+        let device = device.wgpu_device().clone();
+        let (pushed, other_has_pushed) = channel();
+        let (popped, first_has_popped) = channel();
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let other = std::thread::spawn({
+            let device = device.clone();
+            move || {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                pushed.send(()).unwrap();
+                first_has_popped.recv().unwrap();
+                drop(scope.pop());
+            }
+        });
+        other_has_pushed.recv().unwrap();
+        // Panics when the other thread's scope lies on top of this one.
+        drop(scope.pop());
+        popped.send(()).unwrap();
+        other.join().unwrap();
+    }
 }
