@@ -73,7 +73,7 @@ pub fn flush_meshlet_pages(
         error @ (ShaderCacheError::ProcessShaderError(_) | ShaderCacheError::CreateShaderModule(_)),
     ) = pipeline_cache.get_compute_pipeline_state(patch_pipeline.pipeline)
     {
-        error_once!("The meshlet page patch pipeline failed, meshlet meshes stay coarse: {error}");
+        bevy_log::error_once!("The meshlet page patch pipeline failed, meshlet meshes stay coarse: {error}");
     }
     pages.fill();
     pages.write(&render_queue);
