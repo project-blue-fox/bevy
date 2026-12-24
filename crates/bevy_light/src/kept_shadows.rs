@@ -1,4 +1,5 @@
-//! Point lights that keep their shadow maps ([`KeptShadowMap`]).
+//! Point and spot lights that keep their shadow maps ([`KeptShadowMap`]). What is said of a cube's
+//! faces below holds for the one map of a spot light too.
 //!
 //! Without the marker a point light's cube is redrawn every frame into a layer that follows the
 //! light's place in this frame's light list. With it the light gets a fixed slot in the cube array
@@ -18,34 +19,35 @@ use alloc::{sync::Arc, vec::Vec};
 use core::any::TypeId;
 
 use bevy_camera::{
-    primitives::{Aabb, CubemapFrusta},
+    primitives::{Aabb, CubemapFrusta, Frustum},
     visibility::{InheritedVisibility, RenderLayers, VisibleEntities},
 };
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_math::{Affine3A, Vec3A};
+use bevy_math::{Affine3A, Vec3, Vec3A};
 use bevy_mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy_platform::sync::Mutex;
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
 use crate::{
-    cluster::ClusterVisibilityClass, DynamicShadowCaster, NotShadowCaster, PointLight,
-    PointLightShadowMap, ShadowCasterChanges, WorldBox,
+    cluster::ClusterVisibilityClass, DirectionalLightShadowMap, DynamicShadowCaster,
+    NotShadowCaster, PointLight, PointLightShadowMap, ShadowCasterChanges, SpotLight, WorldBox,
 };
 
 /// All six faces of a cube.
 pub const ALL_FACES: u8 = 0b11_1111;
 
-/// Marks a [`PointLight`] that keeps its shadow map while nothing in its reach changes. See the
+/// Marks a [`PointLight`] or [`SpotLight`] that keeps its shadow map while nothing in its reach changes. See the
 /// [module docs](self). The light also needs [`PointLight::shadow_maps_enabled`], and only the first
-/// [`PointShadowSlots`] such lights cast.
+/// [`PointShadowSlots`] such lights of each kind cast.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default, PartialEq)]
 #[reflect(Component, Default, Clone, PartialEq)]
 pub struct KeptShadowMap;
 
-/// How many lights with [`KeptShadowMap`] can cast at once. The cube array has room for this many
-/// from the start (6 layers of [`PointLightShadowMap::size`] squared each), so that a light that
-/// comes or goes leaves the others' maps where they are.
+/// How many point lights, and how many spot lights, with [`KeptShadowMap`] can cast at once. The
+/// cube array has room for this many point lights from the start (6 layers of [`PointLightShadowMap::size`] squared each), so that a light that
+/// comes or goes leaves the others' maps where they are. Spot maps have fixed layers behind the
+/// cascades, as many as there have been spot lights with the marker.
 #[derive(Resource, Reflect, Clone, Copy, Debug, PartialEq)]
 #[reflect(Resource, Default, Clone, PartialEq)]
 pub struct PointShadowSlots(pub u32);
@@ -75,11 +77,12 @@ impl Default for PointShadowFaceBudget {
     }
 }
 
-/// Written by [`update_kept_point_shadows`] on every light that keeps its map.
+/// Written by [`update_kept_point_shadows`] on every light that keeps its map. A spot light has
+/// one map: face 0.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointShadowFaces {
-    /// The light's cube in the shadow map array; [`Self::NO_SLOT`] while all slots are taken (the
-    /// light then casts no shadow).
+    /// The light's cube in the point shadow array, or its place among the spot shadow maps;
+    /// [`Self::NO_SLOT`] while all slots are taken (the light then casts no shadow).
     pub slot: u32,
     /// The faces to draw this frame, bit `i` for face `i`.
     pub draw: u8,
@@ -123,6 +126,9 @@ struct LightState {
     range: f32,
     layers: u64,
     map_size: usize,
+    /// Where a spot light looks and how wide; zero for a point light.
+    forward: Vec3,
+    outer_angle: f32,
 }
 
 struct KeptLight {
@@ -131,11 +137,41 @@ struct KeptLight {
     dirty: u8,
     /// Frames each stale face has waited for the budget.
     waited: [u32; 6],
+    spot: bool,
+}
+
+/// What a kept light has of a [`PointLight`] or a [`SpotLight`].
+type KeptLightItem<'a> = (
+    Entity,
+    Option<&'a PointLight>,
+    Option<&'a SpotLight>,
+    &'a GlobalTransform,
+    Option<&'a CubemapFrusta>,
+    Option<&'a Frustum>,
+    Option<&'a RenderLayers>,
+);
+
+fn casts((_, point, spot, ..): &KeptLightItem) -> bool {
+    point.map_or_else(
+        || spot.is_some_and(|light| light.shadow_maps_enabled),
+        |light| light.shadow_maps_enabled,
+    )
 }
 
 /// The slots and the state of every light that keeps its map.
 #[derive(Resource, Default)]
 pub struct KeptPointShadows(EntityHashMap<KeptLight>);
+
+/// Whether `world_box` reaches into `frustum`, a light's at `position` with `range`.
+pub fn map_touched(frustum: &Frustum, position: Vec3A, range: f32, world_box: &WorldBox) -> bool {
+    let nearest = position.clamp(world_box.min, world_box.max);
+    let aabb = Aabb {
+        center: (world_box.min + world_box.max) * 0.5,
+        half_extents: (world_box.max - world_box.min) * 0.5,
+    };
+    nearest.distance_squared(position) <= range * range
+        && frustum.intersects_obb(&aabb, &Affine3A::IDENTITY, true, true)
+}
 
 /// The faces of `frusta` (a light at `position` with `range`) that `world_box` reaches.
 pub fn faces_touched(
@@ -185,21 +221,12 @@ pub fn update_kept_point_shadows(
     mut kept: ResMut<KeptPointShadows>,
     mut stats: ResMut<KeptShadowStats>,
     slots: Res<PointShadowSlots>,
-    map: Res<PointLightShadowMap>,
+    (map, spot_map): (Res<PointLightShadowMap>, Res<DirectionalLightShadowMap>),
     changes: Res<ShadowCasterChanges>,
     redraws: Res<PointShadowRedraws>,
     budget: Res<PointShadowFaceBudget>,
     views: Query<(&VisibleEntities, Option<&GlobalTransform>)>,
-    lights: Query<
-        (
-            Entity,
-            &PointLight,
-            &GlobalTransform,
-            &CubemapFrusta,
-            Option<&RenderLayers>,
-        ),
-        With<KeptShadowMap>,
-    >,
+    lights: Query<KeptLightItem, With<KeptShadowMap>>,
     old_faces: Query<Entity, With<PointShadowFaces>>,
     mut faces: Query<&mut PointShadowFaces>,
     deforming: Query<
@@ -214,12 +241,12 @@ pub fn update_kept_point_shadows(
         ),
     >,
 ) {
-    let casting = |entity: Entity| {
+    let casting = |entity: Entity| lights.get(entity).is_ok_and(|light| casts(&light));
+    kept.0.retain(|&entity, light| {
         lights
             .get(entity)
-            .is_ok_and(|(_, light, ..)| light.shadow_maps_enabled)
-    };
-    kept.0.retain(|&entity, _| casting(entity));
+            .is_ok_and(|item| casts(&item) && item.1.is_none() == light.spot)
+    });
     for entity in &old_faces {
         if !casting(entity) {
             commands.entity(entity).remove::<PointShadowFaces>();
@@ -244,20 +271,26 @@ pub fn update_kept_point_shadows(
             light.slot = PointShadowFaces::NO_SLOT;
         }
     }
-    let mut waiting: Vec<Entity> = lights
+    let mut waiting: Vec<(Entity, bool)> = lights
         .iter()
-        .filter(|(entity, light, ..)| {
-            light.shadow_maps_enabled
+        .filter(|light| {
+            casts(light)
                 && kept
                     .0
-                    .get(entity)
+                    .get(&light.0)
                     .is_none_or(|k| k.slot == PointShadowFaces::NO_SLOT)
         })
-        .map(|(entity, ..)| entity)
+        .map(|light| (light.0, light.1.is_none()))
         .collect();
-    waiting.sort_unstable_by_key(|entity| entity.index_u32());
-    for entity in waiting {
-        let taken: Vec<u32> = kept.0.values().map(|k| k.slot).collect();
+    waiting.sort_unstable_by_key(|(entity, _)| entity.index_u32());
+    for (entity, spot) in waiting {
+        // Point and spot lights have slots of their own.
+        let taken: Vec<u32> = kept
+            .0
+            .values()
+            .filter(|k| k.spot == spot)
+            .map(|k| k.slot)
+            .collect();
         let slot = (0..capacity)
             .find(|slot| !taken.contains(slot))
             .or_else(|| {
@@ -269,7 +302,9 @@ pub fn update_kept_point_shadows(
                     .0
                     .iter()
                     .filter(|(other, k)| {
-                        k.slot != PointShadowFaces::NO_SLOT && !in_view.contains(*other)
+                        k.spot == spot
+                            && k.slot != PointShadowFaces::NO_SLOT
+                            && !in_view.contains(*other)
                     })
                     .min_by_key(|(other, _)| **other)?;
                 let victim = kept.0.get_mut(&victim)?;
@@ -283,8 +318,9 @@ pub fn update_kept_point_shadows(
         let light = kept.0.entry(entity).or_insert(KeptLight {
             slot,
             state: None,
-            dirty: ALL_FACES,
+            dirty: all_faces(spot),
             waited: [0; 6],
+            spot,
         });
         light.slot = slot;
         light.state = None;
@@ -309,25 +345,51 @@ pub fn update_kept_point_shadows(
 
     let mut candidates: Vec<Candidate> = Vec::new();
     for (&entity, light) in &mut kept.0 {
-        let Ok((_, point_light, transform, frusta, layers)) = lights.get(entity) else {
+        let Ok((_, point_light, spot_light, transform, frusta, frustum, layers)) =
+            lights.get(entity)
+        else {
             continue;
         };
-        let state = LightState {
-            position: transform.translation_vec3a(),
-            near_z: point_light.shadow_map_near_z,
-            range: point_light.range,
-            layers: layers_key(layers),
-            map_size: map.size,
+        let position = transform.translation_vec3a();
+        let state = match (point_light, spot_light) {
+            (Some(point), _) => LightState {
+                position,
+                near_z: point.shadow_map_near_z,
+                range: point.range,
+                layers: layers_key(layers),
+                map_size: map.size,
+                forward: Vec3::ZERO,
+                outer_angle: 0.0,
+            },
+            (None, Some(spot)) => LightState {
+                position,
+                near_z: spot.shadow_map_near_z,
+                range: spot.range,
+                layers: layers_key(layers),
+                map_size: spot_map.size,
+                forward: transform.forward().as_vec3(),
+                outer_angle: spot.outer_angle,
+            },
+            (None, None) => continue,
         };
+        let all = all_faces(light.spot);
         if light.state != Some(state) {
             light.state = Some(state);
-            light.dirty = ALL_FACES;
+            light.dirty = all;
         }
         for world_box in changes.boxes.iter().chain(&deforming) {
-            if light.dirty == ALL_FACES {
+            if light.dirty == all {
                 break;
             }
-            light.dirty |= faces_touched(frusta, state.position, state.range, world_box);
+            light.dirty |= match (frusta, frustum) {
+                (Some(frusta), _) if !light.spot => {
+                    faces_touched(frusta, position, state.range, world_box)
+                }
+                (_, Some(frustum)) if light.spot => {
+                    u8::from(map_touched(frustum, position, state.range, world_box))
+                }
+                _ => 0,
+            };
         }
 
         if light.slot != PointShadowFaces::NO_SLOT && in_view.contains(&entity) {
@@ -381,7 +443,8 @@ pub fn update_kept_point_shadows(
         let draw = drawn.get(&entity).copied().unwrap_or(0);
         stats.faces_drawn += draw.count_ones();
         stats.faces_waiting += light.dirty.count_ones();
-        stats.faces_kept += 6 - draw.count_ones() - light.dirty.count_ones();
+        stats.faces_kept +=
+            all_faces(light.spot).count_ones() - draw.count_ones() - light.dirty.count_ones();
 
         let now = PointShadowFaces {
             slot: light.slot,
@@ -395,6 +458,15 @@ pub fn update_kept_point_shadows(
                 commands.entity(entity).insert(now);
             }
         }
+    }
+}
+
+/// The faces a light has: the six of a cube, or a spot light's one map.
+fn all_faces(spot: bool) -> u8 {
+    if spot {
+        1
+    } else {
+        ALL_FACES
     }
 }
 

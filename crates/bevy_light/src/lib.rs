@@ -54,7 +54,7 @@ pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
 };
 pub use kept_shadows::{
-    faces_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap, KeptShadowStats,
+    faces_touched, map_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap, KeptShadowStats,
     PointShadowFaceBudget, PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES,
 };
 pub use virtual_shadow::{
@@ -581,6 +581,7 @@ pub fn check_point_light_mesh_visibility(
         &Frustum,
         &mut VisibleMeshEntities,
         Option<&RenderLayers>,
+        Option<&PointShadowFaces>,
     )>,
     mut visible_entity_query: Query<
         (
@@ -737,11 +738,21 @@ pub fn check_point_light_mesh_visibility(
             }
 
             // Spot lights
-            if let Ok((point_light, transform, frustum, mut visible_entities, maybe_view_mask)) =
-                spot_lights.get_mut(light_entity)
+            if let Ok((
+                point_light,
+                transform,
+                frustum,
+                mut visible_entities,
+                maybe_view_mask,
+                kept_faces,
+            )) = spot_lights.get_mut(light_entity)
             {
                 // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
                 if !point_light.shadow_maps_enabled {
+                    continue;
+                }
+                // A spot light that keeps its map needs no casters while it is not drawn.
+                if kept_faces.is_some_and(|faces| faces.draw == 0) {
                     continue;
                 }
 
