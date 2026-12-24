@@ -18,6 +18,7 @@ impl Scene {
             .init_resource::<KeptPointShadows>()
             .init_resource::<KeptShadowStats>()
             .init_resource::<PointShadowSlots>()
+            .init_resource::<PointShadowFaceBudget>()
             .init_resource::<PointShadowRedraws>()
             .init_resource::<PointLightShadowMap>()
             .add_systems(
@@ -282,4 +283,68 @@ fn the_render_world_can_ask_for_faces_again() {
         .push(light, mask(&[NEG_X]));
     assert_eq!(scene.frame(), [mask(&[NEG_X])]);
     assert_eq!(scene.frame(), [0]);
+}
+
+impl Scene {
+    fn budget(&mut self, faces: u32) {
+        self.app
+            .world_mut()
+            .insert_resource(PointShadowFaceBudget(faces));
+    }
+
+    /// The faces each light draws in one frame.
+    fn step(&mut self) -> Vec<u8> {
+        self.app.update();
+        self.lights
+            .iter()
+            .map(|&light| {
+                self.app
+                    .world()
+                    .get::<PointShadowFaces>(light)
+                    .unwrap()
+                    .draw
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_frame_draws_no_more_faces_than_the_budget_and_finishes_the_nearest_light_first() {
+    let mut scene = Scene::new(&[Vec3::new(40.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)]);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.view)
+        .insert(GlobalTransform::IDENTITY);
+    scene.budget(4);
+    let frames: Vec<Vec<u8>> = (0..4).map(|_| scene.step()).collect();
+    for frame in &frames {
+        assert!(frame.iter().map(|d| d.count_ones()).sum::<u32>() <= 4);
+    }
+    // The near light (the second one) gets its six faces before the far one gets its last.
+    assert_eq!(frames[0], [0, 0b00_1111]);
+    assert_eq!(frames[1], [0b00_0011, 0b11_0000]);
+    assert_eq!(frames[2], [0b00_1111 << 2, 0]);
+    assert_eq!(frames[3], [0, 0]);
+}
+
+#[test]
+fn a_caster_that_moves_in_every_frame_does_not_starve_another_light() {
+    let mut scene = Scene::new(&[Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0)]);
+    for _ in 0..3 {
+        scene.step();
+    }
+    let dancer = scene.add_crate(Vec3::new(1.0, 0.0, 0.0));
+    scene
+        .app
+        .world_mut()
+        .entity_mut(dancer)
+        .insert(DynamicShadowCaster);
+    scene.step();
+    scene.budget(1);
+    scene.add_crate(Vec3::new(101.0, 0.0, 0.0));
+    assert!(
+        (0..3).any(|_| scene.step()[1] != 0),
+        "the far light's face is drawn within three frames"
+    );
 }

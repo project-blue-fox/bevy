@@ -53,6 +53,20 @@ impl Default for PointShadowSlots {
     }
 }
 
+/// How many faces of kept maps are drawn in one frame at most. Faces over the limit wait for a later
+/// frame: first those of lights that do not have all six yet, the largest on screen first, then those
+/// that changed longest ago. A light without all its faces gives no light unless it already shone
+/// without a shadow. Unlimited by default.
+#[derive(Resource, Reflect, Clone, Copy, Debug, PartialEq)]
+#[reflect(Resource, Default, Clone, PartialEq)]
+pub struct PointShadowFaceBudget(pub u32);
+
+impl Default for PointShadowFaceBudget {
+    fn default() -> Self {
+        Self(u32::MAX)
+    }
+}
+
 /// Written by [`update_kept_point_shadows`] on every light that keeps its map.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointShadowFaces {
@@ -76,7 +90,8 @@ pub struct KeptShadowStats {
     pub faces_drawn: u32,
     /// Faces whose kept map is used.
     pub faces_kept: u32,
-    /// Faces that need a draw but get none: their light lights nothing in view or has no slot.
+    /// Faces that need a draw but get none: their light lights nothing in view or has no slot, or
+    /// the frame's [`PointShadowFaceBudget`] is spent.
     pub faces_waiting: u32,
 }
 
@@ -106,6 +121,10 @@ struct KeptLight {
     slot: u32,
     state: Option<LightState>,
     dirty: u8,
+    /// The faces drawn at least once into this slot.
+    drawn: u8,
+    /// The frame since which `dirty` faces have waited.
+    since: u64,
 }
 
 /// The slots and the state of every light that keeps its map.
@@ -140,10 +159,12 @@ pub fn update_kept_point_shadows(
     mut kept: ResMut<KeptPointShadows>,
     mut stats: ResMut<KeptShadowStats>,
     slots: Res<PointShadowSlots>,
+    budget: Res<PointShadowFaceBudget>,
+    mut frame: Local<u64>,
     map: Res<PointLightShadowMap>,
     changes: Res<ShadowCasterChanges>,
     redraws: Res<PointShadowRedraws>,
-    views: Query<&VisibleEntities>,
+    views: Query<(&VisibleEntities, Option<&GlobalTransform>)>,
     lights: Query<
         (
             Entity,
@@ -183,7 +204,7 @@ pub fn update_kept_point_shadows(
     // The lights `check_point_light_mesh_visibility` looks at: only their casters are collected.
     let in_view: bevy_ecs::entity::EntityHashSet = views
         .iter()
-        .flat_map(|view| view.get(TypeId::of::<ClusterVisibilityClass>()))
+        .flat_map(|(visible, _)| visible.get(TypeId::of::<ClusterVisibilityClass>()))
         .copied()
         .collect();
 
@@ -233,9 +254,12 @@ pub fn update_kept_point_shadows(
             slot,
             state: None,
             dirty: ALL_FACES,
+            drawn: 0,
+            since: 0,
         });
         light.slot = slot;
         light.state = None;
+        light.drawn = 0;
     }
 
     let redraws = core::mem::take(&mut *redraws.0.lock().unwrap());
@@ -255,7 +279,9 @@ pub fn update_kept_point_shadows(
             .collect()
     };
 
-    *stats = KeptShadowStats::default();
+    *frame += 1;
+    // The lights with faces to draw: (incomplete before redraws, then oldest, then largest).
+    let mut wanting: Vec<(bool, u64, f32, Entity)> = Vec::new();
     for (&entity, light) in &mut kept.0 {
         let Ok((_, point_light, transform, frusta, layers)) = lights.get(entity) else {
             continue;
@@ -267,6 +293,7 @@ pub fn update_kept_point_shadows(
             layers: layers_key(layers),
             map_size: map.size,
         };
+        let was_clean = light.dirty == 0;
         if light.state != Some(state) {
             light.state = Some(state);
             light.dirty = ALL_FACES;
@@ -277,13 +304,58 @@ pub fn update_kept_point_shadows(
             }
             light.dirty |= faces_touched(frusta, state.position, state.range, world_box);
         }
+        if was_clean {
+            light.since = *frame;
+        }
+        if light.dirty == 0 || light.slot == PointShadowFaces::NO_SLOT || !in_view.contains(&entity)
+        {
+            continue;
+        }
+        // Its size on screen: range over distance to the nearest camera.
+        let distance = views
+            .iter()
+            .filter_map(|(_, camera)| camera)
+            .map(|camera| camera.translation_vec3a().distance(state.position))
+            .fold(f32::MAX, f32::min);
+        let complete = light.drawn == ALL_FACES;
+        let since = if complete { light.since } else { 0 };
+        wanting.push((complete, since, state.range / distance.max(0.1), entity));
+    }
+    wanting.sort_unstable_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then(b.2.total_cmp(&a.2))
+            .then(a.3.index_u32().cmp(&b.3.index_u32()))
+    });
 
-        let has_slot = light.slot != PointShadowFaces::NO_SLOT;
-        let draw = if has_slot && in_view.contains(&entity) {
-            core::mem::take(&mut light.dirty)
-        } else {
-            0
+    let mut left = budget.0;
+    let mut draws = EntityHashMap::<u8>::default();
+    for (.., entity) in wanting {
+        let Some(light) = kept.0.get_mut(&entity) else {
+            continue;
         };
+        let mut draw = 0u8;
+        for face in 0..6 {
+            if left > 0 && light.dirty & (1 << face) != 0 {
+                draw |= 1 << face;
+                left -= 1;
+            }
+        }
+        if draw != 0 {
+            light.dirty &= !draw;
+            light.drawn |= draw;
+            // What still waits goes behind the lights that waited as long.
+            light.since = *frame;
+            draws.insert(entity, draw);
+        }
+    }
+
+    *stats = KeptShadowStats::default();
+    for (&entity, light) in &kept.0 {
+        if !lights.contains(entity) {
+            continue;
+        }
+        let draw = draws.get(&entity).copied().unwrap_or(0);
         stats.faces_drawn += draw.count_ones();
         stats.faces_waiting += light.dirty.count_ones();
         stats.faces_kept += 6 - draw.count_ones() - light.dirty.count_ones();

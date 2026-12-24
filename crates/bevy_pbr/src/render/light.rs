@@ -1418,6 +1418,7 @@ pub fn prepare_lights(
         let mut flags = PointLightFlags::NONE;
         let mut shadow_cube = 0usize;
         let mut kept_shadow = None;
+        let mut incomplete = false;
 
         if light.spot_light_angles.is_none() && light.shadow_maps_enabled {
             if let Ok((_, kept)) = kept_lights.get(*entity) {
@@ -1431,6 +1432,8 @@ pub fn prepare_lights(
                     if kept_layers.complete(*main_entity) {
                         shadow_cube = kept.slot as usize;
                         kept_shadow = Some(true);
+                    } else {
+                        incomplete = true;
                     }
                 }
             } else {
@@ -1450,6 +1453,7 @@ pub fn prepare_lights(
         if shadowed {
             flags |= PointLightFlags::SHADOW_MAPS_ENABLED;
         }
+        let held_back = kept_layers.hold_back(*main_entity, incomplete, shadowed);
 
         if light.contact_shadows_enabled {
             flags |= PointLightFlags::CONTACT_SHADOWS_ENABLED;
@@ -1515,9 +1519,10 @@ pub fn prepare_lights(
                 light_custom_data,
                 // premultiply color by intensity
                 // we don't use the alpha at all, so no reason to multiply only [0..3]
-                color_inverse_square_range: (light.color.to_vec4() * light.intensity)
-                    .xyz()
-                    .extend(1.0 / (light.range * light.range)),
+                color_inverse_square_range: (light.color.to_vec4()
+                    * if held_back { 0.0 } else { light.intensity })
+                .xyz()
+                .extend(1.0 / (light.range * light.range)),
                 position_radius: light.transform.translation().extend(light.radius),
                 flags: flags.bits() | (shadow_cube as u32) << POINT_LIGHT_SHADOW_CUBE_SHIFT,
                 shadow_depth_bias: light.shadow_depth_bias,

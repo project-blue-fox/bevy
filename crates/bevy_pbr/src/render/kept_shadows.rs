@@ -12,7 +12,7 @@ use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
     render_phase::ViewBinnedRenderPhases,
     render_resource::{CachedPipelineState, PipelineCache, TextureId},
-    sync_world::{MainEntity, MainEntityHashMap, RenderEntity},
+    sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet, RenderEntity},
     view::{ExtractedView, RetainedViewEntity},
     Extract,
 };
@@ -79,17 +79,36 @@ pub struct KeptShadowLayers {
     /// Cubes held for lights without kept maps: only grows, so that the array keeps its size.
     pub(crate) reserved_unkept: u32,
     pub(crate) lights: MainEntityHashMap<KeptLayerRecord>,
+    /// The lights that shone without a shadow in the last frame, and those of this one.
+    unshadowed_before: MainEntityHashSet,
+    unshadowed: MainEntityHashSet,
 }
 
 impl KeptShadowLayers {
     /// Forgets all content if the array is another texture than last frame's.
     pub(crate) fn begin_frame(&mut self, texture: TextureId) {
+        self.unshadowed_before = core::mem::take(&mut self.unshadowed);
         if self.texture != Some(texture) {
             self.texture = Some(texture);
             for record in self.lights.values_mut() {
                 record.valid = 0;
             }
         }
+    }
+
+    /// Whether `light` must give no light this frame: its kept map is `incomplete` and it did not
+    /// shine without a shadow before, so it would flash unshadowed until the map is whole.
+    pub(crate) fn hold_back(
+        &mut self,
+        light: MainEntity,
+        incomplete: bool,
+        shadowed: bool,
+    ) -> bool {
+        let held = incomplete && !self.unshadowed_before.contains(&light);
+        if !held && !shadowed {
+            self.unshadowed.insert(light);
+        }
+        held
     }
 
     /// Records that `draw` faces of `light` are drawn into `slot` this frame. Returns the faces
@@ -278,5 +297,25 @@ mod tests {
         layers.begin_frame(TextureId::new());
         assert!(!layers.complete(light(1)));
         assert!(!layers.complete(light(2)));
+    }
+
+    #[test]
+    fn a_light_without_all_its_faces_is_held_back_unless_it_already_shone_without_a_shadow() {
+        let mut layers = KeptShadowLayers::default();
+        let texture = TextureId::new();
+        layers.begin_frame(texture);
+        // A new light: dark until its map is whole.
+        assert!(layers.hold_back(light(1), true, false));
+        // A light the budget gives a shadow only now: it shone before, and goes on shining.
+        assert!(!layers.hold_back(light(2), false, false));
+        layers.begin_frame(texture);
+        assert!(layers.hold_back(light(1), true, false));
+        assert!(!layers.hold_back(light(2), true, false));
+        layers.begin_frame(texture);
+        assert!(!layers.hold_back(light(1), false, true));
+        assert!(!layers.hold_back(light(2), true, false));
+        // A shadowed light that lost its map does not shine through walls meanwhile.
+        layers.begin_frame(texture);
+        assert!(layers.hold_back(light(1), true, false));
     }
 }

@@ -61,8 +61,8 @@ use bevy_color::{Color, LinearRgba};
 
 pub use atmosphere::*;
 use bevy_light::{
-    AmbientLight, DirectionalLight, PointLight, PointShadowRedraws, PointShadowSlots, RectLight,
-    ShadowFilteringMethod, SpotLight,
+    AmbientLight, DirectionalLight, PointLight, PointShadowFaceBudget, PointShadowRedraws,
+    PointShadowSlots, RectLight, ShadowFilteringMethod, SpotLight,
 };
 use bevy_shader::{load_shader_library, ShaderRef};
 pub use cluster::*;
@@ -419,6 +419,7 @@ impl Plugin for PbrPlugin {
             .insert_resource(redraws)
             .init_resource::<KeptShadowLayers>()
             .init_resource::<PointShadowSlots>()
+            .init_resource::<PointShadowFaceBudget>()
             .init_resource::<RenderShadowLodOrigin>();
 
         render_app

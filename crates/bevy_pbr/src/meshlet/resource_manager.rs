@@ -949,6 +949,14 @@ pub fn prepare_meshlet_per_frame_resources(
         .flat_map(|lights| lights.lights.iter().copied())
         .collect();
 
+    // A despawned view's pyramid and visibility bits would stay for good.
+    resource_manager
+        .previous_depth_pyramids
+        .retain(|&view, _| views.contains(view));
+    instance_manager
+        .view_instance_visibility
+        .retain(|&view, _| views.contains(view));
+
     for (
         view_entity,
         view,
@@ -968,6 +976,13 @@ pub fn prepare_meshlet_per_frame_resources(
         // A cascade whose map is kept from an earlier frame is not rasterized: drop last frame's
         // per-frame resources, and keep its previous depth pyramid for when it is drawn again.
         if cached {
+            // The face of a kept point light map holds nothing until it is drawn again: its pyramid
+            // would cost more than the face itself.
+            if !matches!(light_entity, Some(LightEntity::Directional { .. })) {
+                resource_manager
+                    .previous_depth_pyramids
+                    .remove(&view_entity);
+            }
             commands
                 .entity(view_entity)
                 .remove::<(MeshletViewResources, MeshletViewBindGroups)>();
