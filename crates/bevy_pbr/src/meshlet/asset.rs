@@ -1,23 +1,34 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use bevy_asset::{
     io::{Reader, Writer},
     saver::{AssetSaver, SavedAsset},
-    Asset, AssetLoader, AssetPath, AsyncReadExt, AsyncWriteExt, LoadContext,
+    Asset, AssetLoader, AssetPath, AsyncWriteExt, LoadContext,
 };
 use bevy_math::{Vec2, Vec3};
 use bevy_reflect::TypePath;
 use bevy_render::render_resource::ShaderType;
-use bevy_tasks::block_on;
 use bytemuck::{Pod, Zeroable};
-use lz4_flex::frame::{FrameDecoder, FrameEncoder};
+use lz4_flex::frame::FrameDecoder;
 use std::io::{Read, Write};
 use thiserror::Error;
+
+use super::pages::PagedMeshletMesh;
 
 /// Unique identifier for the [`MeshletMesh`] asset format.
 const MESHLET_MESH_ASSET_MAGIC: u64 = 1717551717668;
 
-/// The current version of the [`MeshletMesh`] asset format.
-pub const MESHLET_MESH_ASSET_VERSION: u64 = 3;
+/// The current version of the [`MeshletMesh`] asset format: the payload in pages (`pages.rs`).
+pub const MESHLET_MESH_ASSET_VERSION: u64 = 4;
+
+/// The format before pages, which is still read: the flat arrays as one LZ4 frame.
+const MESHLET_MESH_FLAT_VERSION: u64 = 3;
+
+/// The format version of a meshlet mesh file, from its first 16 bytes. `None` if it is no such file.
+pub fn meshlet_mesh_file_version(start: &[u8]) -> Option<u64> {
+    let (magic, rest) = start.split_first_chunk::<8>()?;
+    let (version, _) = rest.split_first_chunk::<8>()?;
+    (u64::from_le_bytes(*magic) == MESHLET_MESH_ASSET_MAGIC).then(|| u64::from_le_bytes(*version))
+}
 
 /// A mesh that has been pre-processed into multiple small clusters of triangles called meshlets.
 ///
@@ -144,6 +155,51 @@ pub struct MeshletBoundingSphere {
     pub radius: f32,
 }
 
+impl MeshletMesh {
+    /// The bytes of this mesh's file, in format [`MESHLET_MESH_ASSET_VERSION`].
+    pub fn to_file_bytes(&self) -> Result<Vec<u8>, MeshletMeshSaveOrLoadError> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MESHLET_MESH_ASSET_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&MESHLET_MESH_ASSET_VERSION.to_le_bytes());
+        PagedMeshletMesh::lay_out(self)?.write(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Reads a file of format [`MESHLET_MESH_ASSET_VERSION`] or of format 3, its predecessor without
+    /// pages. A damaged file is an error.
+    pub fn from_file_bytes(bytes: &[u8]) -> Result<Self, MeshletMeshSaveOrLoadError> {
+        match meshlet_mesh_file_version(bytes) {
+            Some(MESHLET_MESH_ASSET_VERSION) => PagedMeshletMesh::read(&bytes[16..])?.to_flat(),
+            Some(MESHLET_MESH_FLAT_VERSION) => read_flat(&bytes[16..]),
+            Some(found) => Err(MeshletMeshSaveOrLoadError::WrongVersion { found }),
+            None => Err(MeshletMeshSaveOrLoadError::WrongFileType),
+        }
+    }
+}
+
+/// What follows the magic number and the version in a file of format 3.
+fn read_flat(bytes: &[u8]) -> Result<MeshletMesh, MeshletMeshSaveOrLoadError> {
+    let short = MeshletMeshSaveOrLoadError::Damaged("the file is cut short");
+    let (aabb, rest) = bytes
+        .split_at_checked(size_of::<MeshletAabb>())
+        .ok_or(short)?;
+    let (bvh_depth, rest) = rest
+        .split_first_chunk::<4>()
+        .ok_or(MeshletMeshSaveOrLoadError::Damaged("the file is cut short"))?;
+    let reader = &mut FrameDecoder::new(rest);
+    Ok(MeshletMesh {
+        aabb: bytemuck::pod_read_unaligned(aabb),
+        bvh_depth: u32::from_le_bytes(*bvh_depth),
+        vertex_positions: read_slice(reader)?.into(),
+        vertex_normals: read_slice(reader)?.into(),
+        vertex_uvs: read_slice(reader)?.into(),
+        indices: read_slice(reader)?.into(),
+        bvh: read_slice(reader)?.into(),
+        meshlets: read_slice(reader)?.into(),
+        meshlet_cull_data: read_slice(reader)?.into(),
+    })
+}
+
 /// An [`AssetSaver`] for `.meshlet_mesh` [`MeshletMesh`] assets.
 #[derive(TypePath)]
 pub struct MeshletMeshSaver;
@@ -161,32 +217,7 @@ impl AssetSaver for MeshletMeshSaver {
         _settings: &(),
         _asset_path: AssetPath<'_>,
     ) -> Result<(), MeshletMeshSaveOrLoadError> {
-        // Write asset magic number
-        writer
-            .write_all(&MESHLET_MESH_ASSET_MAGIC.to_le_bytes())
-            .await?;
-
-        // Write asset version
-        writer
-            .write_all(&MESHLET_MESH_ASSET_VERSION.to_le_bytes())
-            .await?;
-
-        writer.write_all(bytemuck::bytes_of(&asset.aabb)).await?;
-        writer
-            .write_all(bytemuck::bytes_of(&asset.bvh_depth))
-            .await?;
-
-        // Compress and write asset data
-        let mut writer = FrameEncoder::new(AsyncWriteSyncAdapter(writer));
-        write_slice(&asset.vertex_positions, &mut writer)?;
-        write_slice(&asset.vertex_normals, &mut writer)?;
-        write_slice(&asset.vertex_uvs, &mut writer)?;
-        write_slice(&asset.indices, &mut writer)?;
-        write_slice(&asset.bvh, &mut writer)?;
-        write_slice(&asset.meshlets, &mut writer)?;
-        write_slice(&asset.meshlet_cull_data, &mut writer)?;
-        writer.finish()?;
-
+        writer.write_all(&asset.to_file_bytes()?).await?;
         Ok(())
     }
 }
@@ -206,46 +237,9 @@ impl AssetLoader for MeshletMeshLoader {
         _settings: &(),
         _load_context: &mut LoadContext<'_>,
     ) -> Result<MeshletMesh, MeshletMeshSaveOrLoadError> {
-        // Load and check magic number
-        let magic = async_read_u64(reader).await?;
-        if magic != MESHLET_MESH_ASSET_MAGIC {
-            return Err(MeshletMeshSaveOrLoadError::WrongFileType);
-        }
-
-        // Load and check asset version
-        let version = async_read_u64(reader).await?;
-        if version != MESHLET_MESH_ASSET_VERSION {
-            return Err(MeshletMeshSaveOrLoadError::WrongVersion { found: version });
-        }
-
-        let mut bytes = [0u8; size_of::<MeshletAabb>()];
-        reader.read_exact(&mut bytes).await?;
-        let aabb = bytemuck::cast(bytes);
-        let mut bytes = [0u8; size_of::<u32>()];
-        reader.read_exact(&mut bytes).await?;
-        let bvh_depth = u32::from_le_bytes(bytes);
-
-        // Load and decompress asset data
-        let reader = &mut FrameDecoder::new(AsyncReadSyncAdapter(reader));
-        let vertex_positions = read_slice(reader)?;
-        let vertex_normals = read_slice(reader)?;
-        let vertex_uvs = read_slice(reader)?;
-        let indices = read_slice(reader)?;
-        let bvh = read_slice(reader)?;
-        let meshlets = read_slice(reader)?;
-        let meshlet_cull_data = read_slice(reader)?;
-
-        Ok(MeshletMesh {
-            vertex_positions,
-            vertex_normals,
-            vertex_uvs,
-            indices,
-            bvh,
-            meshlets,
-            meshlet_cull_data,
-            aabb,
-            bvh_depth,
-        })
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        MeshletMesh::from_file_bytes(&bytes)
     }
 
     fn extensions(&self) -> &[&str] {
@@ -257,18 +251,14 @@ impl AssetLoader for MeshletMeshLoader {
 pub enum MeshletMeshSaveOrLoadError {
     #[error("file was not a MeshletMesh asset")]
     WrongFileType,
-    #[error("expected asset version {MESHLET_MESH_ASSET_VERSION} but found version {found}")]
+    #[error("expected asset version {MESHLET_MESH_ASSET_VERSION} or {MESHLET_MESH_FLAT_VERSION} but found version {found}")]
     WrongVersion { found: u64 },
+    #[error("the MeshletMesh file is damaged: {0}")]
+    Damaged(&'static str),
     #[error("failed to compress or decompress asset data")]
     CompressionOrDecompression(#[from] lz4_flex::frame::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
-}
-
-async fn async_read_u64(reader: &mut dyn Reader) -> Result<u64, std::io::Error> {
-    let mut bytes = [0u8; 8];
-    reader.read_exact(&mut bytes).await?;
-    Ok(u64::from_le_bytes(bytes))
 }
 
 fn read_u64(reader: &mut dyn Read) -> Result<u64, std::io::Error> {
@@ -277,7 +267,7 @@ fn read_u64(reader: &mut dyn Read) -> Result<u64, std::io::Error> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn write_slice<T: Pod>(
+pub(super) fn write_slice<T: Pod>(
     field: &[T],
     writer: &mut dyn Write,
 ) -> Result<(), MeshletMeshSaveOrLoadError> {
@@ -286,34 +276,18 @@ fn write_slice<T: Pod>(
     Ok(())
 }
 
-fn read_slice<T: Pod>(reader: &mut dyn Read) -> Result<Arc<[T]>, std::io::Error> {
-    let len = read_u64(reader)? as usize;
-
-    let mut data: Arc<[T]> = core::iter::repeat_with(T::zeroed).take(len).collect();
-    let slice = Arc::get_mut(&mut data).unwrap();
-    reader.read_exact(bytemuck::cast_slice_mut(slice))?;
-
-    Ok(data)
-}
-
-// TODO: Use async for everything and get rid of this adapter
-struct AsyncWriteSyncAdapter<'a>(&'a mut Writer);
-
-impl Write for AsyncWriteSyncAdapter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        block_on(self.0.write(buf))
+/// Reads what [`write_slice`] wrote. A length the data does not bear out is an error: memory is taken
+/// for what is there, not for what a damaged length claims.
+pub(super) fn read_slice<T: Pod>(
+    mut reader: &mut dyn Read,
+) -> Result<Vec<T>, MeshletMeshSaveOrLoadError> {
+    let size = read_u64(reader)?.checked_mul(size_of::<T>() as u64).ok_or(
+        MeshletMeshSaveOrLoadError::Damaged("a length past all memory"),
+    )?;
+    let mut bytes = Vec::new();
+    Read::take(&mut reader, size).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(MeshletMeshSaveOrLoadError::Damaged("the data ends early"));
     }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        block_on(self.0.flush())
-    }
-}
-
-// TODO: Use async for everything and get rid of this adapter
-struct AsyncReadSyncAdapter<'a>(&'a mut dyn Reader);
-
-impl Read for AsyncReadSyncAdapter<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        block_on(self.0.read(buf))
-    }
+    Ok(bytemuck::pod_collect_to_vec(&bytes))
 }

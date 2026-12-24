@@ -15,6 +15,7 @@ mod lod_error;
 mod material_pipeline_prepare;
 mod material_shade_nodes;
 mod meshlet_mesh_manager;
+mod pages;
 mod persistent_buffer;
 mod persistent_buffer_impls;
 mod pipelines;
@@ -42,7 +43,8 @@ pub use self::assembly::{
 };
 pub use self::assembly_wind::MeshletAssemblyWind;
 pub use self::asset::{
-    MeshletMesh, MeshletMeshLoader, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
+    meshlet_mesh_file_version, MeshletMesh, MeshletMeshLoader, MeshletMeshSaveOrLoadError,
+    MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
 pub use self::capacity::{
     MeshletBufferStats, MeshletBufferUse, MeshletCapacity, MeshletCapacityReport,
