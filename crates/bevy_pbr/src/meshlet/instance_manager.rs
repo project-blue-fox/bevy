@@ -122,6 +122,8 @@ pub struct InstanceManager {
     /// World boxes of meshlet shadow casters that changed in the last extraction (the old and the
     /// new box), for invalidating virtual shadow map pages.
     pub(crate) shadow_box_changes: Vec<WorldBox>,
+    /// The same of dynamic casters, which are not in what a virtual shadow map caches.
+    pub(crate) dynamic_shadow_box_changes: Vec<WorldBox>,
     /// Instance data uploaded this frame, in bytes (buffers and visibility bits).
     frame_upload_bytes: AtomicU64,
 
@@ -308,6 +310,7 @@ impl InstanceManager {
             visibility_changes: SlotChanges::default(),
             bvh_depths: DepthCounts::default(),
             shadow_box_changes: Vec::new(),
+            dynamic_shadow_box_changes: Vec::new(),
             frame_upload_bytes: AtomicU64::new(0),
 
             material_id_lookup: HashMap::default(),
@@ -402,8 +405,14 @@ impl InstanceManager {
         // map caches, a static one is.
         let switched = (state.flags ^ flags.bits()) & MeshFlags::VSM_DYNAMIC_CASTER.bits() != 0;
         if state.caster_box != caster_box || state.layers != instance.layers || switched {
-            self.shadow_box_changes
-                .extend(state.caster_box.iter().chain(caster_box.iter()));
+            for (caster_box, flags) in [(state.caster_box, state.flags), (caster_box, flags.bits())]
+            {
+                if flags & MeshFlags::VSM_DYNAMIC_CASTER.bits() != 0 {
+                    self.dynamic_shadow_box_changes.extend(caster_box);
+                } else {
+                    self.shadow_box_changes.extend(caster_box);
+                }
+            }
         }
         self.bvh_depths.replace(state.bvh_depth, instance.bvh_depth);
         *state = SlotState {
@@ -536,15 +545,18 @@ impl InstanceManager {
         }
     }
 
-    /// Where shadow casters appeared, left or changed since last frame's extraction.
-    pub(crate) fn shadow_box_changes(&self) -> &[WorldBox] {
-        &self.shadow_box_changes
+    /// Where shadow casters appeared, left or changed since last frame's extraction, static or dynamic.
+    pub(crate) fn shadow_box_changes(&self) -> impl Iterator<Item = &WorldBox> + Clone {
+        self.shadow_box_changes
+            .iter()
+            .chain(&self.dynamic_shadow_box_changes)
     }
 
     /// Before extraction: forgets last frame's changes. A view that missed more of the visibility
     /// ones than are worth following is built whole anyway.
     pub(crate) fn begin_extraction(&mut self) {
         self.shadow_box_changes.clear();
+        self.dynamic_shadow_box_changes.clear();
         self.visibility_changes
             .trim(follow_limit(self.instances.len()));
     }
@@ -1731,6 +1743,42 @@ mod tests {
             manager.shadow_box_changes.clear();
             manager.set_instance(entity(0), assembly(dynamic));
             assert!(manager.shadow_box_changes.is_empty(), "nothing changed");
+        }
+    }
+
+    #[test]
+    fn a_dynamic_instance_that_moves_leaves_the_static_casters_alone() {
+        let mut manager = InstanceManager::new();
+        let at = |x, dynamic_shadow_caster| {
+            let mut extracted = instance(0.0, 0.0);
+            extracted.world_box = Some(WorldBox {
+                min: Vec3::splat(x).into(),
+                max: Vec3::splat(x + 1.0).into(),
+            });
+            extracted.dynamic_shadow_caster = dynamic_shadow_caster;
+            extracted
+        };
+        manager.set_instance(entity(0), at(0.0, false));
+        frame(&mut manager);
+        // The steps of a caster that turns dynamic with the second one and static with the fourth:
+        // boxes of static casters and of dynamic ones.
+        let steps = [
+            (1.0, false, 2, 0),
+            (2.0, true, 1, 1),
+            (3.0, true, 0, 2),
+            (4.0, false, 1, 1),
+        ];
+        for (x, dynamic, stale, moved) in steps {
+            manager.begin_extraction();
+            manager.set_instance(entity(0), at(x, dynamic));
+            assert_eq!(manager.shadow_box_changes.len(), stale, "step to {x}");
+            assert_eq!(
+                manager.dynamic_shadow_box_changes.len(),
+                moved,
+                "step to {x}"
+            );
+            assert_eq!(manager.shadow_box_changes().count(), 2);
+            frame(&mut manager);
         }
     }
 

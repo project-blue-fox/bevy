@@ -6,6 +6,8 @@
 //! kept map is wrong, so the cascade must be redrawn in this frame. [`collect_shadow_caster_changes`]
 //! gathers the world-space boxes of such casters into [`ShadowCasterChanges`], and
 //! `build_directional_light_cascades` redraws every kept cascade whose map one of them touches.
+//! Those of dynamic casters are kept apart: a virtual shadow map does not cache them, so their moves leave
+//! its cached static casters valid.
 //!
 //! Changes that only happen in a shader (wind, vertex animation) are not seen here.
 
@@ -19,10 +21,10 @@ use bevy_ecs::{
     prelude::*,
 };
 use bevy_math::{Mat4, Vec3A};
-use bevy_mesh::Mesh3d;
+use bevy_mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh, Mesh3d};
 use bevy_transform::components::GlobalTransform;
 
-use crate::NotShadowCaster;
+use crate::{AnimatedShadowCaster, DynamicShadowCaster, NotShadowCaster};
 
 /// A world-space axis-aligned box.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,16 +93,32 @@ pub fn shades_slice(caster: (Vec3A, Vec3A), slice: (Vec3A, Vec3A)) -> bool {
 /// after [`SimulationLightSystems::CollectShadowCasterChanges`](crate::SimulationLightSystems).
 #[derive(Resource, Default, Debug)]
 pub struct ShadowCasterChanges {
-    /// The boxes of this frame's changed casters.
+    /// The boxes of this frame's changed casters, without those in `dynamic_boxes`.
     pub boxes: Vec<WorldBox>,
+    /// The boxes of the changed casters that are dynamic: skinned, morphed or with
+    /// [`DynamicShadowCaster`]. A virtual shadow map with static separation draws them every frame and
+    /// keeps the static casters under them; everything else treats them like `boxes`.
+    pub dynamic_boxes: Vec<WorldBox>,
 }
 
 impl ShadowCasterChanges {
+    /// The boxes of all changed casters, static and dynamic.
+    pub fn all(&self) -> impl Iterator<Item = &WorldBox> {
+        self.boxes.iter().chain(&self.dynamic_boxes)
+    }
+
+    fn push(&mut self, (world_box, dynamic): (WorldBox, bool)) {
+        if dynamic {
+            self.dynamic_boxes.push(world_box);
+        } else {
+            self.boxes.push(world_box);
+        }
+    }
+
     /// Whether a changed caster can shade a receiver in a cascade's slice of the view, given as
     /// light-space bounds (see [`shades_slice`]).
     pub fn shade_slice(&self, light_from_world: &Mat4, slice: (Vec3A, Vec3A)) -> bool {
-        self.boxes
-            .iter()
+        self.all()
             .any(|b| shades_slice(b.light_bounds(light_from_world), slice))
     }
 }
@@ -108,8 +126,9 @@ impl ShadowCasterChanges {
 /// What [`collect_shadow_caster_changes`] remembers per caster between frames.
 #[derive(Default)]
 pub struct CasterRecord {
-    /// The caster's box while it casts; `None` while it is hidden or does not cast.
-    casting: EntityHashMap<WorldBox>,
+    /// The caster's box while it casts, and whether it is dynamic; `None` while it is hidden or does
+    /// not cast.
+    casting: EntityHashMap<(WorldBox, bool)>,
     /// The visibility range band per caster with a [`VisibilityRange`], per camera.
     bands: EntityHashMap<u32>,
 }
@@ -193,6 +212,7 @@ pub fn collect_shadow_caster_changes(
                 Changed<Mesh3d>,
                 Added<VisibilityRange>,
                 Added<NotShadowCaster>,
+                Added<DynamicShadowCaster>,
             )>,
         ),
     >,
@@ -203,13 +223,21 @@ pub fn collect_shadow_caster_changes(
         Option<&InheritedVisibility>,
         Option<&VisibilityRange>,
         Has<NotShadowCaster>,
+        (
+            Has<SkinnedMesh>,
+            Has<MeshMorphWeights>,
+            Has<DynamicShadowCaster>,
+            Has<AnimatedShadowCaster>,
+        ),
     )>,
     mut stopped_hiding: RemovedComponents<NotShadowCaster>,
+    mut no_longer_dynamic: RemovedComponents<DynamicShadowCaster>,
     mut removed: RemovedComponents<Aabb>,
     ranged: Query<(Entity, &GlobalTransform, &Aabb, &VisibilityRange), Without<NotShadowCaster>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
 ) {
     changes.boxes.clear();
+    changes.dynamic_boxes.clear();
     let CasterRecord { casting, bands } = &mut *record;
     let eyes = eyes(&cameras);
 
@@ -217,6 +245,7 @@ pub fn collect_shadow_caster_changes(
     // on or off, removed); others only enter `todo` through their visibility range below.
     let mut component_changed: EntityHashSet = changed.iter().collect();
     component_changed.extend(stopped_hiding.read());
+    component_changed.extend(no_longer_dynamic.read());
     component_changed.extend(removed.read());
     // A range that replaced another on an otherwise unchanged caster is judged by its band below,
     // as a camera move is. A caster without a band yet (it had no range or did not cast) changed.
@@ -249,21 +278,36 @@ pub fn collect_shadow_caster_changes(
     bands.retain(|entity, _| ranged.contains(*entity));
 
     for entity in todo {
+        // `classify_animated_shadow_casters` reports the box itself when it switches a caster.
+        let mut reports_switches = false;
         let now = casters.get(entity).ok().and_then(
-            |(transform, aabb, visibility, range, not_caster)| {
+            |(
+                transform,
+                aabb,
+                visibility,
+                range,
+                not_caster,
+                (skinned, morphed, dynamic, animated),
+            )| {
+                reports_switches = animated;
                 let casts = !not_caster
                     && visibility.is_none_or(|v| v.get())
                     && range.is_none_or(|range| {
                         in_range(range, range_position(range, transform, aabb), &eyes)
                     });
-                casts.then(|| WorldBox::from_aabb(aabb, transform))
+                casts.then(|| {
+                    (
+                        WorldBox::from_aabb(aabb, transform),
+                        skinned || morphed || dynamic,
+                    )
+                })
             },
         );
         let before = match now {
             Some(b) => casting.insert(entity, b),
             None => casting.remove(&entity),
         };
-        if before == now {
+        if before == now || reports_switches && before.map(|b| b.0) == now.map(|b| b.0) {
             continue;
         }
         // A caster that starts or stops counting only through its range does so while fully
@@ -271,8 +315,9 @@ pub fn collect_shadow_caster_changes(
         if !component_changed.contains(&entity) && before.is_some() != now.is_some() {
             continue;
         }
-        changes.boxes.extend(before);
-        changes.boxes.extend(now);
+        for changed in before.into_iter().chain(now) {
+            changes.push(changed);
+        }
     }
 }
 
@@ -427,6 +472,69 @@ mod tests {
             ),
             1
         );
+    }
+
+    /// A caster at the origin steps to x = 1, 2 .. with `components`; the lengths of `boxes` and
+    /// `dynamic_boxes` per step.
+    fn boxes_of_steps(components: impl Bundle) -> Vec<(usize, usize)> {
+        let mut world = World::new();
+        world.init_resource::<ShadowCasterChanges>();
+        let aabb = Aabb {
+            center: Vec3A::ZERO,
+            half_extents: Vec3A::ONE,
+        };
+        let caster = world
+            .spawn((GlobalTransform::IDENTITY, aabb, components))
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(collect_shadow_caster_changes);
+        schedule.run(&mut world);
+        (1..4)
+            .map(|x| {
+                world
+                    .entity_mut(caster)
+                    .insert(GlobalTransform::from_xyz(x as f32, 0.0, 0.0));
+                schedule.run(&mut world);
+                let changes = world.resource::<ShadowCasterChanges>();
+                assert_eq!(changes.all().count(), 2, "where it was and where it is");
+                (changes.boxes.len(), changes.dynamic_boxes.len())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_moving_dynamic_caster_leaves_the_static_ones_alone() {
+        assert_eq!(boxes_of_steps(()), [(2, 0); 3]);
+        assert_eq!(boxes_of_steps(DynamicShadowCaster), [(0, 2); 3]);
+        assert_eq!(boxes_of_steps(SkinnedMesh::default()), [(0, 2); 3]);
+    }
+
+    #[test]
+    fn a_caster_that_switches_leaves_or_joins_the_static_ones() {
+        let mut world = World::new();
+        world.init_resource::<ShadowCasterChanges>();
+        let aabb = Aabb {
+            center: Vec3A::ZERO,
+            half_extents: Vec3A::ONE,
+        };
+        let caster = world.spawn((GlobalTransform::IDENTITY, aabb)).id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(collect_shadow_caster_changes);
+        let mut step = |world: &mut World| {
+            schedule.run(world);
+            let changes = world.resource::<ShadowCasterChanges>();
+            (changes.boxes.len(), changes.dynamic_boxes.len())
+        };
+        step(&mut world);
+        world.entity_mut(caster).insert(DynamicShadowCaster);
+        assert_eq!(step(&mut world), (1, 1), "the static layer still has it");
+        let at = |x| GlobalTransform::from_xyz(x, 0.0, 0.0);
+        world.entity_mut(caster).insert(at(1.0));
+        assert_eq!(step(&mut world), (0, 2));
+        world.entity_mut(caster).remove::<DynamicShadowCaster>();
+        assert_eq!(step(&mut world), (1, 1), "the static layer lacks it");
+        world.entity_mut(caster).insert(at(2.0));
+        assert_eq!(step(&mut world), (2, 0));
     }
 
     #[test]

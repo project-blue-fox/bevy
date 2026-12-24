@@ -229,7 +229,7 @@ pub fn redraw_for_late_meshlets(
         return;
     };
     let boxes = instances.shadow_box_changes();
-    if boxes.is_empty() {
+    if boxes.clone().next().is_none() {
         return;
     }
     for (main_entity, light, frusta) in &lights {
@@ -237,7 +237,7 @@ pub fn redraw_for_late_meshlets(
             continue;
         };
         let position = light.transform.translation().into();
-        let touched = boxes.iter().fold(0, |faces, world_box| {
+        let touched = boxes.clone().fold(0, |faces, world_box| {
             faces | bevy_light::faces_touched(frusta, position, light.range, world_box)
         });
         // The faces that run this frame draw them anyway.
