@@ -536,6 +536,11 @@ impl InstanceManager {
         }
     }
 
+    /// Where shadow casters appeared, left or changed since last frame's extraction.
+    pub(crate) fn shadow_box_changes(&self) -> &[WorldBox] {
+        &self.shadow_box_changes
+    }
+
     /// Before extraction: forgets last frame's changes. A view that missed more of the visibility
     /// ones than are worth following is built whole anyway.
     pub(crate) fn begin_extraction(&mut self) {
