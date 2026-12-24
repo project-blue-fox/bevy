@@ -297,7 +297,7 @@ impl InstanceState {
         let resolved = self.resolve_instance(inputs, lights, entity, &mut instance, || {
             let mesh_name = mesh
                 .path()
-                .map_or_else(|| format!("{mesh_id}"), |path| path.to_string());
+                .map_or_else(|| format!("{mesh_id}"), ToString::to_string);
             match name {
                 Some(name) => format!("{mesh_name} of \"{name}\""),
                 None => mesh_name,
