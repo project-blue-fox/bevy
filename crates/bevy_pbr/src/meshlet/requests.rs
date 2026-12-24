@@ -155,26 +155,35 @@ impl RequestSlots {
     }
 }
 
-/// Two sorted lists of pages as one, each page with its larger priority.
-fn merge(
-    mut pages: Vec<(MeshletPageId, u32)>,
-    mut other: Vec<(MeshletPageId, u32)>,
-) -> Vec<(MeshletPageId, u32)> {
+/// Two lists of pages, each sorted by page and naming none twice, as one: a page of both with its larger
+/// priority. A frame with two readbacks runs this on a system's thread, so it walks the lists once.
+fn merge(pages: AskedPages, other: AskedPages) -> AskedPages {
     // Most frames have one readback and most readbacks one array: nothing to merge.
     if pages.is_empty() {
         return other;
     }
-    pages.append(&mut other);
-    pages.sort_unstable();
-    // Of equal pages the last one has the larger priority.
-    pages.dedup_by(|next, kept| {
-        let same = next.0 == kept.0;
-        if same {
-            kept.1 = kept.1.max(next.1);
+    if other.is_empty() {
+        return pages;
+    }
+    let mut merged = Vec::with_capacity(pages.len().max(other.len()));
+    let mut pages = pages.into_iter().peekable();
+    let mut other = other.into_iter().peekable();
+    while let (Some(&(page, priority)), Some(&(next, larger))) = (pages.peek(), other.peek()) {
+        if page <= next {
+            pages.next();
         }
-        same
-    });
-    pages
+        if next <= page {
+            other.next();
+        }
+        merged.push(match page.cmp(&next) {
+            core::cmp::Ordering::Less => (page, priority),
+            core::cmp::Ordering::Greater => (next, larger),
+            core::cmp::Ordering::Equal => (page, priority.max(larger)),
+        });
+    }
+    merged.extend(pages);
+    merged.extend(other);
+    merged
 }
 
 /// How much the views asked for.
@@ -531,6 +540,13 @@ mod tests {
     fn readbacks_merge_to_the_larger_priority() {
         let first = alloc::vec![(page(1, 0), 4), (page(1, 2), 9), (page(3, 0), 1)];
         let second = alloc::vec![(page(1, 0), 6), (page(1, 1), 2), (page(3, 0), 1)];
+        assert_eq!(merge(Vec::new(), first.clone()), first);
+        assert_eq!(merge(first.clone(), Vec::new()), first);
+        // A list that goes on after the other has ended.
+        assert_eq!(
+            merge(alloc::vec![(page(0, 1), 3)], first.clone())[1..],
+            first[..]
+        );
         assert_eq!(
             merge(first, second),
             [
