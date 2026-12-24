@@ -40,6 +40,7 @@ pub fn extract_raytracing_scene_structural(
     render_entities: Extract<Query<RenderEntity>>,
     mut commands: Commands,
 ) {
+    let _diag = crate::scene::diag::span("extract_raytracing_scene_structural");
     // Process removed components before additions, that way it properly handles same-frame removal->insertion
     for main_entity in removed_raytracing_meshes.read() {
         if let Ok(render_entity) = render_entities.get(main_entity) {
@@ -78,6 +79,7 @@ pub fn extract_raytracing_stand_ins(
     render_entities: Extract<Query<RenderEntity, With<RaytracingMesh3d>>>,
     mut render_stand_ins: Query<&mut RaytracingStandIn>,
 ) {
+    let _diag = crate::scene::diag::span("extract_raytracing_stand_ins");
     for main_entity in removed.read() {
         if let Ok(render_entity) = render_entities.get(main_entity)
             && let Ok(mut stand_in) = render_stand_ins.get_mut(render_entity)
@@ -122,6 +124,7 @@ pub fn extract_raytracing_scene_transforms(
     >,
     bindings: Res<RaytracingSceneBindings>,
 ) {
+    let _diag = crate::scene::diag::span("extract_raytracing_scene_transforms");
     main_instances
         .par_iter()
         // Few of them move in most frames, and looking at one costs less than handing it to a thread
@@ -152,6 +155,7 @@ pub fn extract_raytracing_scene_meshes_and_materials(
     >,
     mut render_instances: Query<(&mut RaytracingMesh3d, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
+    let _diag = crate::scene::diag::span("extract_raytracing_scene_meshes_and_materials");
     for (render_entity, new_mesh, new_material) in &main_instances {
         if let Ok((mut mesh, mut material)) = render_instances.get_mut(render_entity) {
             *mesh = new_mesh.clone();
@@ -182,6 +186,7 @@ pub fn extract_raytracing_material_assets(
     mut render_materials: ResMut<StandardMaterialAssets>,
     mut events: Extract<MessageReader<AssetEvent<StandardMaterial>>>,
 ) {
+    let _diag = crate::scene::diag::span("extract_raytracing_material_assets");
     let render_materials = &mut *render_materials;
 
     render_materials.changed.clear();
@@ -222,6 +227,7 @@ pub fn extract_raytracing_environment_map_light(
     >,
     mut environment_map_light: ResMut<ExtractedEnvironmentMapLight>,
 ) {
+    let _diag = crate::scene::diag::span("extract_raytracing_environment_map_light");
     let mut extracted_env_map_light = ExtractedEnvironmentMapLight::default();
 
     for (camera, generated, pregenerated) in &cameras {

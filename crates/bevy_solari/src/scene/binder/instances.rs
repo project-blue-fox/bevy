@@ -275,6 +275,8 @@ impl InstanceState {
             }
         }
 
+        crate::scene::diag::count("refreshed", refresh.len() as u64);
+        crate::scene::diag::name_moved(|e| instances.get(e).ok().and_then(|d| d.5.map(|n| n.to_string())));
         for entity in refresh {
             match instances.get(entity) {
                 Ok(data) => self.refresh_instance(inputs, lights, entity, data),
@@ -583,6 +585,10 @@ impl RaytracingSceneBindings {
         previous_frame_transform: &PreviousGlobalTransform,
     ) {
         if let Some(instance) = self.instances.records.get(&entity) {
+            if self.instances.transforms.get(instance.slot) != GpuTransform(Affine3::from(transform.affine()).to_transpose()) {
+                crate::scene::diag::count("moved", 1);
+                crate::scene::diag::moved(entity);
+            }
             self.instances
                 .write_transforms(instance.slot, transform, previous_frame_transform);
         }

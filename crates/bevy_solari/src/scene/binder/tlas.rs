@@ -354,6 +354,9 @@ pub fn build_raytracing_tlas(
     pipeline: Res<TlasInstanceSetupPipeline>,
     mut render_context: RenderContext,
 ) {
+    let _diag = crate::scene::diag::span("build_raytracing_tlas");
+    crate::scene::diag::frame(bindings.instances.slots.high_water_mark() as usize, bindings.instances.live_count as usize);
+    crate::scene::diag::count("traced100", bindings.traced_instance_count() as u64);
     let bindings = &mut *bindings;
     let current_index = bindings.tlas.current_index;
 
@@ -373,6 +376,7 @@ pub fn build_raytracing_tlas(
     };
 
     if built {
+        crate::scene::diag::count("builds", 1);
         bindings.tlas.built[current_index] = true;
         bindings.tlas.build_count += 1;
         // The raw path reads the instances from GPU buffers. While an upload to them is late, the

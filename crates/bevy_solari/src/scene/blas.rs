@@ -99,6 +99,7 @@ pub fn prepare_raytracing_blas(
     render_queue: Res<RenderQueue>,
     mut diagnostics: Option<ResMut<DiagnosticsRecorder>>,
 ) {
+    let _diag = crate::scene::diag::span("prepare_raytracing_blas");
     blas_manager.changed.clear();
 
     // Delete BLAS for deleted or modified meshes
@@ -180,6 +181,7 @@ pub fn prepare_raytracing_blas(
 /// round. Run next to a system that submits (the mesh slab allocator, image uploads, meshlet buffer
 /// writes all do in `PrepareAssets`), the two threads deadlocked and the app froze.
 pub fn compact_raytracing_blas(world: &mut World) {
+    let _diag = crate::scene::diag::span("compact_raytracing_blas");
     world.resource_scope(|world, mut blas_manager: Mut<BlasManager>| {
         compact_some(&mut blas_manager, world.resource::<RenderQueue>());
     });
@@ -227,6 +229,7 @@ pub fn delete_raytracing_blas(
     mut blas_manager: ResMut<BlasManager>,
     render_queue: Res<RenderQueue>,
 ) {
+    let _diag = crate::scene::diag::span("delete_raytracing_blas");
     if blas_manager.pending_deletions.len() <= SETTLED_FRAMES_BEFORE_DELETION_ALLOWED {
         return;
     }

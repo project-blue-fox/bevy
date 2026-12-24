@@ -291,6 +291,7 @@ pub fn prepare_raytracing_scene_bind_group(
     mut sparse_buffer_update_bind_groups: ResMut<SparseBufferUpdateBindGroups>,
     mut bindings: ResMut<RaytracingSceneBindings>,
 ) {
+    let _diag = crate::scene::diag::span("prepare_raytracing_scene_bind_group");
     let bindings = &mut *bindings;
 
     prepare_sparse_uploads(

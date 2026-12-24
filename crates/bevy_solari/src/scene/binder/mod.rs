@@ -154,6 +154,7 @@ pub fn prepare_raytracing_scene_resources(
     instance_setup_pipeline: Res<TlasInstanceSetupPipeline>,
     mut bindings: ResMut<RaytracingSceneBindings>,
 ) {
+    let _diag = crate::scene::diag::span("prepare_raytracing_scene_resources");
     let bindings = &mut *bindings;
     let needs_previous_frame_data = needs_previous_frame_data.is_some();
 
