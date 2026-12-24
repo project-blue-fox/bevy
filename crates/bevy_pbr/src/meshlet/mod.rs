@@ -21,6 +21,8 @@ mod pipelines;
 mod raster_bins;
 mod resource_manager;
 mod shadow_changes;
+#[cfg(test)]
+mod test_device;
 mod virtual_shadow;
 mod virtual_shadow_bins;
 mod visibility_buffer_raster_node;

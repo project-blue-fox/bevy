@@ -13,7 +13,7 @@ use crate::{
     virtual_shadows::material_changes::ShadowCutoutChanges, MeshFlags, MeshTransforms, MeshUniform,
     PreviousGlobalTransform, RenderMaterialInstances, StandInGroup,
 };
-use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
+use bevy_asset::{AssetEvent, AssetId, AssetServer, Assets, UntypedAssetId};
 use bevy_camera::visibility::{InheritedVisibility, RenderLayers};
 use bevy_ecs::{
     entity::{Entities, Entity, EntityHashMap},
@@ -926,6 +926,10 @@ type ExtractState = SystemState<(
     RemovedComponents<'static, 'static, NotDecalReceiver>,
 )>;
 
+fn is_loading(asset_server: &AssetServer, mesh: AssetId<MeshletMesh>) -> bool {
+    asset_server.is_managed(mesh) && !asset_server.is_loaded_with_dependencies(mesh)
+}
+
 /// Extracts the meshlet instances that changed (all of them in the first frame and after a
 /// [`MeshletMesh`] was modified), the removed ones, and those whose mesh finished loading.
 pub fn extract_meshlet_mesh_entities(
@@ -936,6 +940,8 @@ pub fn extract_meshlet_mesh_entities(
     report: Res<MeshletCapacityReport>,
     mut system_state: Local<Option<ExtractState>>,
     render_entities: &Entities,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
 ) {
     let instance_manager = instance_manager.as_mut();
     report.set_instances(instance_manager.take_stats());
@@ -1017,6 +1023,31 @@ pub fn extract_meshlet_mesh_entities(
         again.sort_unstable();
         again.dedup();
     }
+    let read: Vec<_> = if full_rescan {
+        all_instances.iter().collect()
+    } else {
+        changed_instances
+            .iter()
+            .chain(
+                again
+                    .iter()
+                    .filter(|entity| !changed_instances.contains(**entity))
+                    .filter_map(|entity| all_instances.get(*entity).ok()),
+            )
+            .collect()
+    };
+    // The meshes of all of them are uploaded first, so that the shared buffers grow once a frame.
+    meshlet_mesh_manager.upload(
+        read.iter()
+            .filter(|(_, meshlet_mesh, visibility, ..)| {
+                visibility.get() && !is_loading(&asset_server, meshlet_mesh.id())
+            })
+            .map(|(_, meshlet_mesh, ..)| meshlet_mesh.id()),
+        &mut assets,
+        &render_device,
+        &render_queue,
+    );
+
     let mut extract = |(
         entity,
         meshlet_mesh,
@@ -1049,17 +1080,13 @@ pub fn extract_meshlet_mesh_entities(
             return;
         }
         // Instances with an unloaded MeshletMesh asset wait, without a slot.
-        if asset_server.is_managed(meshlet_mesh.id())
-            && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
-        {
+        if is_loading(&asset_server, meshlet_mesh.id()) {
             instance_manager.remove_instance(entity);
             instance_manager.pending.insert(entity);
             return;
         }
-        // Upload the instance's MeshletMesh asset data if not done already done. Without room for it
-        // the instance waits like one whose asset is loading.
-        let Some((root_bvh_node, aabb, bvh_depth)) =
-            meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets)
+        // Without room for its mesh the instance waits like one whose asset is loading.
+        let Some((root_bvh_node, aabb, bvh_depth)) = meshlet_mesh_manager.get(meshlet_mesh.id())
         else {
             instance_manager.remove_instance(entity);
             instance_manager.pending.insert(entity);
@@ -1097,18 +1124,7 @@ pub fn extract_meshlet_mesh_entities(
         );
     };
 
-    if full_rescan {
-        all_instances.iter().for_each(&mut extract);
-    } else {
-        changed_instances.iter().for_each(&mut extract);
-        for entity in again {
-            if !changed_instances.contains(entity)
-                && let Ok(item) = all_instances.get(entity)
-            {
-                extract(item);
-            }
-        }
-    }
+    read.into_iter().for_each(&mut extract);
     for entity in gone {
         instance_manager.remove_instance(entity);
     }

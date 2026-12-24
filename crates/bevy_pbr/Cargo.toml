@@ -92,6 +92,10 @@ arrayvec = { version = "0.7", default-features = false }
 indexmap = { version = "2" }
 wgpu-types = "30"
 
+[dev-dependencies]
+# The noop backend gives tests a device without a GPU.
+wgpu = { version = "30", default-features = false, features = ["noop"] }
+
 [lints]
 workspace = true
 
