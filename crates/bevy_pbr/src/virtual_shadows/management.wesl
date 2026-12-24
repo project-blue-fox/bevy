@@ -78,8 +78,13 @@ struct AllocState {
 @group(0) @binding(9) var<storage, read_write> render_mask: array<u32>;
 
 /// The mip of the render mask that `build_mask_mip` builds.
+// A struct, not a bare `u32`: naga writes no HLSL for other immediates (gfx-rs/wgpu#5683).
 @if(BUILD_MASK_MIP)
-var<immediate> mask_mip: u32;
+struct MaskMip {
+    mip: u32,
+}
+@if(BUILD_MASK_MIP)
+var<immediate> mask_mip: MaskMip;
 
 /// Only `mark_depth` binds the view and its depth.
 @if(MARK_DEPTH)
@@ -459,8 +464,8 @@ fn build_mask_base(@builtin(global_invocation_id) id: vec3<u32>) {
 @workgroup_size(64, 1, 1)
 fn build_mask_mip(@builtin(global_invocation_id) id: vec3<u32>) {
     let n = vsm.pages_per_side;
-    let size = n >> mask_mip;
-    let below = n >> (mask_mip - 1u);
+    let size = n >> mask_mip.mip;
+    let below = n >> (mask_mip.mip - 1u);
     let per_level = size * size;
     let i = id.x;
     if i >= per_level * vsm.level_count { return; }
@@ -468,8 +473,8 @@ fn build_mask_mip(@builtin(global_invocation_id) id: vec3<u32>) {
     let cell = i % per_level;
     let x = (cell % size) * 2u;
     let y = (cell / size) * 2u;
-    let base = level_index * mask_level_size(n) + mask_mip_offset(n, mask_mip - 1u);
+    let base = level_index * mask_level_size(n) + mask_mip_offset(n, mask_mip.mip - 1u);
     let any_set = render_mask[base + y * below + x] | render_mask[base + y * below + x + 1u]
         | render_mask[base + (y + 1u) * below + x] | render_mask[base + (y + 1u) * below + x + 1u];
-    render_mask[level_index * mask_level_size(n) + mask_mip_offset(n, mask_mip) + cell] = any_set;
+    render_mask[level_index * mask_level_size(n) + mask_mip_offset(n, mask_mip.mip) + cell] = any_set;
 }
