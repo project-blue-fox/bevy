@@ -10,9 +10,10 @@ use bevy_ecs::{
 use bevy_render::{
     render_resource::{
         binding_types::{storage_buffer_read_only_sized, storage_buffer_sized},
-        BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindingResource, BufferInitDescriptor,
-        BufferUsages, CachedComputePipelineId, CommandEncoderDescriptor, ComputePassDescriptor,
-        ComputePipeline, ComputePipelineDescriptor, PipelineCache, ShaderStages,
+        BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
+        BindingResource, BufferInitDescriptor, BufferUsages, CachedComputePipelineId,
+        CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
+        ComputePipelineDescriptor, PipelineCache, ShaderStages,
     },
     renderer::{RenderDevice, RenderQueue},
 };
@@ -56,6 +57,20 @@ pub fn init_meshlet_patch_pipeline(
     commands.insert_resource(MeshletPatchPipeline { layout, pipeline });
 }
 
+/// Before the pages of a frame are planned: a page of a mesh on the GPU is loaded or evicted only if this frame
+/// can patch the tables too. A shader reload takes the pipeline away for some frames.
+pub fn check_meshlet_patch_pipeline(
+    mut pages: ResMut<MeshletPages>,
+    patch_pipeline: Res<MeshletPatchPipeline>,
+    pipeline_cache: Res<PipelineCache>,
+) {
+    pages.set_patch_ready(
+        pipeline_cache
+            .get_compute_pipeline(patch_pipeline.pipeline)
+            .is_some(),
+    );
+}
+
 pub fn flush_meshlet_pages(
     mut pages: ResMut<MeshletPages>,
     mesh_manager: Res<MeshletMeshManager>,
@@ -66,7 +81,6 @@ pub fn flush_meshlet_pages(
     report: Res<MeshletCapacityReport>,
 ) {
     let pipeline = pipeline_cache.get_compute_pipeline(patch_pipeline.pipeline);
-    pages.set_patch_ready(pipeline.is_some());
     pages.fill();
     pages.write(&render_queue);
     if let Some(pipeline) = pipeline
@@ -156,8 +170,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn patched_tables_are_those_of_a_fresh_upload() {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = block_on(instance.request_adapter(&Default::default())).expect("a GPU");
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: adapter.limits(),
@@ -172,16 +185,17 @@ mod tests {
                 label: None,
                 source: wgpu::ShaderSource::Wgsl(include_str!("patch_tables.wesl").into()),
             });
-        let pipeline = device
-            .wgpu_device()
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: None,
-                module: &shader,
-                entry_point: Some("patch_tables"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+        let pipeline =
+            device
+                .wgpu_device()
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("patch_tables"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
         let layout = BindGroupLayout::from(pipeline.get_bind_group_layout(0));
         let pipeline = ComputePipeline::from(pipeline);
 
