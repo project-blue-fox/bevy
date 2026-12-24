@@ -246,6 +246,8 @@ pub(crate) struct MeshletRequestReadback {
     /// taken in since then.
     window: [AskedPages; REQUEST_CLASSES as usize],
     logged: u32,
+    /// What [`Self::meshes`] was made of: the uploads and whether it holds the pages' sizes.
+    signature: Option<((u32, usize), bool)>,
 }
 
 /// Takes in finished readbacks and sizes the request arrays for the meshes of this frame, before the
@@ -281,13 +283,11 @@ pub(crate) fn prepare_meshlet_page_requests(
     }
 
     let sizes = debug.log_wanted_every() != 0;
-    let known = &readback.meshes.meshes;
-    let unchanged = known.len() == pages.meshes().count()
-        && known
-            .iter()
-            .zip(pages.meshes())
-            .all(|(slots, mesh)| slots.mesh == mesh.id() && slots.sizes.is_some() == sizes);
-    if !unchanged {
+    // Asked every frame, so it must not walk the meshes.
+    let signature = Some((pages.upload_signature(), sizes));
+    if readback.signature != signature {
+        readback.signature = signature;
+        let known = &readback.meshes.meshes;
         let meshes = pages
             .request_leaves()
             .map(|(id, first_node, leaf_pages)| {

@@ -640,6 +640,11 @@ impl MeshletPages {
 }
 
 impl MeshletPages {
+    /// Changes whenever a mesh is uploaded or goes: numbers are never given twice.
+    pub(crate) fn upload_signature(&self) -> (u32, usize) {
+        (self.next_mesh, self.meshes.len())
+    }
+
     /// Per uploaded mesh, in the order of the upload: its number, its first BVH node in the node table
     /// all meshes share and the page of each of its slots, to map page requests (`requests.rs`).
     pub(crate) fn request_leaves(&self) -> impl Iterator<Item = (u32, u32, &[u32])> {
