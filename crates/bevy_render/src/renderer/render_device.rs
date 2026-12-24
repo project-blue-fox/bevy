@@ -220,6 +220,22 @@ impl RenderDevice {
         Buffer::from(wgpu_buffer)
     }
 
+    /// Creates a [`Buffer`], or tells why the device gives none: out of memory, or a size it does not
+    /// allow. Without this the error goes to the device's error handler, and what stays behind is a
+    /// buffer that fails at its first use.
+    pub fn try_create_buffer(&self, desc: &wgpu::BufferDescriptor) -> Result<Buffer, String> {
+        let invalid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out_of_memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffer = self.create_buffer(desc);
+        // Popped in reverse order. A native device has the answer at once.
+        let out_of_memory = bevy_tasks::block_on(out_of_memory.pop());
+        let invalid = bevy_tasks::block_on(invalid.pop());
+        match out_of_memory.or(invalid) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(buffer),
+        }
+    }
+
     /// Creates a [`Buffer`] and initializes it with the specified data.
     pub fn create_buffer_with_data(&self, desc: &wgpu::util::BufferInitDescriptor) -> Buffer {
         let wgpu_buffer = self.device.create_buffer_init(desc);
