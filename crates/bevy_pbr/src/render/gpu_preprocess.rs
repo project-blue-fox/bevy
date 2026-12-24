@@ -2251,7 +2251,9 @@ impl UniformAllocationPipelines {
 )]
 pub fn prepare_preprocess_bind_groups(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView)>,
+    // A view whose map is kept is not preprocessed: its bind groups would be built for nothing, and
+    // there are six such views for every kept point light.
+    views: Query<(Entity, &ExtractedView), Without<CachedShadowView>>,
     view_depth_pyramids: Query<(&ViewDepthPyramid, &PreviousViewUniformOffset)>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
