@@ -95,6 +95,15 @@ impl KeptShadowLayers {
     /// Records that `draw` faces of `light` are drawn into `slot` this frame. Returns the faces
     /// that still hold nothing: they were not asked for, but must be drawn too.
     pub(crate) fn draw(&mut self, light: MainEntity, slot: u32, draw: u8) -> u8 {
+        // A light that had these layers before lost them: with a budget of faces the new one may
+        // take several frames, and the old one must not count its map as whole if it comes back.
+        if draw != 0 {
+            for (&other, record) in &mut self.lights {
+                if other != light && record.slot == slot {
+                    record.valid = 0;
+                }
+            }
+        }
         let record = self.lights.entry(light).or_default();
         if record.slot != slot {
             record.slot = slot;
@@ -278,5 +287,27 @@ mod tests {
         layers.begin_frame(TextureId::new());
         assert!(!layers.complete(light(1)));
         assert!(!layers.complete(light(2)));
+    }
+
+    #[test]
+    fn a_light_whose_layers_another_drew_into_holds_no_map() {
+        let mut layers = KeptShadowLayers::default();
+        layers.begin_frame(TextureId::new());
+        layers.draw(light(1), 0, ALL_FACES);
+        // The other takes the slot and, with a budget, draws one face of it so far.
+        layers.draw(light(2), 0, 0b1);
+        // The first gets the slot back: the layers are not all its own any more.
+        assert_eq!(layers.draw(light(1), 0, 0), ALL_FACES);
+        assert!(!layers.complete(light(1)));
+    }
+
+    #[test]
+    fn a_light_that_takes_a_slot_without_drawing_leaves_its_layers() {
+        let mut layers = KeptShadowLayers::default();
+        layers.begin_frame(TextureId::new());
+        layers.draw(light(1), 0, ALL_FACES);
+        layers.draw(light(2), 0, 0);
+        layers.draw(light(1), 0, 0);
+        assert!(layers.complete(light(1)));
     }
 }
