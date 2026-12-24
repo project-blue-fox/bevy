@@ -134,6 +134,10 @@ pub fn prepare_raytracing_blas(
             (*asset_id, vertex_slice, index_slice, blas_size)
         })
         .collect::<Vec<_>>();
+    // A mesh that is edited every frame but cannot be traced brings nothing to build
+    if blas_resources.is_empty() {
+        return;
+    }
 
     // Build geometry into each BLAS
     let build_entries = blas_resources
