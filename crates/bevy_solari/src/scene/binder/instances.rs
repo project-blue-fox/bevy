@@ -1,20 +1,21 @@
 use super::{
     allocator::{IndexAllocator, RetainedBindingArray},
     assets::AssetState,
-    lights::{GpuLightSource, LightSourceId, LightState},
+    lights::{GpuLightSource, LightSourceId, LightState, MAX_EMISSIVE_TRIANGLES},
     BlasManager, RaytracingMesh3d, RaytracingSceneBindings,
 };
 use crate::scene::RaytracingStandIn;
 use bevy_asset::AssetId;
 use bevy_ecs::{
     entity::{Entity, EntityHashMap, EntityHashSet},
+    name::Name,
     query::{Changed, Or, With},
     system::Query,
 };
 use bevy_math::{Affine3, Affine3Ext, Vec4};
 use bevy_mesh::Mesh;
 use bevy_pbr::{MeshMaterial3d, PreviousGlobalTransform, StandardMaterial};
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     impl_atomic_pod,
     mesh::allocator::MeshAllocator,
@@ -98,6 +99,8 @@ pub struct InstanceState {
     records: EntityHashMap<Instance>,
     pub live_count: u32,
     pub pending_refresh: EntityHashSet,
+    /// Emissive meshes already named in a warning for having too many triangles.
+    oversized_emissive: HashSet<AssetId<Mesh>>,
     mesh_instances: HashMap<AssetId<Mesh>, EntityHashSet>,
     pub material_instances: HashMap<AssetId<StandardMaterial>, EntityHashSet>,
 }
@@ -116,6 +119,7 @@ impl InstanceState {
             records: EntityHashMap::default(),
             live_count: 0,
             pending_refresh: EntityHashSet::default(),
+            oversized_emissive: HashSet::default(),
             mesh_instances: HashMap::default(),
             material_instances: HashMap::default(),
         }
@@ -148,6 +152,7 @@ pub type InstanceQueryData<'w> = (
     &'w GlobalTransform,
     &'w PreviousGlobalTransform,
     Option<&'w RaytracingStandIn>,
+    Option<&'w Name>,
 );
 
 pub type ChangedInstanceFilter = (
@@ -248,7 +253,7 @@ impl InstanceState {
         inputs: &InstanceInputs,
         lights: &mut LightState,
         entity: Entity,
-        (mesh, material, transform, previous_frame_transform, stand_in): InstanceQueryData,
+        (mesh, material, transform, previous_frame_transform, stand_in, name): InstanceQueryData,
     ) {
         let mesh_id = mesh.id();
         let material_id = material.id();
@@ -289,7 +294,15 @@ impl InstanceState {
                 .map_or(0, |s| s.group.0.get()),
             buffers: previous.and_then(|instance| instance.buffers),
         };
-        let resolved = self.resolve_instance(inputs, lights, entity, &mut instance);
+        let resolved = self.resolve_instance(inputs, lights, entity, &mut instance, || {
+            let mesh_name = mesh
+                .path()
+                .map_or_else(|| format!("{mesh_id}"), ToString::to_string);
+            match name {
+                Some(name) => format!("{mesh_name} of \"{name}\""),
+                None => mesh_name,
+            }
+        });
 
         self.records.insert(entity, instance);
         if !resolved {
@@ -303,6 +316,7 @@ impl InstanceState {
         lights: &mut LightState,
         entity: Entity,
         instance: &mut Instance,
+        describe: impl FnOnce() -> String,
     ) -> bool {
         let slot = instance.slot;
         let (Some(vertex_slice), Some(index_slice), Some(material_slot), Some(blas_address)) = (
@@ -362,13 +376,22 @@ impl InstanceState {
             .assets
             .emissive_materials
             .contains(&instance.material);
-        if is_emissive {
-            lights.add_light(
-                LightSourceId::EmissiveMesh(entity),
-                GpuLightSource::new_emissive_mesh_light(slot, triangle_count),
-            );
-        } else {
-            lights.remove_light(LightSourceId::EmissiveMesh(entity));
+        let light = is_emissive
+            .then(|| GpuLightSource::new_emissive_mesh_light(slot, triangle_count))
+            .flatten();
+        match light {
+            Some(light) => lights.add_light(LightSourceId::EmissiveMesh(entity), light),
+            None => {
+                if is_emissive && self.oversized_emissive.insert(instance.mesh) {
+                    warn!(
+                        "Solari: the emissive mesh {} has {triangle_count} triangles, over the \
+                         {MAX_EMISSIVE_TRIANGLES} a light can have; it is drawn and traced but not \
+                         sampled as a light",
+                        describe()
+                    );
+                }
+                lights.remove_light(LightSourceId::EmissiveMesh(entity));
+            }
         }
         true
     }

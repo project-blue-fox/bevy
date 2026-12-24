@@ -4,6 +4,7 @@ use bevy_camera::Camera;
 use bevy_ecs::{
     lifecycle::RemovedComponents,
     message::MessageReader,
+    name::Name,
     query::{Added, Changed, Or, With},
     resource::Resource,
     system::{Commands, Query, Res, ResMut},
@@ -29,6 +30,7 @@ pub fn extract_raytracing_scene_structural(
                 &GlobalTransform,
                 Option<&PreviousGlobalTransform>,
                 Option<&RaytracingStandIn>,
+                Option<&Name>,
             ),
             Added<RaytracingMesh3d>,
         >,
@@ -44,9 +46,12 @@ pub fn extract_raytracing_scene_structural(
         }
     }
 
-    for (render_entity, mesh, material, transform, previous_frame_transform, stand_in) in
+    for (render_entity, mesh, material, transform, previous_frame_transform, stand_in, name) in
         &new_instances
     {
+        if let Some(name) = name {
+            commands.entity(render_entity).insert(name.clone());
+        }
         commands.entity(render_entity).insert((
             mesh.clone(),
             material.clone(),
