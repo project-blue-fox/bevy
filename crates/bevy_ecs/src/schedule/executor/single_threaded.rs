@@ -23,6 +23,7 @@ use crate::{
 use crate::{change_detection::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
+use super::gap;
 
 /// Runs the schedule using a single thread.
 ///
@@ -38,6 +39,7 @@ pub struct SingleThreadedExecutor {
     unapplied_systems: FixedBitSet,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
+    gap_id: u32,
 }
 
 impl SystemExecutor for SingleThreadedExecutor {
@@ -45,6 +47,13 @@ impl SystemExecutor for SingleThreadedExecutor {
         // pre-allocate space
         let sys_count = schedule.system_ids.len();
         let set_count = schedule.set_ids.len();
+        gap::start();
+        self.gap_id = gap::register(
+            "single",
+            schedule.systems.iter().map(|s| {
+                (alloc::format!("{}", s.system.name()), s.system.is_send(), s.access.is_exclusive())
+            }),
+        );
         self.evaluated_sets = FixedBitSet::with_capacity(set_count);
         self.completed_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
@@ -71,6 +80,8 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
+        let gap_run = gap::new_run();
+        gap::rec(gap::RUN, gap_run, self.gap_id as usize);
         for system_index in 0..schedule.systems.len() {
             let system = &mut schedule.systems[system_index].system;
 
@@ -130,7 +141,9 @@ impl SystemExecutor for SingleThreadedExecutor {
             }
 
             if is_apply_deferred(&**system) {
+                gap::rec(gap::START, gap_run, system_index);
                 self.apply_deferred(schedule, world, error_handler);
+                gap::rec(gap::END, gap_run, system_index);
                 continue;
             }
 
@@ -150,7 +163,9 @@ impl SystemExecutor for SingleThreadedExecutor {
 
             #[cfg(feature = "std")]
             {
+                gap::rec(gap::START, gap_run, system_index);
                 handle_unwind(f, system, error_handler, "System panicked");
+                gap::rec(gap::END, gap_run, system_index);
             }
 
             #[cfg(not(feature = "std"))]
@@ -162,9 +177,11 @@ impl SystemExecutor for SingleThreadedExecutor {
             self.unapplied_systems.insert(system_index);
         }
 
+        gap::rec(gap::SCOPE_END, gap_run, 0);
         if self.apply_final_deferred {
             self.apply_deferred(schedule, world, error_handler);
         }
+        gap::rec(gap::RUN_END, gap_run, 0);
         self.evaluated_sets.clear();
         self.completed_systems.clear();
     }
@@ -184,6 +201,7 @@ impl SingleThreadedExecutor {
             completed_systems: FixedBitSet::new(),
             unapplied_systems: FixedBitSet::new(),
             apply_final_deferred: true,
+            gap_id: 0,
         }
     }
 

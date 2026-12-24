@@ -23,6 +23,7 @@ use crate::{
 use crate::{prelude::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
+use super::gap;
 
 /// Borrowed data used by the [`MultiThreadedExecutor`].
 struct Environment<'env, 'sys> {
@@ -95,6 +96,7 @@ pub struct MultiThreadedExecutor {
     /// When set, tells the executor that a thread has panicked.
     panic_payload: Mutex<Option<Box<dyn Any + Send>>>,
     starting_systems: FixedBitSet,
+    gap_id: u32,
     /// Cached tracing span
     #[cfg(feature = "trace")]
     executor_span: Span,
@@ -102,6 +104,7 @@ pub struct MultiThreadedExecutor {
 
 /// The state of the executor while running.
 pub struct ExecutorState {
+    gap_run: u32,
     /// Metadata for scheduling and running system tasks.
     system_task_metadata: Vec<SystemTaskMetadata>,
     /// The set of systems whose `component_access_set()` conflicts with this system set's conditions.
@@ -155,6 +158,13 @@ impl SystemExecutor for MultiThreadedExecutor {
         let sys_count = schedule.system_ids.len();
         let set_count = schedule.set_ids.len();
 
+        gap::start();
+        self.gap_id = gap::register(
+            "multi",
+            schedule.systems.iter().map(|s| {
+                (alloc::format!("{}", s.system.name()), s.system.is_send(), s.access.is_exclusive())
+            }),
+        );
         self.system_completion = ConcurrentQueue::bounded(sys_count.max(1));
         self.starting_systems = FixedBitSet::with_capacity(sys_count);
         state.evaluated_sets = FixedBitSet::with_capacity(set_count);
@@ -245,6 +255,9 @@ impl SystemExecutor for MultiThreadedExecutor {
         if schedule.systems.is_empty() {
             return;
         }
+        let gap_run = gap::new_run();
+        gap::rec(gap::RUN, gap_run, self.gap_id as usize);
+        state.gap_run = gap_run;
         state.num_running_systems = 0;
         state
             .num_dependencies_remaining
@@ -275,7 +288,7 @@ impl SystemExecutor for MultiThreadedExecutor {
         let environment = &Environment::new(self, schedule, world);
 
         ComputeTaskPool::get_or_init(TaskPool::default).scope_with_executor(
-            false,
+            *gap::TICK_GLOBAL,
             thread_executor,
             |scope| {
                 let context = Context {
@@ -287,8 +300,10 @@ impl SystemExecutor for MultiThreadedExecutor {
                 // The first tick won't need to process finished systems, but we still need to run the loop in
                 // tick_executor() in case a system completes while the first tick still holds the mutex.
                 context.tick_executor();
+                gap::rec(gap::CLOSURE, gap_run, 0);
             },
         );
+        gap::rec(gap::SCOPE_END, gap_run, 0);
 
         // End the borrows of self and world in environment by copying out the reference to systems.
         let systems = environment.systems;
@@ -311,6 +326,7 @@ impl SystemExecutor for MultiThreadedExecutor {
             std::panic::resume_unwind(payload);
         }
 
+        gap::rec(gap::RUN_END, gap_run, 0);
         debug_assert!(state.ready_systems.is_clear());
         debug_assert!(state.running_systems.is_clear());
         state.evaluated_sets.clear();
@@ -361,7 +377,10 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
             let Some((conditions, mut guard)) = self.try_lock() else {
                 return;
             };
+            let run = guard.gap_run;
+            gap::rec(gap::TICK, run, 0);
             guard.tick(self, conditions);
+            gap::rec(gap::TICK_END, run, 0);
             // Make sure we drop the guard before checking system_completion.is_empty(), or we could lose events.
             drop(guard);
             if self.environment.executor.system_completion.is_empty() {
@@ -380,6 +399,7 @@ impl MultiThreadedExecutor {
             state: Mutex::new(ExecutorState::new()),
             system_completion: ConcurrentQueue::unbounded(),
             starting_systems: FixedBitSet::new(),
+            gap_id: 0,
             apply_final_deferred: true,
             panic_payload: Mutex::new(None),
             #[cfg(feature = "trace")]
@@ -391,6 +411,7 @@ impl MultiThreadedExecutor {
 impl ExecutorState {
     fn new() -> Self {
         Self {
+            gap_run: 0,
             system_task_metadata: Vec::new(),
             set_condition_conflicting_systems: Vec::new(),
             num_running_systems: 0,
@@ -673,7 +694,10 @@ impl ExecutorState {
 
         let system_meta = &self.system_task_metadata[system_index];
 
+        let run = self.gap_run;
+        gap::rec(gap::SPAWN, run, system_index);
         let task = async move {
+            gap::rec(gap::START, run, system_index);
             let res = handle_errors(
                 |system| {
                     // SAFETY:
@@ -692,6 +716,7 @@ impl ExecutorState {
                 context.error_handler,
                 "System panicked",
             );
+            gap::rec(gap::END, run, system_index);
             context.system_completed(system_index, res);
         };
 
@@ -710,12 +735,15 @@ impl ExecutorState {
         // Move the full context object into the new future.
         let context = *context;
 
+        let run = self.gap_run;
+        gap::rec(gap::SPAWN, run, system_index);
         // SAFETY: this system is not running, no other reference exists
         if is_apply_deferred(unsafe { &*(*system.get()).system }) {
             // TODO: avoid allocation
             let unapplied_systems = self.unapplied_systems.clone();
             self.unapplied_systems.clear();
             let task = async move {
+                gap::rec(gap::START, run, system_index);
                 // SAFETY: `can_run` returned true for this system, which means
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
@@ -725,12 +753,14 @@ impl ExecutorState {
                     world,
                     context.error_handler,
                 );
+                gap::rec(gap::END, run, system_index);
                 context.system_completed(system_index, res);
             };
 
             context.scope.spawn_on_scope(task);
         } else {
             let task = async move {
+                gap::rec(gap::START, run, system_index);
                 // SAFETY: `can_run` returned true for this system, which means
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
@@ -741,6 +771,7 @@ impl ExecutorState {
                     context.error_handler,
                     "Exclusive system panicked",
                 );
+                gap::rec(gap::END, run, system_index);
                 context.system_completed(system_index, res);
             };
 
@@ -774,6 +805,7 @@ impl ExecutorState {
     }
 
     fn skip_system_and_signal_dependents(&mut self, system_index: usize) {
+        gap::rec(gap::SKIP, self.gap_run, system_index);
         self.completed_systems.insert(system_index);
         self.signal_dependents(system_index);
     }
@@ -787,6 +819,7 @@ impl ExecutorState {
             *remaining -= 1;
             if *remaining == 0 && !self.completed_systems.contains(dep_idx) {
                 self.ready_systems.insert(dep_idx);
+                gap::rec(gap::READY, self.gap_run, dep_idx);
             }
         }
     }

@@ -573,6 +573,9 @@ impl Schedule {
         let _span = info_span!("schedule", name = ?self.label).entered();
 
         world.check_change_ticks();
+        if !self.executor_initialized || self.graph.changed {
+            crate::schedule::gap::set_label(&self.label);
+        }
         self.initialize(world).unwrap_or_else(|e| {
             panic!(
                 "Error when initializing schedule {:?}: {}",
