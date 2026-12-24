@@ -259,6 +259,20 @@ pub unsafe trait SystemParam: Sized {
     )]
     fn queue(state: &mut Self::State, system_meta: &SystemMeta, world: DeferredWorld) {}
 
+    /// How many of the deferred buffers this [`SystemParam`] announced with [`SystemMeta::set_has_deferred`]
+    /// are empty, see [`System::has_nothing_deferred`](super::System::has_nothing_deferred).
+    ///
+    /// A parameter made of others adds up theirs. One that does not implement this answers 0, so its
+    /// buffers count as filled.
+    #[inline]
+    #[expect(
+        unused_variables,
+        reason = "The parameters here are intentionally unused by the default implementation; however, putting underscores here will result in the underscores being copied by rust-analyzer's tab completion."
+    )]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        0
+    }
+
     /// Creates a parameter to be passed into a [`SystemParamFunction`](super::SystemParamFunction).
     ///
     /// This method also validates that the param can be acquired. If validation fails,
@@ -618,6 +632,11 @@ macro_rules! impl_param_set {
 
             fn queue(state: &mut Self::State, system_meta: &SystemMeta, mut world: DeferredWorld) {
                 <($($param,)*) as SystemParam>::queue(state, system_meta, world.reborrow());
+            }
+
+            #[inline]
+            fn empty_buffers(state: &mut Self::State) -> u32 {
+                <($($param,)*) as SystemParam>::empty_buffers(state)
             }
 
             #[inline]
@@ -1090,6 +1109,13 @@ pub trait SystemBuffer: FromWorld + Send + 'static {
     /// To queue structural changes to [`DeferredWorld`], a command queue of the [`DeferredWorld`]
     /// should be used via [`commands`](crate::world::DeferredWorld::commands).
     fn queue(&mut self, _system_meta: &SystemMeta, _world: DeferredWorld);
+
+    /// Returns true if applying this buffer now would change nothing. The buffer is then not applied at a sync
+    /// point where nothing else is waiting either. By default a buffer counts as filled.
+    #[inline]
+    fn is_empty(&mut self) -> bool {
+        false
+    }
 }
 
 /// A [`SystemParam`] that stores a buffer which gets applied to the [`World`] during
@@ -1265,6 +1291,11 @@ unsafe impl<T: SystemBuffer> SystemParam for Deferred<'_, T> {
 
     fn queue(state: &mut Self::State, system_meta: &SystemMeta, world: DeferredWorld) {
         state.get().queue(system_meta, world);
+    }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        state.get().is_empty() as u32
     }
 
     #[inline]
@@ -1685,6 +1716,11 @@ unsafe impl<T: SystemParam> SystemParam for Option<T> {
     fn queue(state: &mut Self::State, system_meta: &SystemMeta, world: DeferredWorld) {
         T::queue(state, system_meta, world);
     }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        T::empty_buffers(state)
+    }
 }
 
 // SAFETY: Delegates to `T`, which ensures the safety requirements are met
@@ -1726,6 +1762,11 @@ unsafe impl<T: SystemParam> SystemParam for Result<T, SystemParamValidationError
 
     fn queue(state: &mut Self::State, system_meta: &SystemMeta, world: DeferredWorld) {
         T::queue(state, system_meta, world);
+    }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        T::empty_buffers(state)
     }
 }
 
@@ -1827,6 +1868,11 @@ unsafe impl<T: SystemParam> SystemParam for If<T> {
     fn queue(state: &mut Self::State, system_meta: &SystemMeta, world: DeferredWorld) {
         T::queue(state, system_meta, world);
     }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        T::empty_buffers(state)
+    }
 }
 
 // SAFETY: Delegates to `T`, which ensures the safety requirements are met
@@ -1880,6 +1926,11 @@ unsafe impl<T: SystemParam> SystemParam for Vec<T> {
         for state in state {
             T::queue(state, system_meta, world.reborrow());
         }
+    }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        state.iter_mut().map(T::empty_buffers).sum()
     }
 }
 
@@ -1950,6 +2001,11 @@ unsafe impl<T: SystemParam> SystemParam for ParamSet<'_, '_, Vec<T>> {
         for state in state {
             T::queue(state, system_meta, world.reborrow());
         }
+    }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        state.iter_mut().map(T::empty_buffers).sum()
     }
 }
 
@@ -2036,6 +2092,11 @@ unsafe impl<T: SystemParam, const N: usize> SystemParam for SmallVec<[T; N]> {
             T::queue(state, system_meta, world.reborrow());
         }
     }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        state.iter_mut().map(T::empty_buffers).sum()
+    }
 }
 
 macro_rules! impl_system_param_tuple {
@@ -2087,6 +2148,11 @@ macro_rules! impl_system_param_tuple {
             )]
             fn queue(($($param,)*): &mut Self::State, system_meta: &SystemMeta, mut world: DeferredWorld) {
                 $($param::queue($param, system_meta, world.reborrow());)*
+            }
+
+            #[inline]
+            fn empty_buffers(($($param,)*): &mut Self::State) -> u32 {
+                0 $(+ $param::empty_buffers($param))*
             }
 
             #[inline]
@@ -2255,6 +2321,11 @@ unsafe impl<P: SystemParam + 'static> SystemParam for StaticSystemParam<'_, '_, 
 
     fn queue(state: &mut Self::State, system_meta: &SystemMeta, world: DeferredWorld) {
         P::queue(state, system_meta, world);
+    }
+
+    #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        P::empty_buffers(state)
     }
 
     #[inline]
@@ -2559,6 +2630,9 @@ trait DynParamState: Sync + Send + Any {
     /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::prelude::ApplyDeferred).
     fn queue(&mut self, system_meta: &SystemMeta, world: DeferredWorld);
 
+    /// How many deferred buffers of the inner parameter are empty.
+    fn empty_buffers(&mut self) -> u32;
+
     /// Registers any [`World`] access used by this [`SystemParam`]
     fn init_access(
         &self,
@@ -2589,6 +2663,10 @@ impl<T: SystemParam + 'static> DynParamState for ParamState<T> {
 
     fn queue(&mut self, system_meta: &SystemMeta, world: DeferredWorld) {
         T::queue(&mut self.0, system_meta, world);
+    }
+
+    fn empty_buffers(&mut self) -> u32 {
+        T::empty_buffers(&mut self.0)
     }
 
     fn init_access(
@@ -2657,6 +2735,10 @@ unsafe impl SystemParam for DynSystemParam<'_, '_> {
 
     fn queue(state: &mut Self::State, system_meta: &SystemMeta, world: DeferredWorld) {
         state.0.queue(system_meta, world);
+    }
+
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        state.0.empty_buffers()
     }
 }
 

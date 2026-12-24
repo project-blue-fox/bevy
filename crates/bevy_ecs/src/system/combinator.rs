@@ -230,6 +230,11 @@ where
         self.b.queue_deferred(world);
     }
 
+    #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        self.a.has_nothing_deferred() && self.b.has_nothing_deferred()
+    }
+
     fn initialize(&mut self, world: &mut World) -> SystemAccess {
         let mut a_access = self.a.initialize(world);
         let b_access = self.b.initialize(world);
@@ -530,6 +535,11 @@ where
     fn queue_deferred(&mut self, mut world: crate::world::DeferredWorld) {
         self.a.queue_deferred(world.reborrow());
         self.b.queue_deferred(world);
+    }
+
+    #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        self.a.has_nothing_deferred() && self.b.has_nothing_deferred()
     }
 
     fn initialize(&mut self, world: &mut World) -> SystemAccess {

@@ -162,6 +162,11 @@ where
         self.system.queue_deferred(world);
     }
 
+    #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        self.system.has_nothing_deferred()
+    }
+
     fn initialize(&mut self, world: &mut crate::prelude::World) -> crate::system::SystemAccess {
         self.system.initialize(world)
     }

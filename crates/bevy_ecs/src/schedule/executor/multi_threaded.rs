@@ -75,6 +75,8 @@ struct SystemTaskMetadata {
     is_send: bool,
     /// Is `true` if the system is exclusive.
     is_exclusive: bool,
+    /// Is `true` if the system is a sync point ([`ApplyDeferred`](crate::schedule::ApplyDeferred)).
+    is_apply_deferred: bool,
 }
 
 /// The result of running a system that is sent across a channel.
@@ -171,6 +173,7 @@ impl SystemExecutor for MultiThreadedExecutor {
                 dependents: schedule.system_dependents[index].clone(),
                 is_send: schedule.systems[index].system.is_send(),
                 is_exclusive: schedule.systems[index].access.is_exclusive(),
+                is_apply_deferred: is_apply_deferred(&*schedule.systems[index].system),
             });
             // A system with no dependencies is a starting system.
             if schedule.system_dependencies[index] == 0 {
@@ -500,6 +503,19 @@ impl ExecutorState {
                     continue;
                 }
 
+                // SAFETY: `can_run` returned true, so no system is running if this is a sync point.
+                if self.system_task_metadata[system_index].is_apply_deferred
+                    && unsafe { self.nothing_to_apply(context) }
+                {
+                    // Waking the main thread for it and a worker after it would take longer than
+                    // most systems run.
+                    self.unapplied_systems.clear();
+                    self.completed_systems.insert(system_index);
+                    self.signal_dependents(system_index);
+                    check_for_new_ready_systems = true;
+                    continue;
+                }
+
                 self.running_systems.insert(system_index);
                 self.num_running_systems += 1;
 
@@ -526,6 +542,21 @@ impl ExecutorState {
 
         // give back
         self.ready_systems_copy = ready_systems;
+    }
+
+    /// Whether a sync point would change nothing now: no system that ran since the last one has something
+    /// deferred, and no commands wait in the world's own queue.
+    ///
+    /// # Safety
+    /// No system may be running.
+    unsafe fn nothing_to_apply(&self, context: &Context) -> bool {
+        self.unapplied_systems.ones().all(|system_index| {
+            // SAFETY: Caller assured that no system is running, so no other reference to one exists.
+            let system = unsafe { &mut *context.environment.systems[system_index].get() };
+            system.system.has_nothing_deferred()
+        })
+        // SAFETY: Caller assured that no system is running, so nothing else has access to the world.
+        && unsafe { context.environment.world_cell.world_mut() }.command_queue_is_empty()
     }
 
     fn can_run(&mut self, system_index: usize, conditions: &mut Conditions) -> bool {
@@ -898,7 +929,7 @@ impl MainThreadExecutor {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
+    use alloc::{string::String, vec::Vec};
     use core::{
         panic::AssertUnwindSafe,
         sync::atomic::{AtomicBool, Ordering::Relaxed},
@@ -909,11 +940,12 @@ mod tests {
         change_detection::Tick,
         error::{BevyError, ErrorContext, FallbackErrorHandler},
         prelude::Resource,
-        schedule::{IntoScheduleConfigs, MultiThreadedExecutor, Schedule},
+        schedule::{ApplyDeferred, IntoScheduleConfigs, MultiThreadedExecutor, Schedule},
         system::{
-            Commands, NonSendMut, SystemAccess, SystemMeta, SystemParam, SystemParamValidationError,
+            Commands, Deferred, NonSendMut, Res, ResMut, SystemAccess, SystemBuffer, SystemMeta,
+            SystemParam, SystemParamValidationError,
         },
-        world::{unsafe_world_cell::UnsafeWorldCell, World},
+        world::{unsafe_world_cell::UnsafeWorldCell, DeferredWorld, World},
     };
 
     #[derive(Resource)]
@@ -1115,5 +1147,91 @@ mod tests {
             PANIC_PAYLOAD
         );
         assert!(!SYSTEM_RAN.load(Relaxed));
+    }
+
+    #[derive(Resource, Default)]
+    struct Applied(u32);
+
+    /// A buffer that always claims to be empty, or never says so.
+    #[derive(Default)]
+    struct Buffer<const EMPTY: bool>;
+
+    impl<const EMPTY: bool> SystemBuffer for Buffer<EMPTY> {
+        fn queue(&mut self, _: &SystemMeta, mut world: DeferredWorld) {
+            world.resource_mut::<Applied>().0 += 1;
+        }
+
+        fn is_empty(&mut self) -> bool {
+            EMPTY
+        }
+    }
+
+    fn applied_at_a_sync_point<const EMPTY: bool>() -> u32 {
+        let mut world = World::new();
+        world.init_resource::<Applied>();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(MultiThreadedExecutor::new());
+        schedule.set_apply_final_deferred(false);
+        schedule.add_systems((|_: Deferred<Buffer<EMPTY>>| {}, ApplyDeferred, || {}).chain());
+        schedule.run(&mut world);
+        world.resource::<Applied>().0
+    }
+
+    #[test]
+    fn a_sync_point_applies_only_when_something_may_be_deferred() {
+        assert_eq!(applied_at_a_sync_point::<true>(), 0);
+        assert_eq!(applied_at_a_sync_point::<false>(), 1);
+    }
+
+    #[test]
+    fn commands_are_seen_after_passed_sync_points() {
+        #[derive(Resource, Default)]
+        struct Seen(Vec<bool>);
+
+        fn look(r: Option<Res<R>>, mut seen: ResMut<Seen>) {
+            seen.0.push(r.is_some());
+        }
+
+        let mut world = World::new();
+        world.init_resource::<Seen>();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(MultiThreadedExecutor::new());
+        schedule.add_systems(
+            (
+                |_: Commands| {},
+                look,
+                |mut commands: Commands| commands.insert_resource(R),
+                look,
+                |_: Commands| {},
+                look,
+                |mut commands: Commands| commands.remove_resource::<R>(),
+                look,
+            )
+                .chain(),
+        );
+        for _ in 0..3 {
+            schedule.run(&mut world);
+            let seen = core::mem::take(&mut world.resource_mut::<Seen>().0);
+            assert_eq!(seen, [false, true, true, false]);
+        }
+    }
+
+    #[test]
+    fn a_sync_point_applies_the_commands_of_the_world() {
+        let mut world = World::new();
+        world.init_resource::<Applied>();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(MultiThreadedExecutor::new());
+        schedule.add_systems(
+            (
+                |mut world: DeferredWorld| world.commands().insert_resource(R),
+                |_: Commands| {},
+                ApplyDeferred,
+                |r: Option<Res<R>>, mut applied: ResMut<Applied>| applied.0 += r.is_some() as u32,
+            )
+                .chain(),
+        );
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Applied>().0, 1);
     }
 }

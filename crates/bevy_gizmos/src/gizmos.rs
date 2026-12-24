@@ -224,6 +224,11 @@ where
     }
 
     #[inline]
+    fn empty_buffers(state: &mut Self::State) -> u32 {
+        GizmosState::<Config, Clear>::empty_buffers(&mut state.state)
+    }
+
+    #[inline]
     unsafe fn get_param<'w, 's>(
         state: &'s mut Self::State,
         system_meta: &SystemMeta,
@@ -355,6 +360,14 @@ where
             self.strip_positions.clear();
             self.strip_colors.clear();
         }
+    }
+
+    #[inline]
+    fn is_empty(&mut self) -> bool {
+        self.list_positions.is_empty()
+            && self.list_colors.is_empty()
+            && self.strip_positions.is_empty()
+            && self.strip_colors.is_empty()
     }
 }
 

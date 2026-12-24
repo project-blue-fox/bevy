@@ -83,6 +83,11 @@ where
         self.system.queue_deferred(world);
     }
 
+    #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        self.system.has_nothing_deferred()
+    }
+
     fn initialize(&mut self, world: &mut World) -> SystemAccess {
         self.system.initialize(world)
     }
@@ -172,6 +177,11 @@ where
 
     fn queue_deferred(&mut self, world: DeferredWorld) {
         self.system.queue_deferred(world);
+    }
+
+    #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        self.system.has_nothing_deferred()
     }
 
     fn initialize(&mut self, world: &mut World) -> SystemAccess {

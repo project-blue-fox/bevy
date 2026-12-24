@@ -398,6 +398,10 @@ impl SystemBuffer for DiagnosticsBuffer {
             }
         }
     }
+
+    fn is_empty(&mut self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Extend [`App`] with new `register_diagnostic` function.

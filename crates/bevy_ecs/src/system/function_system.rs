@@ -34,6 +34,8 @@ pub struct SystemMeta {
     // NOTE: this must be kept private. making a SystemMeta non-send is irreversible to prevent
     // SystemParams from overriding each other
     flags: SystemStateFlags,
+    /// How many times a parameter announced a deferred buffer, see [`System::has_nothing_deferred`].
+    deferred_buffers: u32,
     pub(crate) last_run: Tick,
     #[cfg(feature = "trace")]
     pub(crate) system_span: Span,
@@ -53,6 +55,7 @@ impl SystemMeta {
             commands_span: info_span!(parent: None, "system_commands", name = name.clone().to_string()),
             name,
             flags: SystemStateFlags::empty(),
+            deferred_buffers: 0,
             last_run: Tick::new(0),
         }
     }
@@ -120,6 +123,7 @@ impl SystemMeta {
     #[inline]
     pub fn set_has_deferred(&mut self) {
         self.flags |= SystemStateFlags::DEFERRED;
+        self.deferred_buffers += 1;
     }
 }
 
@@ -766,6 +770,15 @@ where
     }
 
     #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        if !self.system_meta.has_deferred() {
+            return true;
+        }
+        let param_state = &mut self.state.as_mut().expect(Self::ERROR_UNINITIALIZED).param;
+        F::Param::empty_buffers(param_state) == self.system_meta.deferred_buffers
+    }
+
+    #[inline]
     fn initialize(&mut self, world: &mut World) -> SystemAccess {
         if let Some(state) = &self.state {
             assert_eq!(
@@ -779,6 +792,8 @@ where
             world_id: world.id(),
         });
         self.system_meta.last_run = world.change_tick().relative_to(Tick::MAX);
+        // A system may be initialized again: count its buffers anew.
+        self.system_meta.deferred_buffers = 0;
         let mut system_access = SystemAccess::default();
         F::Param::init_access(
             &state.param,
@@ -997,6 +1012,60 @@ all_tuples!(impl_system_function, 0, 16, F);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_knows_when_nothing_is_deferred() {
+        use crate::{
+            prelude::{Commands, In, ParallelCommands, World},
+            system::Deferred,
+        };
+
+        #[derive(Default)]
+        struct Silent;
+        impl crate::system::SystemBuffer for Silent {
+            fn queue(&mut self, _: &SystemMeta, _: DeferredWorld) {}
+        }
+
+        fn some(In(spawn): In<bool>, _: Option<Commands>, mut commands: Commands) {
+            if spawn {
+                commands.spawn_empty();
+            }
+        }
+        fn parallel(In(spawn): In<bool>, commands: ParallelCommands) {
+            if spawn {
+                commands.command_scope(|mut commands| {
+                    commands.spawn_empty();
+                });
+            }
+        }
+        fn check(world: &mut World, mut system: impl System<In = In<bool>, Out = ()>) {
+            // A schedule that is built again initializes its systems again.
+            system.initialize(world);
+            system.initialize(world);
+            assert!(system.has_nothing_deferred(), "not run yet");
+            system.run_without_applying_deferred(false, world).unwrap();
+            assert!(system.has_nothing_deferred(), "no commands");
+            system.run_without_applying_deferred(true, world).unwrap();
+            assert!(!system.has_nothing_deferred(), "a command waits");
+            system.apply_deferred(world);
+            assert!(system.has_nothing_deferred(), "applied");
+        }
+
+        let mut world = World::new();
+        check(&mut world, IntoSystem::into_system(some));
+        check(&mut world, IntoSystem::into_system(parallel));
+        check(&mut world, IntoSystem::into_system(some.pipe(|| {})));
+
+        let mut nothing = IntoSystem::into_system(|| {});
+        nothing.initialize(&mut world);
+        assert!(nothing.has_nothing_deferred());
+        let mut silent = IntoSystem::into_system(|_: Commands, _: Deferred<Silent>| {});
+        silent.initialize(&mut world);
+        assert!(
+            !silent.has_nothing_deferred(),
+            "a buffer that does not say counts as filled"
+        );
+    }
 
     #[test]
     fn into_system_type_id_consistency() {

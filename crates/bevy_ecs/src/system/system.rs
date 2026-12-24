@@ -135,6 +135,16 @@ pub trait System: Send + Sync + 'static {
     /// of this system into the world's command buffer.
     fn queue_deferred(&mut self, world: DeferredWorld);
 
+    /// Returns true if [`System::apply_deferred`] would change nothing, because every deferred buffer of
+    /// this system is known to be empty. Executors use it to pass a sync point without exclusive work.
+    ///
+    /// A buffer that does not say whether it is empty (see [`SystemBuffer::is_empty`](crate::system::SystemBuffer::is_empty))
+    /// counts as filled, so `false` is always a correct answer.
+    #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        !self.has_deferred()
+    }
+
     /// Initialize the system.
     ///
     /// Returns a [`SystemAccess`] with the access required to run the system.

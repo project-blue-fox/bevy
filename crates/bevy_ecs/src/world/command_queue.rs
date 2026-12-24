@@ -241,6 +241,11 @@ impl SystemBuffer for CommandQueue {
     fn queue(&mut self, _system_meta: &SystemMeta, mut world: DeferredWorld) {
         world.commands().append(self);
     }
+
+    #[inline]
+    fn is_empty(&mut self) -> bool {
+        CommandQueue::is_empty(self)
+    }
 }
 
 /// A RAII guard used while running commands to ensure

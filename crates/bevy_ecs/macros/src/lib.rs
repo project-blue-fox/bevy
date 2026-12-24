@@ -469,6 +469,11 @@ fn derive_system_param_impl(
                 }
 
                 #[inline]
+                fn empty_buffers(state: &mut Self::State) -> u32 {
+                    <#fields_alias::<'_, '_, #punctuated_generic_idents> as #path::system::SystemParam>::empty_buffers(&mut state.state)
+                }
+
+                #[inline]
                 unsafe fn get_param<'w, 's>(
                     state: &'s mut Self::State,
                     system_meta: &#path::system::SystemMeta,

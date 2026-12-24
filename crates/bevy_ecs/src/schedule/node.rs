@@ -110,6 +110,11 @@ impl System for SystemWithAccess {
     }
 
     #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        self.system.has_nothing_deferred()
+    }
+
+    #[inline]
     fn initialize(&mut self, world: &mut World) -> SystemAccess {
         self.system.initialize(world)
     }
@@ -198,6 +203,11 @@ impl System for ConditionWithAccess {
     #[inline]
     fn queue_deferred(&mut self, world: DeferredWorld) {
         self.condition.queue_deferred(world);
+    }
+
+    #[inline]
+    fn has_nothing_deferred(&mut self) -> bool {
+        self.condition.has_nothing_deferred()
     }
 
     #[inline]

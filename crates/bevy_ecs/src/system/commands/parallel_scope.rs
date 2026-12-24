@@ -74,6 +74,11 @@ impl SystemBuffer for ParallelCommandQueue {
             world.commands().append(cq);
         }
     }
+
+    #[inline]
+    fn is_empty(&mut self) -> bool {
+        self.thread_queues.iter_mut().all(|cq| cq.is_empty())
+    }
 }
 
 impl<'w, 's> ParallelCommands<'w, 's> {
