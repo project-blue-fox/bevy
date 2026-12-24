@@ -102,9 +102,17 @@ fn cull_bvh(
         if (child_offset & CLOSED_LEAF) != 0u { return; }
     }
 
+    // An inner node that only the coarse stand-ins of its groups may hide is descended all the same, or the
+    // groups under it would never ask for their pages. Its error is the largest of theirs.
+    var descend = false;
+    @if(!MESHLET_FIRST_CULLING_PASS)
+    if occluded && child_count == 255u {
+        descend = !hidden_by_more_than(aabb, parent_error, instance_id);
+    }
+
     // If we pass, try occlusion culling
     // If this node was occluded, push it's children to the second pass to check against this frame's HZB
-    if occluded {
+    if occluded && !descend {
         @if(MESHLET_FIRST_CULLING_PASS)
         if child_count == 255u {
             let id = atomicAdd(&meshlet_second_pass_bvh_count, 1u);
