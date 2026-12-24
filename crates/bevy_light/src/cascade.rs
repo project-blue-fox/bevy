@@ -375,7 +375,7 @@ pub fn build_directional_light_cascades(
                         return fresh;
                     };
                     let caster_changed = caster_changes.as_ref().is_some_and(|changes| {
-                        !changes.boxes.is_empty()
+                        changes.all().next().is_some()
                             && changes.shade_slice(
                                 &light_from_world,
                                 slice_light_bounds(

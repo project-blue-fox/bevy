@@ -21,8 +21,8 @@ const ENTRY_REQUESTED: u32 = 0x10000000u;
 /// layers are cleared and every caster draws. Without it, a page that is rendered copies its static
 /// layer into the combined one and only the dynamic casters draw.
 const ENTRY_STATIC_RENDER: u32 = 0x08000000u;
-/// A dynamic caster overlapped the page last frame (static separation): the page is rendered again
-/// while it is requested.
+/// A dynamic caster overlapped the page last frame, or one that moved overlaps it now (static separation):
+/// the page is rendered again while it is requested.
 const ENTRY_DYNAMIC: u32 = 0x04000000u;
 /// A dynamic caster overlaps the page this frame (set by the standard-mesh preprocessing, after the
 /// page management); `update_entries` turns it into `ENTRY_DYNAMIC` next frame.
@@ -77,6 +77,8 @@ struct VirtualShadowUniform {
     frame: u32,
     flags: u32,
     invalidation_count: u32,
+    /// The first of the invalidations: those of static casters. The others are of dynamic ones.
+    stale_count: u32,
     lod_bias: f32,
     coarse_levels: u32,
     debug_view: u32,

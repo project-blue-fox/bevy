@@ -337,6 +337,7 @@ pub struct VirtualShadowUniform {
     frame: u32,
     flags: u32,
     invalidation_count: u32,
+    stale_count: u32,
     lod_bias: f32,
     coarse_levels: u32,
     debug_view: u32,
@@ -390,18 +391,30 @@ const READBACK_SIZE: u64 = ALLOC_STATE_SIZE + RASTER_STATS_SIZE + STANDARD_STATS
 /// [`ShadowCasterChanges`], plus what render-world code adds before [`VirtualShadowSystems::Prepare`]
 /// (meshlet instances that appear in or leave the GPU scene, which can lag the main world's change).
 #[derive(Resource, Default)]
-pub struct VirtualShadowCasterBoxes(Vec<bevy_light::WorldBox>, bool);
+pub struct VirtualShadowCasterBoxes {
+    /// Of static casters: what the pages under them have cached is stale.
+    stale: Vec<bevy_light::WorldBox>,
+    /// Of dynamic casters: the pages under them draw their dynamic casters again.
+    dynamic: Vec<bevy_light::WorldBox>,
+    invalidate_all: bool,
+}
 
 impl VirtualShadowCasterBoxes {
     /// Marks the pages under `world_box` stale in every virtual shadow map this frame.
     pub fn push(&mut self, world_box: bevy_light::WorldBox) {
-        self.0.push(world_box);
+        self.stale.push(world_box);
+    }
+
+    /// Marks the pages under `world_box` as under a changed dynamic caster this frame. With static
+    /// separation they keep their static casters.
+    pub fn push_dynamic(&mut self, world_box: bevy_light::WorldBox) {
+        self.dynamic.push(world_box);
     }
 
     /// Renders every page of every virtual shadow map again this frame: for a change that alters how
     /// all casters rasterize (their LOD threshold), so that cached and fresh pages do not mix.
     pub fn invalidate_all(&mut self) {
-        self.1 = true;
+        self.invalidate_all = true;
     }
 }
 
@@ -463,9 +476,11 @@ fn extract_virtual_shadow_views(
     changes: Extract<Res<ShadowCasterChanges>>,
     mut boxes: ResMut<VirtualShadowCasterBoxes>,
 ) {
-    boxes.0.clear();
-    boxes.1 = false;
-    boxes.0.extend(changes.boxes.iter().copied());
+    boxes.stale.clear();
+    boxes.dynamic.clear();
+    boxes.invalidate_all = false;
+    boxes.stale.extend(&changes.boxes);
+    boxes.dynamic.extend(&changes.dynamic_boxes);
     let supported = pipelines.is_some();
     for (
         camera_entity,
@@ -1012,7 +1027,7 @@ fn prepare_virtual_shadow_maps(
             flags |= FLAG_COUNT_FRAGMENTS;
         }
         if is_fresh
-            || boxes.1
+            || boxes.invalidate_all
             || state.light_from_world != view.light_from_world
             || state.incomplete.swap(false, Ordering::Relaxed)
         {
@@ -1036,14 +1051,22 @@ fn prepare_virtual_shadow_maps(
             };
         }
 
-        // Changed casters as light-space rectangles.
-        let rects: Vec<[f32; 4]> = if boxes.0.len() > MAX_INVALIDATIONS {
+        // Changed casters as light-space rectangles, those that make pages stale first. Without a static
+        // layer every change does.
+        let box_count = boxes.stale.len() + boxes.dynamic.len();
+        let stale_count = if settings.static_separation {
+            boxes.stale.len()
+        } else {
+            box_count
+        };
+        let rects: Vec<[f32; 4]> = if box_count > MAX_INVALIDATIONS {
             flags |= FLAG_INVALIDATE_ALL;
             Vec::new()
         } else {
             boxes
-                .0
+                .stale
                 .iter()
+                .chain(&boxes.dynamic)
                 .map(|b| {
                     let (min, max) = b.light_bounds(&view.light_from_world);
                     [min.x, min.y, max.x, max.y]
@@ -1082,6 +1105,7 @@ fn prepare_virtual_shadow_maps(
             frame: state.frame,
             flags,
             invalidation_count: rects.len() as u32,
+            stale_count: stale_count as u32,
             lod_bias: settings.resolution_lod_bias,
             coarse_levels: settings.coarse_levels,
             debug_view: settings.debug_view as u32,
@@ -1536,6 +1560,19 @@ mod tests {
         assert_eq!(collect(requested, true) & RENDER, 0);
         // Without static separation, dynamic marks change nothing.
         assert_eq!(collect(requested | DYNAMIC, false) & RENDER, 0);
+    }
+
+    #[test]
+    fn a_dynamic_caster_that_moves_onto_a_cached_page_shows_in_the_same_frame() {
+        // `invalidate` marks the page after `update_entries`. Nothing dynamic was over it: it renders its
+        // static casters once more, into the static layer.
+        let entered = collect(roll(MAPPED) | DYNAMIC | REQUESTED, true);
+        assert_ne!(entered & STATIC_RENDER, 0);
+        // From then on, and on a page that has its static layer, only the dynamic casters.
+        for page in [roll(entered | DYNAMIC_NEXT), roll(MAPPED | STATIC_VALID)] {
+            let next = collect(page | DYNAMIC | REQUESTED, true);
+            assert_eq!(next & (RENDER | STATIC_RENDER), RENDER);
+        }
     }
 
     #[test]

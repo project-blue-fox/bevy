@@ -271,7 +271,7 @@ pub fn update_kept_point_shadows(
             light.state = Some(state);
             light.dirty = ALL_FACES;
         }
-        for world_box in changes.boxes.iter().chain(&deforming) {
+        for world_box in changes.all().chain(&deforming) {
             if light.dirty == ALL_FACES {
                 break;
             }

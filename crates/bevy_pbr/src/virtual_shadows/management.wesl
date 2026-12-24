@@ -128,8 +128,9 @@ fn update_entries(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicStore(&page_table[e], entry);
 }
 
-/// Marks the mapped pages under changed casters dirty: one workgroup per (caster rectangle, level), its
-/// threads striding over the rectangle's pages within the level's region.
+/// Marks the mapped pages under changed casters: dirty under a static one, under a dynamic one only to
+/// draw their dynamic casters again. One workgroup per (caster rectangle, level), its threads striding over
+/// the rectangle's pages within the level's region.
 @compute
 @workgroup_size(64, 1, 1)
 fn invalidate(
@@ -137,6 +138,7 @@ fn invalidate(
     @builtin(local_invocation_index) thread: u32,
 ) {
     let rect = invalidations[group.x];
+    let change = select(ENTRY_DYNAMIC, ENTRY_DIRTY, group.x < vsm.stale_count);
     let level_index = group.y;
     let level = vsm.levels[level_index];
     let n = i32(vsm.pages_per_side);
@@ -149,7 +151,7 @@ fn invalidate(
         let page = lo + vec2(i32(i % size.x), i32(i / size.x));
         let e = entry_index(level_index, page_slot(page, vsm.pages_per_side), vsm.pages_per_side);
         if (atomicLoad(&page_table[e]) & ENTRY_MAPPED) != 0u && all(page_owner[e] == page) {
-            atomicOr(&page_table[e], ENTRY_DIRTY);
+            atomicOr(&page_table[e], change);
         }
     }
 }

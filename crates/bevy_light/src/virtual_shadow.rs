@@ -34,17 +34,20 @@
 //! [`DynamicShadowCaster`]. Shader-animated casters (wind) carry an [`AnimatedShadowCaster`]:
 //! [`classify_animated_shadow_casters`] gives them [`DynamicShadowCaster`] near a camera and takes it
 //! away beyond [`VirtualShadowMap::animated_caster_distance`], where they cast their rest pose from
-//! the static layer. Casters that move keep invalidating their pages through
-//! [`ShadowCasterChanges`](crate::ShadowCasterChanges), as static ones.
+//! the static layer. A rigid caster that moves on and on (a tool in a hand, a swinging sign) becomes dynamic
+//! too, until it rests ([`classify_moving_shadow_casters`]). A static caster that changes invalidates its
+//! pages through [`ShadowCasterChanges`](crate::ShadowCasterChanges), on every level: the pages of the
+//! coarse ones hold the whole scene.
 
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 
 use bevy_camera::{primitives::Aabb, Camera};
+use bevy_mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy_transform::components::GlobalTransform;
 
-use crate::{cascade::Cascade, DirectionalLight, ShadowCasterChanges, WorldBox};
+use crate::{cascade::Cascade, DirectionalLight, NotShadowCaster, ShadowCasterChanges, WorldBox};
 
 /// Texels per side of a virtual shadow map page (Unreal's page size).
 pub const VSM_PAGE_SIZE: u32 = 128;
@@ -674,7 +677,8 @@ pub struct AnimatedShadowCaster {
 /// A dynamic shadow caster for virtual shadow maps with [`VirtualShadowMap::static_separation`]: the
 /// pages under it re-render it every frame instead of caching it. Skinned and morphed meshes are
 /// dynamic without it. [`classify_animated_shadow_casters`] adds and removes it on entities with an
-/// [`AnimatedShadowCaster`]; on other entities it is left alone.
+/// [`AnimatedShadowCaster`], [`classify_moving_shadow_casters`] on rigid ones that move; where it is set by
+/// hand it is left alone.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(Component, Default, Debug, Clone, PartialEq)]
 pub struct DynamicShadowCaster;
@@ -748,6 +752,100 @@ pub fn classify_animated_shadow_casters(
         if let Some(aabb) = aabb {
             changes.boxes.push(WorldBox::from_aabb(aabb, transform));
         }
+    }
+}
+
+/// Frames in a row a rigid caster must move to become dynamic. One step (a door that snaps shut, a thing
+/// set down) stays a change of a static caster.
+const MOVING_AFTER: u32 = 2;
+/// Frames a moving caster must rest to become static again. Long enough that a swing's turning point or a
+/// short stop does not invalidate its pages.
+const RESTING_AFTER: u32 = 30;
+
+/// A rigid shadow caster that [`classify_moving_shadow_casters`] made a [`DynamicShadowCaster`].
+#[derive(Component, Clone, Copy, Debug)]
+pub struct MovingShadowCaster {
+    last: GlobalTransform,
+    /// Frames since it moved.
+    rested: u32,
+}
+
+/// Gives rigid casters that move in frame after frame [`DynamicShadowCaster`], and takes it away when they
+/// rest, while a directional light has a [`VirtualShadowMap`] with static separation. Without it every
+/// step would invalidate the pages under the caster, and all static casters in them would be drawn again:
+/// on the coarsest levels the whole scene, for a tool in a hand.
+///
+/// Sees casters with an [`Aabb`]. Skinned, morphed and [`AnimatedShadowCaster`]s have their own rules, and a
+/// [`DynamicShadowCaster`] set by hand stays.
+pub fn classify_moving_shadow_casters(
+    mut commands: Commands,
+    mut changes: ResMut<ShadowCasterChanges>,
+    lights: Query<(&DirectionalLight, &VirtualShadowMap)>,
+    // Of each caster that changed last frame its place and the moves in a row.
+    mut steps: Local<EntityHashMap<(GlobalTransform, u32)>>,
+    changed: Query<
+        (Entity, &GlobalTransform),
+        (
+            Changed<GlobalTransform>,
+            With<Aabb>,
+            Without<SkinnedMesh>,
+            Without<MeshMorphWeights>,
+            Without<AnimatedShadowCaster>,
+            Without<DynamicShadowCaster>,
+            Without<NotShadowCaster>,
+        ),
+    >,
+    mut moving: Query<(
+        Entity,
+        &GlobalTransform,
+        Option<&Aabb>,
+        &mut MovingShadowCaster,
+    )>,
+) {
+    let separates = lights
+        .iter()
+        .any(|(light, settings)| light.shadow_maps_enabled && settings.static_separation);
+    for (entity, transform, aabb, mut caster) in &mut moving {
+        if *transform == caster.last {
+            caster.rested += 1;
+        } else {
+            (caster.last, caster.rested) = (*transform, 0);
+        }
+        if separates && caster.rested < RESTING_AFTER {
+            continue;
+        }
+        commands
+            .entity(entity)
+            .remove::<(MovingShadowCaster, DynamicShadowCaster)>();
+        // The static layer gains it, in this frame already.
+        if let Some(aabb) = aabb {
+            changes.boxes.push(WorldBox::from_aabb(aabb, transform));
+        }
+    }
+    if !separates {
+        steps.clear();
+        return;
+    }
+    let before = core::mem::take(&mut *steps);
+    for (entity, transform) in &changed {
+        // The first change may be a write of the same place: a move is two places.
+        let moves = match before.get(&entity) {
+            Some((last, moves)) if last != transform => moves + 1,
+            _ => 0,
+        };
+        if moves < MOVING_AFTER {
+            steps.insert(entity, (*transform, moves));
+            continue;
+        }
+        // The step itself was a change of a static caster: `collect_shadow_caster_changes` has
+        // reported it, and with it that the static layer loses the caster.
+        commands.entity(entity).insert((
+            DynamicShadowCaster,
+            MovingShadowCaster {
+                last: *transform,
+                rested: 0,
+            },
+        ));
     }
 }
 
@@ -1139,6 +1237,115 @@ mod tests {
         // The coarsest level holds the finer ones.
         let last = boxes.iter().flatten().last().unwrap();
         assert_eq!(union.unwrap(), (last.min, last.max));
+    }
+
+    /// A caster under a virtual shadow map, and the systems that watch it.
+    fn moving_caster(static_separation: bool) -> (World, Schedule, Entity) {
+        let mut world = World::new();
+        world.init_resource::<ShadowCasterChanges>();
+        world.spawn((
+            DirectionalLight {
+                shadow_maps_enabled: true,
+                ..Default::default()
+            },
+            VirtualShadowMap {
+                static_separation,
+                ..settings()
+            },
+        ));
+        let aabb = Aabb {
+            center: Vec3A::ZERO,
+            half_extents: Vec3A::ONE,
+        };
+        let caster = world.spawn((GlobalTransform::IDENTITY, aabb)).id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                crate::collect_shadow_caster_changes,
+                classify_moving_shadow_casters,
+            )
+                .chain(),
+        );
+        schedule.run(&mut world);
+        (world, schedule, caster)
+    }
+
+    /// Places the caster at `x`, runs a frame and returns whether it is dynamic and how many boxes of
+    /// static casters changed.
+    fn step(world: &mut World, schedule: &mut Schedule, caster: Entity, x: f32) -> (bool, usize) {
+        world
+            .entity_mut(caster)
+            .insert(GlobalTransform::from_xyz(x, 0.0, 0.0));
+        schedule.run(world);
+        (
+            world.entity(caster).contains::<DynamicShadowCaster>(),
+            world.resource::<ShadowCasterChanges>().boxes.len(),
+        )
+    }
+
+    #[test]
+    fn a_rigid_caster_that_keeps_moving_is_dynamic_until_it_rests() {
+        let (mut world, mut schedule, caster) = moving_caster(true);
+        let mut to = |x| step(&mut world, &mut schedule, caster, x);
+        // Its first steps are changes of a static caster.
+        let steps: Vec<_> = (1..=4).map(|x| to(x as f32)).collect();
+        let turned = steps.iter().position(|(dynamic, _)| *dynamic).unwrap();
+        assert!((1..=2).contains(&turned), "{steps:?}");
+        for (i, (dynamic, boxes)) in steps.into_iter().enumerate() {
+            // The step after the turn reports where it was static, then the static casters have peace.
+            let expected = [2, 1, 0][i.saturating_sub(turned).min(2)];
+            assert_eq!((dynamic, boxes), (i >= turned, expected), "step {i}");
+        }
+        assert_eq!(to(5.0), (true, 0));
+        // The turning point of a swing is no rest.
+        for _ in 1..RESTING_AFTER {
+            assert_eq!(to(5.0), (true, 0));
+        }
+        assert_eq!(to(6.0), (true, 0));
+        for _ in 1..RESTING_AFTER {
+            assert_eq!(to(6.0), (true, 0));
+        }
+        assert_eq!(to(6.0), (false, 1), "the static layer gains it");
+        assert_eq!(to(6.0), (false, 1), "the collection sees the switch");
+        assert_eq!(to(6.0), (false, 0));
+        assert_eq!(to(7.0), (false, 2), "one step is one change");
+    }
+
+    #[test]
+    fn a_caster_written_to_the_same_place_every_frame_stays_static() {
+        let (mut world, mut schedule, caster) = moving_caster(true);
+        for _ in 0..10 {
+            assert_eq!(step(&mut world, &mut schedule, caster, 0.0), (false, 0));
+        }
+    }
+
+    #[test]
+    fn moving_casters_are_dynamic_only_where_static_ones_are_kept_apart() {
+        let (mut world, mut schedule, caster) = moving_caster(false);
+        for x in 1..10 {
+            assert_eq!(
+                step(&mut world, &mut schedule, caster, x as f32),
+                (false, 2)
+            );
+        }
+        // The setting goes while a caster moves.
+        let (mut world, mut schedule, caster) = moving_caster(true);
+        for x in 1..10 {
+            step(&mut world, &mut schedule, caster, x as f32);
+        }
+        assert!(world.entity(caster).contains::<DynamicShadowCaster>());
+        let mut maps = world.query::<&mut VirtualShadowMap>();
+        maps.single_mut(&mut world).unwrap().static_separation = false;
+        assert!(!step(&mut world, &mut schedule, caster, 10.0).0);
+    }
+
+    #[test]
+    fn a_dynamic_caster_set_by_hand_stays_dynamic() {
+        let (mut world, mut schedule, caster) = moving_caster(true);
+        world.entity_mut(caster).insert(DynamicShadowCaster);
+        for x in [1.0; 40] {
+            assert!(step(&mut world, &mut schedule, caster, x).0);
+        }
     }
 
     #[test]
