@@ -1,7 +1,7 @@
 //! What lies in the page pool: the one buffer the payload of all meshlet meshes is in, which pages of
 //! which mesh are resident, and what the BVH, cull data and cluster record tables have to say about
-//! it. Geometry streaming: engine `docs/superpowers/specs/2026-12-24-geometry-streaming-design.md`,
-//! packages P2 to P4, with the interface in its section 7a.
+//! it. The design of geometry streaming and the interface of this module are in engine
+//! `docs/superpowers/specs/2026-12-24-geometry-streaming-design.md`.
 //!
 //! The resident pages of a mesh are always *closed*: a page is only resident while all its parent
 //! pages are. [`MeshletPages::load`] and [`MeshletPages::evict`] refuse anything else, so no caller can
@@ -86,7 +86,7 @@ impl Default for MeshletPageBudget {
     }
 }
 
-/// What the culls asked for, the latest readback. Nothing writes it yet (package P3).
+/// What the culls asked for, the latest readback. Nothing writes it yet.
 #[derive(Resource, Default)]
 pub struct MeshletPageRequests {
     /// Counts up with every readback, so that a reader knows a new one.

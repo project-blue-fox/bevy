@@ -534,7 +534,7 @@ mod tests {
     /// The binding limit of wgpu on Vulkan.
     const VULKAN: u64 = 2147483644;
 
-    /// The tables of a mesh with the shares measured on baked high-poly models (engine #860).
+    /// The tables of a mesh with the shares measured on baked high-poly models.
     fn mesh(source_triangles: u64) -> PerPlanner<u64> {
         PerPlanner {
             bvh_nodes: source_triangles / 3700 + 1,
