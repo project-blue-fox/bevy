@@ -1634,6 +1634,39 @@ mod tests {
         assert_eq!(moving & (RENDER | STATIC_RENDER | STALE), RENDER | STALE);
     }
 
+    #[test]
+    fn a_stale_page_nobody_requests_is_drawn_when_it_is_requested_again() {
+        let stale = queue_redraw(MAPPED | COARSE | 7);
+        let mut budget = 1;
+        let mut entry = stale;
+        for _ in 0..100 {
+            entry = roll(collect_stale(entry, true, &mut budget));
+        }
+        assert_eq!((entry, budget), (stale, 1), "kept, and nothing taken");
+        let drawn = collect_stale(entry | REQUESTED, true, &mut budget);
+        assert_eq!(
+            drawn & (RENDER | STATIC_RENDER | COARSE | STALE),
+            RENDER | STATIC_RENDER
+        );
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn a_page_that_turns_stale_while_everything_renders_again_is_drawn_once() {
+        // `update_entries` sets both in one frame: a batch of landed pages while the sun has turned.
+        let entry = queue_redraw(MAPPED | COARSE | 7) | DIRTY;
+        let mut budget = 1;
+        let drawn = collect_stale(entry | REQUESTED, true, &mut budget);
+        assert_eq!(
+            drawn & (RENDER | STATIC_RENDER | DIRTY | COARSE | STALE),
+            RENDER | STATIC_RENDER
+        );
+        assert_eq!(budget, 1, "the full redraw takes nothing from the budget");
+        // Cached from the next frame on.
+        let next = collect_stale(roll(drawn) | REQUESTED, true, &mut budget);
+        assert_eq!(next & RENDER, 0);
+    }
+
     /// The page-table bits of `types.wesl`: the ones mirrored here, and none over another or over the
     /// physical page.
     #[test]
