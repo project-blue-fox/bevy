@@ -171,6 +171,33 @@ fn dequantize(value: i32, exponent: u32) -> f32 {
     (f64::from(value) / f64::from(1u32 << exponent)) as f32
 }
 
+/// Appends the UVs of a cluster, read from its UV words. The same values as [`dequantize`] gives, without
+/// a division per value: the step is a power of two, so multiplying by it is exact.
+fn unpack_uvs(cluster: &PagedCluster, exponent: u32, words: &[u32], out: &mut Vec<Vec2>) {
+    let step = 1.0 / f64::from(1u32 << exponent);
+    let [width_u, width_v] = cluster.uv_bits();
+    let (mask_u, mask_v) = ((1u64 << width_u) - 1, (1u64 << width_v) - 1);
+    let (min_u, min_v) = (cluster.min_u, cluster.min_v);
+    let mut words = words.iter();
+    // The bits read from the words and not yet used.
+    let (mut held, mut count) = (0u64, 0u32);
+    let mut take = |width: u32, mask: u64| {
+        if count < width {
+            held |= u64::from(*words.next().unwrap_or(&0)) << count;
+            count += 32;
+        }
+        let value = (held & mask) as u32;
+        held >>= width;
+        count -= width;
+        value
+    };
+    out.extend((0..cluster.vertex_count()).map(|_| {
+        let u = min_u.wrapping_add(take(width_u, mask_u) as i32);
+        let v = min_v.wrapping_add(take(width_v, mask_v) as i32);
+        Vec2::new((f64::from(u) * step) as f32, (f64::from(v) * step) as f32)
+    }));
+}
+
 /// Puts the UVs of a freshly built mesh on the grid its file will store them on, so that a mesh just
 /// built and the same mesh read from its file are equal.
 #[cfg_attr(
@@ -209,6 +236,28 @@ impl BitWriter {
             self.words.push((value >> (32 - shift)) as u32);
         }
         self.bits += width as usize;
+    }
+
+    /// Appends the first `bits` bits of `words`, a word at a time: the same as pushing the values
+    /// that are in them one by one, and much faster.
+    fn append(&mut self, words: &[u32], bits: usize) {
+        let (whole, rest) = (bits / 32, bits % 32);
+        let shift = self.bits % 32;
+        if shift == 0 {
+            self.words.extend_from_slice(&words[..whole]);
+        } else if whole > 0 {
+            let mut last = self.words.pop().unwrap();
+            self.words.extend(words[..whole].iter().map(|&word| {
+                let full = last | (word << shift);
+                last = word >> (32 - shift);
+                full
+            }));
+            self.words.push(last);
+        }
+        self.bits += whole * 32;
+        if rest != 0 {
+            self.push(words[whole], rest as u32);
+        }
     }
 }
 
@@ -617,8 +666,18 @@ impl PagedMeshletMesh {
             }
         }
 
+        // How long the arrays get, so that none of them grows on the way.
+        let (mut position_words, mut vertex_count, mut index_bytes) = (0, 0, 0);
+        for cluster in &self.clusters {
+            position_words += cluster.part_words()[0];
+            vertex_count += cluster.vertex_count();
+            index_bytes += (cluster.triangle_count() * 3).next_multiple_of(4);
+        }
         let mut positions = BitWriter::default();
-        let (mut normals, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::<u8>::new());
+        positions.words.reserve(position_words);
+        let mut normals = Vec::with_capacity(vertex_count);
+        let mut uvs: Vec<Vec2> = Vec::with_capacity(vertex_count);
+        let mut indices = Vec::<u8>::with_capacity(index_bytes);
         let mut meshlets = Vec::with_capacity(count);
         for (cluster, payload) in self.clusters.iter().zip(payloads) {
             let payload = payload.ok_or(Error::Damaged("a cluster is in no group"))?;
@@ -646,32 +705,19 @@ impl PagedMeshletMesh {
             };
             meshlets.push(meshlet);
 
-            let mut at = 0;
-            for _ in 0..vertices {
-                for width in cluster.position_bits.map(u32::from) {
-                    if width > 32 {
-                        return Err(Error::Damaged("a position is wider than a word"));
-                    }
-                    positions.push(read_bits(position_part, at, width), width);
-                    at += width as usize;
-                }
+            // The positions are packed in the page as in the flat mesh.
+            let widths = cluster.position_bits.map(usize::from);
+            if widths.iter().any(|&width| width > 32) {
+                return Err(Error::Damaged("a position is wider than a word"));
             }
+            positions.append(position_part, widths.iter().sum::<usize>() * vertices);
             normals.extend_from_slice(normal_part);
 
             let exponent = cluster.uv_exponent();
             if exponent > UV_EXPONENT {
                 return Err(Error::Damaged("a UV grid finer than any written"));
             }
-            let mut at = 0;
-            for _ in 0..vertices {
-                let [u, v] = [(cluster.min_u, 0), (cluster.min_v, 1)].map(|(min, channel)| {
-                    let width = cluster.uv_bits()[channel];
-                    let offset = read_bits(uv_part, at, width);
-                    at += width as usize;
-                    dequantize(min.wrapping_add(offset as i32), exponent)
-                });
-                uvs.push(Vec2::new(u, v));
-            }
+            unpack_uvs(cluster, exponent, uv_part, &mut uvs);
 
             let bytes: &[u8] = bytemuck::cast_slice(index_part);
             let corners = &bytes[..cluster.triangle_count() * 3];
@@ -979,6 +1025,30 @@ mod tests {
 
     fn cluster_range(group: &PageGroup) -> core::ops::Range<usize> {
         group.first_cluster as usize..(group.first_cluster + group.cluster_count) as usize
+    }
+
+    #[test]
+    fn appending_bits_is_pushing_their_values() {
+        let values: Vec<(u32, u32)> = (0..200u32)
+            .map(|i| (i.wrapping_mul(0x9e37_79b9), 1 + (i * 7) % 32))
+            .collect();
+        for (start, end) in [(0, 200), (1, 1), (3, 4), (5, 60), (17, 200)] {
+            let mut part = BitWriter::default();
+            for &(value, width) in &values[start..end] {
+                part.push(value, width);
+            }
+            let (mut one_by_one, mut appended) = (BitWriter::default(), BitWriter::default());
+            for &(value, width) in &values[..start] {
+                one_by_one.push(value, width);
+                appended.push(value, width);
+            }
+            for &(value, width) in &values[start..end] {
+                one_by_one.push(value, width);
+            }
+            appended.append(&part.words, part.bits);
+            assert_eq!(appended.words, one_by_one.words, "{start}..{end}");
+            assert_eq!(appended.bits, one_by_one.bits);
+        }
     }
 
     #[test]
