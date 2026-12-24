@@ -33,6 +33,23 @@ fn texel_depth(entry: u32, texel: vec2<i32>) -> f32 {
     return bitcast<f32>(textureLoad(view_bindings::virtual_shadow_pool, pool_texel, 0).r);
 }
 
+/// One comparison of the hard filter at virtual texel `texel`: 1 lit, 0 shadowed.
+fn tap_lit(
+    level_index: u32,
+    level: VirtualShadowLevel,
+    center: u32,
+    own: vec2<i32>,
+    texel: vec2<i32>,
+    receiver: f32,
+) -> f32 {
+    var stored = texel_depth(texel_entry(level_index, level, texel), texel);
+    if stored < 0.0 {
+        // A neighbour page without memory: use the receiver's own texel.
+        stored = texel_depth(center, own);
+    }
+    return select(0.0, 1.0, receiver >= stored);
+}
+
 /// Hard shadow from one level: bilinear 2 x 2 comparison at virtual texel position `position`
 /// (fractional). -1 when the receiver's own page is not mapped, so the caller reads a coarser level.
 fn sample_level_hard(level_index: u32, level: VirtualShadowLevel, position: vec2<f32>, receiver: f32) -> f32 {
@@ -41,17 +58,15 @@ fn sample_level_hard(level_index: u32, level: VirtualShadowLevel, position: vec2
     let t = position - 0.5;
     let base = vec2<i32>(floor(t));
     let f = fract(t);
-    var lit = vec4(1.0);
-    for (var i = 0u; i < 4u; i += 1u) {
-        let texel = base + vec2(i32(i & 1u), i32(i >> 1u));
-        var stored = texel_depth(texel_entry(level_index, level, texel), texel);
-        if stored < 0.0 {
-            // A neighbour page without memory: use the receiver's own texel.
-            let own = vec2<i32>(floor(position));
-            stored = texel_depth(center, own);
-        }
-        lit[i] = select(0.0, 1.0, receiver >= stored);
-    }
+    // Written out: FXC (DX12) cannot write a vector component by a loop counter without unrolling
+    // this loop and the level loop around the call, which it then refuses (X3511).
+    let own = vec2<i32>(floor(position));
+    let lit = vec4(
+        tap_lit(level_index, level, center, own, base, receiver),
+        tap_lit(level_index, level, center, own, base + vec2(1, 0), receiver),
+        tap_lit(level_index, level, center, own, base + vec2(0, 1), receiver),
+        tap_lit(level_index, level, center, own, base + vec2(1, 1), receiver),
+    );
     return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);
 }
 
