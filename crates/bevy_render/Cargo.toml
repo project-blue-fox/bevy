@@ -93,6 +93,9 @@ wgpu = { version = "30", default-features = false, features = [
   "metal",
   "vulkan",
   "fragile-send-sync-non-atomic-wasm",
+  # Without it wgpu's error scopes are one stack for all threads, and two threads that use them at once
+  # panic ("Mismatched pop_error_scope call").
+  "std",
 ] }
 wgpu-types = { version = "30", default-features = false }
 bytemuck = { version = "1.5", features = ["derive", "must_cast"] }
