@@ -30,6 +30,12 @@ use bevy_render::{
 use bevy_utils::default;
 use tracing::error;
 
+/// The most frames a landed page waits for the redraw of the coarse shadow pages while others keep
+/// landing: a batch for all of them.
+const COARSE_REDRAW_FRAMES: u32 = 30;
+/// Frames without a landed page after which the loader is taken to be done.
+const COARSE_QUIET_FRAMES: u32 = 4;
+
 /// Byte offsets into `CullState` (`virtual_shadow_cull.wesl`).
 const STATE_SIZE: u64 = 108;
 /// The storage buffers of `cull_clusters` in `virtual_shadow_cull.wesl`: 17 of the chain and 3 of the
@@ -235,6 +241,17 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
         }
     }
     *had_views = true;
+}
+
+/// When the cached shadow pages drawn from too coarse meshlet geometry are drawn again.
+#[derive(Default)]
+pub(crate) struct CoarseRedrawClock {}
+
+impl CoarseRedrawClock {
+    /// Called once a frame with the pages that have landed so far: whether to redraw in this frame.
+    fn tick(&mut self, _landed: u64) -> bool {
+        false
+    }
 }
 
 /// Whether the shadow map's LOD threshold differs from the last frame's: the pages cached so far hold
@@ -695,6 +712,39 @@ pub fn meshlet_virtual_shadow_raster(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frames of `landed` (the pages landed so far, per frame) in which the clock redraws.
+    fn redraws(landed: impl IntoIterator<Item = u64>) -> Vec<usize> {
+        let mut clock = CoarseRedrawClock::default();
+        landed
+            .into_iter()
+            .enumerate()
+            .filter_map(|(frame, landed)| clock.tick(landed).then_some(frame))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_redrawn_while_no_page_lands() {
+        assert!(redraws(core::iter::repeat_n(0, 100)).is_empty());
+    }
+
+    #[test]
+    fn a_page_that_lands_redraws_once_after_the_quiet_frames() {
+        let landed = (0..100).map(|frame| u64::from(frame >= 10));
+        assert_eq!(redraws(landed), [10 + COARSE_QUIET_FRAMES as usize]);
+    }
+
+    #[test]
+    fn pages_that_keep_landing_redraw_in_batches_and_once_at_the_end() {
+        // A page every second frame, up to frame 70.
+        let landed = (0..200u64).map(|frame| frame.min(70) / 2);
+        let frames = redraws(landed);
+        let first = 2 + COARSE_REDRAW_FRAMES as usize - 1;
+        assert_eq!(
+            frames,
+            [first, first + COARSE_REDRAW_FRAMES as usize, 70 + COARSE_QUIET_FRAMES as usize]
+        );
+    }
 
     #[test]
     fn cached_pages_are_rendered_again_only_when_the_threshold_changes() {

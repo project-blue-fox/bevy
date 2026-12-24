@@ -1460,6 +1460,8 @@ mod tests {
     const DYNAMIC: u32 = 0x0400_0000;
     const DYNAMIC_NEXT: u32 = 0x0200_0000;
     const STATIC_VALID: u32 = 0x0100_0000;
+    const COARSE: u32 = 0x0001_0000;
+    const STALE: u32 = 0x0002_0000;
 
     /// `types.wesl`'s `roll_entry_flags`.
     fn roll(entry: u32) -> u32 {
@@ -1472,8 +1474,21 @@ mod tests {
             }
     }
 
-    /// `management.wesl`'s `collect_requests` for a mapped page.
-    fn collect(mut entry: u32, separation: bool) -> u32 {
+    /// `management.wesl`'s `update_entries` in a frame that redraws the coarse pages.
+    fn queue_redraw(entry: u32) -> u32 {
+        if entry & COARSE == 0 {
+            return entry;
+        }
+        (entry & !COARSE) | STALE
+    }
+
+    /// `management.wesl`'s `collect_requests` for a mapped page, with the frame's budget of stale
+    /// pages.
+    fn collect(entry: u32, separation: bool) -> u32 {
+        collect_stale(entry, separation, &mut 1)
+    }
+
+    fn collect_stale(mut entry: u32, separation: bool, budget: &mut u32) -> u32 {
         if entry & REQUESTED == 0 {
             if entry & DYNAMIC != 0 {
                 entry |= DIRTY;
@@ -1481,8 +1496,13 @@ mod tests {
             return entry;
         }
         let dynamic = entry & DYNAMIC != 0 && separation;
-        if entry & DIRTY != 0 || (dynamic && entry & STATIC_VALID == 0) {
-            (entry & !(DIRTY | STATIC_VALID))
+        let mut full = entry & DIRTY != 0 || (dynamic && entry & STATIC_VALID == 0);
+        if !full && entry & STALE != 0 && *budget > 0 {
+            *budget -= 1;
+            full = true;
+        }
+        if full {
+            (entry & !(DIRTY | STATIC_VALID | COARSE | STALE))
                 | RENDER
                 | STATIC_RENDER
                 | if dynamic { STATIC_VALID } else { 0 }
@@ -1545,6 +1565,78 @@ mod tests {
         assert_ne!(entry & DIRTY, 0);
         let later = collect(roll(entry) | REQUESTED, true);
         assert_ne!(later & STATIC_RENDER, 0);
+    }
+
+    #[test]
+    fn a_coarse_page_is_drawn_again_when_its_batch_comes() {
+        let coarse = MAPPED | COARSE | 7;
+        // Cached until the batch, over frames without and with a request.
+        let cached = collect(roll(coarse) | REQUESTED, true);
+        assert_eq!(cached & (RENDER | COARSE), COARSE);
+        assert_eq!(roll(collect(roll(cached), true)), coarse);
+        // The batch: stale until it is requested, then drawn in full, without the marks.
+        let stale = queue_redraw(roll(cached));
+        assert_eq!(stale & (COARSE | STALE), STALE);
+        assert_eq!(roll(collect(stale, true)), stale);
+        let drawn = collect(stale | REQUESTED, true);
+        assert_eq!(
+            drawn & (RENDER | STATIC_RENDER | COARSE | STALE),
+            RENDER | STATIC_RENDER
+        );
+        assert_eq!(drawn & 0xFFFF, 7, "the physical page is kept");
+        // A page that never was coarse is left alone by a batch.
+        assert_eq!(queue_redraw(MAPPED | 7), MAPPED | 7);
+    }
+
+    #[test]
+    fn stale_pages_beyond_the_budget_wait_for_later_frames() {
+        let stale = MAPPED | REQUESTED | STALE;
+        let mut budget = 2;
+        let frame = [(); 3].map(|()| collect_stale(stale, true, &mut budget) & RENDER != 0);
+        assert_eq!(frame, [true, true, false]);
+        assert_eq!(collect_stale(stale, true, &mut budget), stale);
+        // A page that renders anyway takes nothing from the budget.
+        let mut budget = 1;
+        let dirty = collect_stale(stale | DIRTY, true, &mut budget);
+        assert_eq!((dirty & (STALE | DIRTY), budget), (0, 1));
+        // Its dynamic casters alone keep the coarse static layer, and the mark with it.
+        let mut budget = 0;
+        let moving = collect_stale(stale | DYNAMIC | STATIC_VALID, true, &mut budget);
+        assert_eq!(moving & (RENDER | STATIC_RENDER | STALE), RENDER | STALE);
+    }
+
+    /// The page-table bits of `types.wesl`: the ones mirrored here, and none over another or over the
+    /// physical page.
+    #[test]
+    fn the_page_table_flags_do_not_overlap() {
+        let types = include_str!("types.wesl");
+        let value = |name: &str| {
+            let line = types
+                .lines()
+                .find(|line| line.starts_with(&alloc::format!("const {name}: u32 = 0x")))
+                .unwrap_or_else(|| panic!("no {name} in types.wesl"));
+            let hex = line.split("0x").nth(1).unwrap().trim_end_matches("u;");
+            u32::from_str_radix(hex, 16).unwrap()
+        };
+        let flags = [
+            ("ENTRY_MAPPED", MAPPED),
+            ("ENTRY_DIRTY", DIRTY),
+            ("ENTRY_RENDER", RENDER),
+            ("ENTRY_REQUESTED", REQUESTED),
+            ("ENTRY_STATIC_RENDER", STATIC_RENDER),
+            ("ENTRY_DYNAMIC", DYNAMIC),
+            ("ENTRY_DYNAMIC_NEXT", DYNAMIC_NEXT),
+            ("ENTRY_STATIC_VALID", STATIC_VALID),
+            ("ENTRY_COARSE", COARSE),
+            ("ENTRY_STALE", STALE),
+        ];
+        let mut taken = value("ENTRY_PHYS_MASK");
+        for (name, mirrored) in flags {
+            assert_eq!(value(name), mirrored, "{name}");
+            assert_eq!(mirrored.count_ones(), 1, "{name}");
+            assert_eq!(taken & mirrored, 0, "{name}");
+            taken |= mirrored;
+        }
     }
 
     #[test]
