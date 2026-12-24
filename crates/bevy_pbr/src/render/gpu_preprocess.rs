@@ -1399,46 +1399,56 @@ impl PreprocessPipelines {
         pipeline_cache: &PipelineCache,
         preprocessing_support: &GpuPreprocessingSupport,
     ) -> bool {
-        // Without these two the bins never reach the mesh preprocessing shaders, and a draw that
-        // runs before they are compiled draws nothing.
-        let loaded = |id: Option<CachedComputePipelineId>| {
-            id.is_some_and(|id| pipeline_cache.get_compute_pipeline(id).is_some())
-        };
-        let batching_loaded = loaded(self.bin_unpacking.pipeline_id)
-            && loaded(self.uniform_allocation.local_scan.pipeline_id_local_scan)
-            && loaded(self.uniform_allocation.global_scan.pipeline_id_global_scan)
-            && loaded(self.uniform_allocation.fan.pipeline_id_fan);
-        batching_loaded
-            && match preprocessing_support.max_supported_mode {
-                GpuPreprocessingMode::None => false,
-                GpuPreprocessingMode::PreprocessingOnly => {
-                    self.direct_preprocess.is_loaded(pipeline_cache)
-                        && self
-                            .gpu_frustum_culling_preprocess
-                            .is_loaded(pipeline_cache)
-                }
-                GpuPreprocessingMode::Culling => {
-                    self.direct_preprocess.is_loaded(pipeline_cache)
-                        && self
-                            .gpu_frustum_culling_preprocess
-                            .is_loaded(pipeline_cache)
-                        && self
-                            .early_gpu_occlusion_culling_preprocess
-                            .is_loaded(pipeline_cache)
-                        && self
-                            .late_gpu_occlusion_culling_preprocess
-                            .is_loaded(pipeline_cache)
-                        && self
-                            .gpu_frustum_culling_build_indexed_indirect_params
-                            .is_loaded(pipeline_cache)
-                        && self
-                            .gpu_frustum_culling_build_non_indexed_indirect_params
-                            .is_loaded(pipeline_cache)
-                        && self.early_phase.is_loaded(pipeline_cache)
-                        && self.late_phase.is_loaded(pipeline_cache)
-                        && self.main_phase.is_loaded(pipeline_cache)
-                }
-            }
+        loaded_for_mode(
+            preprocessing_support.max_supported_mode,
+            || {
+                self.direct_preprocess.is_loaded(pipeline_cache)
+                    && self
+                        .gpu_frustum_culling_preprocess
+                        .is_loaded(pipeline_cache)
+            },
+            || {
+                // Without bin unpacking and uniform allocation the bins never reach the mesh
+                // preprocessing shaders, and a draw that runs before they are compiled draws
+                // nothing. Both exist only with culling.
+                let compiled = |id: Option<CachedComputePipelineId>| {
+                    id.is_some_and(|id| pipeline_cache.get_compute_pipeline(id).is_some())
+                };
+                compiled(self.bin_unpacking.pipeline_id)
+                    && compiled(self.uniform_allocation.local_scan.pipeline_id_local_scan)
+                    && compiled(self.uniform_allocation.global_scan.pipeline_id_global_scan)
+                    && compiled(self.uniform_allocation.fan.pipeline_id_fan)
+                    && self
+                        .early_gpu_occlusion_culling_preprocess
+                        .is_loaded(pipeline_cache)
+                    && self
+                        .late_gpu_occlusion_culling_preprocess
+                        .is_loaded(pipeline_cache)
+                    && self
+                        .gpu_frustum_culling_build_indexed_indirect_params
+                        .is_loaded(pipeline_cache)
+                    && self
+                        .gpu_frustum_culling_build_non_indexed_indirect_params
+                        .is_loaded(pipeline_cache)
+                    && self.early_phase.is_loaded(pipeline_cache)
+                    && self.late_phase.is_loaded(pipeline_cache)
+                    && self.main_phase.is_loaded(pipeline_cache)
+            },
+        )
+    }
+}
+
+/// Whether the pipelines `mode` needs are compiled: `preprocessing` covers those of any GPU
+/// preprocessing, `culling` those that are only created with GPU culling.
+fn loaded_for_mode(
+    mode: GpuPreprocessingMode,
+    preprocessing: impl FnOnce() -> bool,
+    culling: impl FnOnce() -> bool,
+) -> bool {
+    match mode {
+        GpuPreprocessingMode::None => false,
+        GpuPreprocessingMode::PreprocessingOnly => preprocessing(),
+        GpuPreprocessingMode::Culling => preprocessing() && culling(),
     }
 }
 
@@ -3662,4 +3672,22 @@ pub fn write_mesh_culling_data_buffer(
         &mut sparse_buffer_update_bind_groups,
         &sparse_buffer_update_pipelines,
     );
+}
+
+#[cfg(test)]
+mod loaded_tests {
+    use super::*;
+
+    #[test]
+    fn without_gpu_culling_the_pipelines_of_culling_are_not_waited_for() {
+        use GpuPreprocessingMode::{Culling, None, PreprocessingOnly};
+
+        // Its pipelines are never created without culling, so waiting for them would skip
+        // every draw.
+        assert!(loaded_for_mode(PreprocessingOnly, || true, || false));
+        assert!(!loaded_for_mode(PreprocessingOnly, || false, || true));
+        assert!(!loaded_for_mode(Culling, || true, || false));
+        assert!(loaded_for_mode(Culling, || true, || true));
+        assert!(!loaded_for_mode(None, || true, || true));
+    }
 }
