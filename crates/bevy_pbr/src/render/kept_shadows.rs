@@ -2,7 +2,10 @@
 //! layers of the cube array hold a light's faces, and whether a face was drawn with all it needs.
 //! The main world decides which faces are drawn ([`bevy_light::update_kept_point_shadows`]).
 
-use bevy_ecs::prelude::*;
+use bevy_ecs::{
+    prelude::*,
+    system::{SystemParam, SystemState},
+};
 use bevy_light::{PointLight, PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES};
 use bevy_platform::collections::HashSet;
 use bevy_render::{
@@ -121,25 +124,24 @@ fn is_compiling(state: &CachedPipelineState) -> bool {
     )
 }
 
+/// The render world resources [`check_kept_shadow_faces`] writes.
+#[derive(SystemParam)]
+pub struct KeptShadowCheck<'w, 's> {
+    layers: ResMut<'w, KeptShadowLayers>,
+    redraws: Res<'w, PointShadowRedraws>,
+    views: Query<'w, 's, (&'static LightEntity, &'static ExtractedView), With<KeptShadowView>>,
+    pending_queues: ResMut<'w, PendingShadowQueues>,
+    pipeline_cache: Res<'w, PipelineCache>,
+    support: Res<'w, GpuPreprocessingSupport>,
+    materials: Res<'w, RenderMaterialInstances>,
+    specialized: Res<'w, SpecializedShadowMaterialPipelineCache>,
+    phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
+    preprocess_pipelines: Option<Res<'w, PreprocessPipelines>>,
+}
+
 /// After a frame: asks for faces again that were drawn before all their casters could be, and for
 /// faces drawn with a much coarser meshlet cut than the frame's.
-pub fn check_kept_shadow_faces(
-    world: &World,
-    mut layers: ResMut<KeptShadowLayers>,
-    redraws: Res<PointShadowRedraws>,
-    views: Query<(&LightEntity, &ExtractedView), With<KeptShadowView>>,
-    mut pending_queues: ResMut<PendingShadowQueues>,
-) {
-    let pipeline_cache = world.resource::<PipelineCache>();
-    let support = world.resource::<GpuPreprocessingSupport>();
-    let materials = world.resource::<RenderMaterialInstances>();
-    let specialized = world.resource::<SpecializedShadowMaterialPipelineCache>();
-    let phases = world.resource::<ViewBinnedRenderPhases<Shadow>>();
-
-    let preprocessing_ready = support.max_supported_mode == GpuPreprocessingMode::None
-        || world
-            .get_resource::<PreprocessPipelines>()
-            .is_some_and(|p| p.pipelines_are_loaded(pipeline_cache, support));
+pub fn check_kept_shadow_faces(world: &mut World, state: &mut SystemState<KeptShadowCheck>) {
     #[cfg(feature = "meshlet")]
     let meshlets_ready = crate::meshlet::shadow_views_ready(world);
     #[cfg(not(feature = "meshlet"))]
@@ -150,6 +152,24 @@ pub fn check_kept_shadow_faces(
         .map_or(0.0, |error| error.pixels);
     #[cfg(not(feature = "meshlet"))]
     let error = 0.0f32;
+
+    let Ok(KeptShadowCheck {
+        mut layers,
+        redraws,
+        views,
+        mut pending_queues,
+        pipeline_cache,
+        support,
+        materials,
+        specialized,
+        phases,
+        preprocess_pipelines,
+    }) = state.get_mut(world)
+    else {
+        return;
+    };
+    let preprocessing_ready = support.max_supported_mode == GpuPreprocessingMode::None
+        || preprocess_pipelines.is_some_and(|p| p.pipelines_are_loaded(&pipeline_cache, &support));
 
     for (light_entity, view) in &views {
         let LightEntity::Point { face_index, .. } = *light_entity else {
