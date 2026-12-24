@@ -111,6 +111,18 @@ impl MaskedRasterPipelines {
 }
 
 impl MeshletRasterBins {
+    /// Whether every bin can draw into the point and spot light shadow views.
+    pub(crate) fn shadow_pipelines_ready(&self, cache: &PipelineCache) -> bool {
+        self.bins.iter().all(|bin| {
+            cache
+                .get_render_pipeline(bin.pipelines.shadow_hardware)
+                .is_some()
+                && cache
+                    .get_compute_pipeline(bin.pipelines.shadow_software)
+                    .is_some()
+        })
+    }
+
     /// Bins including the opaque bin 0.
     pub fn bin_count(&self) -> u32 {
         self.bins.len() as u32 + 1

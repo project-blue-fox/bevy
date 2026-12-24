@@ -15,7 +15,9 @@ use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
     prelude::*,
 };
-use bevy_light::{NotShadowCaster, ShadowCasterChanges, StaggeredCascades, WorldBox};
+use bevy_light::{
+    KeptShadowMap, NotShadowCaster, ShadowCasterChanges, StaggeredCascades, WorldBox,
+};
 use bevy_math::Vec3A;
 use bevy_platform::sync::Mutex;
 use bevy_transform::components::GlobalTransform;
@@ -36,11 +38,11 @@ impl ReportedShadowBoxes {
 /// already.
 pub(crate) fn collect_reported_shadow_boxes(
     reported: Res<ReportedShadowBoxes>,
-    staggered: Query<(), With<StaggeredCascades>>,
+    keeping: Query<(), Or<(With<StaggeredCascades>, With<KeptShadowMap>)>>,
     mut changes: ResMut<ShadowCasterChanges>,
 ) {
     let boxes = mem::take(&mut *reported.0.lock().unwrap());
-    if !boxes.is_empty() && !staggered.is_empty() {
+    if !boxes.is_empty() && !keeping.is_empty() {
         changes.boxes.extend(boxes);
     }
 }

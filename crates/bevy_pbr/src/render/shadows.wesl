@@ -17,6 +17,10 @@ import bevy_render::{
 
 const flip_z: vec3<f32> = vec3<f32>(1.0, 1.0, -1.0);
 
+// A point light's cube in the shadow map array, from the upper bits of its flags: lights that keep
+// their maps have a fixed one.
+const POINT_LIGHT_SHADOW_CUBE_SHIFT: u32 = 16u;
+
 fn fetch_point_shadow(
     light_id: u32,
     frag_position: vec4<f32>,
@@ -49,6 +53,7 @@ fn fetch_point_shadow(
     // Projection-agnostic approach:
     let zw = -major_axis_magnitude * (*light).light_custom_data.xy + (*light).light_custom_data.zw;
     let depth = zw.x / zw.y;
+    let cube = (*light).flags >> POINT_LIGHT_SHADOW_CUBE_SHIFT;
 
     // If soft shadows are enabled, use the PCSS path. Cubemaps assume a
     // left-handed coordinate space, so we have to flip the z-axis when
@@ -58,7 +63,7 @@ fn fetch_point_shadow(
             frag_ls * flip_z,
             distance_to_light,
             depth,
-            light_id,
+            cube,
             (*light).soft_shadow_size,
             frag_coord_xy,
         );
@@ -66,7 +71,7 @@ fn fetch_point_shadow(
 
     // Do the lookup, using HW PCF and comparison. Cubemaps assume a left-handed
     // coordinate space, so we have to flip the z-axis when sampling.
-    return sample_shadow_cubemap(frag_ls * flip_z, distance_to_light, depth, light_id, frag_coord_xy);
+    return sample_shadow_cubemap(frag_ls * flip_z, distance_to_light, depth, cube, frag_coord_xy);
 }
 
 fn fetch_spot_shadow(
