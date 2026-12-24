@@ -1,4 +1,6 @@
 #[cfg(feature = "std")]
+pub mod gap;
+#[cfg(feature = "std")]
 mod multi_threaded;
 mod single_threaded;
 
