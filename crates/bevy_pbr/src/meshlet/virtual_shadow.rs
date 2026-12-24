@@ -8,6 +8,8 @@ use super::{
     meshlet_mesh_manager::MeshletMeshManager,
     page_state::MeshletPages,
     raster_bins::MeshletRasterBins,
+    random_pages::MeshletPageDebugState,
+    requests::RequestClass,
     resource_manager::{InstanceView, ResourceManager},
     virtual_shadow_bins::{
         VirtualShadowBinInputs, VirtualShadowBinPipelines, VirtualShadowBinResources,
@@ -26,9 +28,13 @@ use bevy_render::{
     view::{ViewUniformOffset, ViewUniforms},
 };
 use bevy_utils::default;
+use tracing::error;
 
 /// Byte offsets into `CullState` (`virtual_shadow_cull.wesl`).
 const STATE_SIZE: u64 = 108;
+/// The storage buffers of `cull_clusters` in `virtual_shadow_cull.wesl`: 17 of the chain and 3 of the
+/// raster bins.
+const CULL_STORAGE_BUFFERS: u32 = 20;
 /// `window_dropped` and `window_needed` of the state: the numbers since the last readback.
 const STATS_WINDOW: u64 = 96;
 const BVH_COUNT: [u64; 2] = [0, 4];
@@ -62,6 +68,13 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
 ) {
+    // `cull_clusters` of the shadow map binds the most storage buffers of the meshlet passes.
+    let storage_buffers = render_device.limits().max_storage_buffers_per_shader_stage;
+    if storage_buffers < CULL_STORAGE_BUFFERS {
+        error!(
+            "The meshlet virtual shadow map needs {CULL_STORAGE_BUFFERS} storage buffers per shader stage, the device has {storage_buffers}: meshlets cast no shadow."
+        );
+    }
     let cull = load_embedded_asset!(asset_server.as_ref(), "virtual_shadow_cull.wesl");
     let raster = load_embedded_asset!(asset_server.as_ref(), "virtual_shadow_raster.wesl");
     let read = || storage_buffer_read_only_sized(false, None);
@@ -88,6 +101,8 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
                 write(),
                 write(),
                 read(),
+                // The capacity statistics and page requests (`requests.rs`).
+                write(),
             ),
         ),
     );
@@ -118,8 +133,8 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
             label: Some(format!("meshlet_virtual_shadow_{entry}").into()),
             layout,
             // [instance_count, rightmost_slot, read_from_a, lod_threshold_texels, dispatch_width,
-            // first_instance]
-            immediate_size: 24,
+            // first_instance, requests_first, priority_one]
+            immediate_size: 32,
             shader: cull.clone(),
             entry_point: Some(entry.into()),
             ..default()
@@ -195,9 +210,13 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
     mut had_views: Local<bool>,
     mut last_texels: Local<Option<f32>>,
     lod_error: Res<MeshletLodError>,
+    mut page_debug: ResMut<MeshletPageDebugState>,
     views: Query<(), With<ViewVirtualShadowMap>>,
 ) {
-    if shadow_threshold_changed(&mut last_texels, lod_error.shadow_texels) {
+    // A measurement of the pages the shadows ask for starts with every page rendered.
+    if page_debug.redraw_shadows()
+        | shadow_threshold_changed(&mut last_texels, lod_error.shadow_texels)
+    {
         boxes.invalidate_all();
     }
     if views.is_empty() {
@@ -388,6 +407,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 sw_count.as_entire_binding(),
                 raster_rects.as_entire_binding(),
                 rest_transforms.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
         let raster_bind_group = device.create_bind_group(
@@ -530,13 +550,18 @@ pub fn meshlet_virtual_shadow_raster(
         vsm_state.mark_incomplete();
         return;
     };
+    let [requests_first, priority_one] = resource_manager
+        .capacity
+        .request_immediates(RequestClass::Sun);
     let constants = |read_from_a: bool| {
-        let mut bytes = [0u8; 24];
+        let mut bytes = [0u8; 32];
         bytes[0..4].copy_from_slice(&instance_manager.scene_instance_count.to_le_bytes());
         bytes[4..8].copy_from_slice(&rightmost_slot.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::from(read_from_a).to_le_bytes());
         bytes[12..16].copy_from_slice(&lod_error.shadow_texels.to_le_bytes());
         bytes[16..20].copy_from_slice(&dispatch_width.to_le_bytes());
+        bytes[24..28].copy_from_slice(&requests_first.to_le_bytes());
+        bytes[28..32].copy_from_slice(&priority_one.to_le_bytes());
         bytes
     };
 

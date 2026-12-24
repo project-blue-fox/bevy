@@ -23,6 +23,7 @@ use tracing::warn;
 
 use super::{
     assembly_manager::{AssemblyManager, COUNTERS_SIZE},
+    requests::{RequestClass, REQUEST_CLASSES},
     resource_manager::ResourceManager,
     MeshletLodError,
 };
@@ -235,22 +236,36 @@ const COPIED: u8 = 1;
 const MAPPING: u8 = 2;
 const MAPPED: u8 = 3;
 
-/// The statistics buffer the culling shaders write, and its readback.
+/// The statistics buffer the culling shaders write, and its readback. The page requests of the BVH culls
+/// follow the statistics in the same buffer (`requests.rs`).
 pub(crate) struct CapacityStats {
     pub(crate) stats: Buffer,
     readback: Buffer,
     state: Arc<AtomicU8>,
+    /// Slots of each request array of this frame.
+    request_slots: u32,
+    /// Request arrays of this frame.
+    request_classes: u32,
+}
+
+/// The request arrays grow in steps from this many slots.
+const MIN_REQUEST_WORDS: u64 = 1 << 16;
+
+fn stats_buffer(render_device: &RenderDevice, size: u64) -> Buffer {
+    render_device.create_buffer(&BufferDescriptor {
+        label: Some("meshlet_capacity_stats"),
+        size,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 impl CapacityStats {
     pub(crate) fn new(render_device: &RenderDevice) -> Self {
         Self {
-            stats: render_device.create_buffer(&BufferDescriptor {
-                label: Some("meshlet_capacity_stats"),
-                size: STATS_SIZE,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            stats: stats_buffer(render_device, STATS_SIZE),
+            request_slots: 0,
+            request_classes: 1,
             readback: render_device.create_buffer(&BufferDescriptor {
                 label: Some("meshlet_capacity_stats_readback"),
                 size: READBACK_SIZE,
@@ -259,6 +274,49 @@ impl CapacityStats {
             }),
             state: Arc::new(AtomicU8::new(IDLE)),
         }
+    }
+
+    /// Makes room for `classes` request arrays of `slots` words behind the statistics. Call it before
+    /// the frame's bind groups are made: growing replaces the buffer.
+    pub(crate) fn size_request_arrays(
+        &mut self,
+        slots: u32,
+        classes: u32,
+        render_device: &RenderDevice,
+    ) {
+        let words = u64::from(slots) * u64::from(classes);
+        // Arrays of several classes move when the slots change: what they hold is dropped with them.
+        let moved = classes > 1 && (slots, classes) != (self.request_slots, self.request_classes);
+        if STATS_SIZE + words * 4 > self.stats.size() || moved {
+            let words = words.max(MIN_REQUEST_WORDS).next_power_of_two();
+            self.stats = stats_buffer(render_device, STATS_SIZE + words * 4);
+        }
+        self.request_slots = slots;
+        self.request_classes = classes;
+    }
+
+    /// The buffer, the byte the request arrays begin at, the slots of each and their number.
+    pub(crate) fn request_arrays(&self) -> (&Buffer, u64, u32, u32) {
+        (
+            &self.stats,
+            STATS_SIZE,
+            self.request_slots,
+            self.request_classes,
+        )
+    }
+
+    /// What a BVH cull of a view of `class` gets as immediates: the word of the buffer its request
+    /// array begins at, and the priority of a leaf at exactly the threshold.
+    pub(crate) fn request_immediates(&self, class: RequestClass) -> [u32; 2] {
+        let array = if self.request_classes == REQUEST_CLASSES {
+            class as u32
+        } else {
+            0
+        };
+        [
+            STATS as u32 + array * self.request_slots,
+            class.priority_one(),
+        ]
     }
 }
 

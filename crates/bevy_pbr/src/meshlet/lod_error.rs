@@ -121,7 +121,7 @@ mod tests {
     fn the_shader_scales_the_error_in_every_branch() {
         let source = include_str!("cull_shared.wesl");
         let function = source
-            .split_once("fn lod_error_is_imperceptible(")
+            .split_once("fn lod_error_pixels(")
             .and_then(|(_, rest)| rest.split_once("\n}"))
             .unwrap()
             .0;
@@ -129,5 +129,9 @@ mod tests {
         assert_eq!(body.matches("simplification_error").count(), 1, "{body}");
         assert!(body.contains("let world_error = simplification_error * world_scale;"));
         assert_eq!(body.matches("let norm_error = world_error / ").count(), 2);
+        // The culls' test is that function against the threshold, nothing else.
+        assert!(source.contains(
+            "return lod_error_pixels(lod_sphere, simplification_error, instance_id) < max_error_pixels;"
+        ));
     }
 }

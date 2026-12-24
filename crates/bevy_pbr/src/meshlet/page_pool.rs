@@ -253,6 +253,12 @@ impl PagePatches {
         Self { pages, leaf_pages }
     }
 
+    /// The page of each slot (`node * 8 + child`) of this mesh, [`NONE`] for the root block and for what
+    /// is no leaf.
+    pub fn leaf_pages(&self) -> &[u32] {
+        &self.leaf_pages
+    }
+
     /// The page of a leaf of this mesh, `None` for the root block and for what is no leaf.
     pub fn page_of_leaf(&self, node: u32, child: u32) -> Option<u32> {
         let &page = self.leaf_pages.get((node * 8 + child) as usize)?;

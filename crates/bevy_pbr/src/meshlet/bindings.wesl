@@ -191,6 +191,15 @@ struct MeshletRasterBinsRead {
 /// raster (the cluster cull's size test), cleared when the scatter moves it to its bin.
 const MASKED_SOFTWARE_RASTER_BIT = 0x80000000u;
 
+/// The largest priority of a page request.
+const MAX_REQUEST_PRIORITY = 16777216.0;
+
+/// The word of a page request: `ratio`, the projected parent error over the threshold, in units of
+/// `priority_one`. Never 0, which is no request. `request_priority` in `requests.rs` is the same.
+fn request_priority(ratio: f32, priority_one: u32) -> u32 {
+    return u32(min(max(ratio * f32(priority_one), 1.0), MAX_REQUEST_PRIORITY));
+}
+
 /// Set in the child offset of a BVH leaf whose group is not resident (`page_pool.rs`): the leaf hands
 /// nothing on, and its meshlets are never read.
 const CLOSED_LEAF = 0x80000000u;
@@ -246,10 +255,11 @@ var<immediate> constants: Constants;
 @group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 @if(MESHLET_INSTANCE_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
 @group(0) @binding(12) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
+// The BVH passes also write page requests (`requests.rs`) behind the statistics.
 @if(MESHLET_BVH_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
+@group(0) @binding(17) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>>;
 @if(MESHLET_BVH_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
+@group(0) @binding(14) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>>;
 @if(MESHLET_CLUSTER_CULLING_PASS && MESHLET_FIRST_CULLING_PASS)
 @group(0) @binding(13) var<storage, read_write> meshlet_capacity_stats: array<atomic<u32>, 11>;
 @if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
@@ -282,7 +292,17 @@ fn queue_write_fits(fits: bool, stat: u32, needed: u32) -> bool {
 }
 
 @if(MESHLET_BVH_CULLING_PASS)
-struct Constants { read_from_front: u32, rightmost_slot: u32, level: u32, dispatch_width: u32, lod_error_pixels: f32 }
+struct Constants {
+    read_from_front: u32,
+    rightmost_slot: u32,
+    level: u32,
+    dispatch_width: u32,
+    lod_error_pixels: f32,
+    /// The word of `meshlet_capacity_stats` the view's page request array begins at.
+    requests_first: u32,
+    /// The priority of a leaf whose parent error is exactly at the threshold.
+    priority_one: u32,
+}
 @if(MESHLET_BVH_CULLING_PASS) {
 var<immediate> constants: Constants;
 

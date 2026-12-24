@@ -4,7 +4,10 @@ import package::meshlet::bindings::{
     get_aabb_error,
     get_aabb_child_offset,
     CLOSED_LEAF,
+    MeshletAabb,
+    request_priority,
     constants,
+    meshlet_capacity_stats,
     meshlet_bvh_nodes,
     meshlet_bvh_cull_count_read,
     meshlet_bvh_cull_count_write,
@@ -25,13 +28,32 @@ import package::meshlet::bindings::{
     CAPACITY_CLUSTER_CULL_BACK,
 };
 import package::meshlet::cull_shared::{
-    lod_error_is_imperceptible,
+    lod_error_pixels,
     dispatch_x,
     dispatch_rows,
     linear_workgroup,
     aabb_in_frustum,
     should_occlusion_cull_aabb,
 };
+
+/// Whether an occluded box stays hidden when it is grown by the group's parent error. What stands in
+/// for a group that is not resident lies within that error of it, so it cannot hide the grown box and
+/// with it the group's own request.
+fn hidden_by_more_than(aabb: MeshletAabb, parent_error: f32, instance_id: u32) -> bool {
+    let grown = MeshletAabb(aabb.center, aabb.half_extent + vec3(parent_error));
+    return should_occlusion_cull_aabb(grown, instance_id);
+}
+
+/// Raises the request of a leaf slot to the priority of its parent error (`requests.rs`).
+fn request_page(slot: u32, parent_pixels: f32) {
+    let word = constants.requests_first + slot;
+    if word >= arrayLength(&meshlet_capacity_stats) { return; }
+    let priority = request_priority(parent_pixels / max(constants.lod_error_pixels, 1.0e-6), constants.priority_one);
+    // Read first: most requests of a slot are not above the ones before them.
+    if atomicLoad(&meshlet_capacity_stats[word]) < priority {
+        atomicMax(&meshlet_capacity_stats[word], priority);
+    }
+}
 
 @compute
 @workgroup_size(128, 1, 1) // 8 threads per node, 16 nodes per workgroup
@@ -59,22 +81,30 @@ fn cull_bvh(
     let parent_error = get_aabb_error(&aabb_error_offset);
     let lod_sphere = (*bvh_node).lod_bounds[subnode];
 
-    let parent_is_imperceptible = lod_error_is_imperceptible(lod_sphere, parent_error, instance_id, constants.lod_error_pixels);
+    let parent_pixels = lod_error_pixels(lod_sphere, parent_error, instance_id);
     // Error and frustum cull, in both passes
-    if parent_is_imperceptible || !aabb_in_frustum(aabb, instance_id) { return; }
+    if parent_pixels < constants.lod_error_pixels || !aabb_in_frustum(aabb, instance_id) { return; }
 
     let child_offset = get_aabb_child_offset(&aabb_error_offset);
     let index = subnode >> 2u;
     let bit_offset = subnode & 3u;
     let packed_child_count = (*bvh_node).child_counts[index];
     let child_count = extractBits(packed_child_count, bit_offset * 8u, 8u);
-    // A group whose page is not resident: the coarser clusters made from it are drawn instead.
-    if child_count != 255u && (child_offset & CLOSED_LEAF) != 0u { return; }
     var value = InstancedOffset(instance_id, child_offset);
+
+    let occluded = should_occlusion_cull_aabb(aabb, instance_id);
+    // A leaf: its group is wanted, resident or not.
+    if child_count != 255u {
+        if !occluded || !hidden_by_more_than(aabb, parent_error, instance_id) {
+            request_page(instanced_offset.offset * 8u + subnode, parent_pixels);
+        }
+        // A group whose page is not resident: the coarser clusters made from it are drawn instead.
+        if (child_offset & CLOSED_LEAF) != 0u { return; }
+    }
 
     // If we pass, try occlusion culling
     // If this node was occluded, push it's children to the second pass to check against this frame's HZB
-    if should_occlusion_cull_aabb(aabb, instance_id) {
+    if occluded {
         @if(MESHLET_FIRST_CULLING_PASS)
         if child_count == 255u {
             let id = atomicAdd(&meshlet_second_pass_bvh_count, 1u);

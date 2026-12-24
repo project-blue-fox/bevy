@@ -86,7 +86,7 @@ impl Default for MeshletPageBudget {
     }
 }
 
-/// What the culls asked for, the latest readback. Nothing writes it yet (package P3).
+/// What the culls asked for, the latest readback (`requests.rs`).
 #[derive(Resource, Default)]
 pub struct MeshletPageRequests {
     /// Counts up with every readback, so that a reader knows a new one.
@@ -636,6 +636,16 @@ impl MeshletPages {
 
     pub(crate) fn has_patches(&self) -> bool {
         self.patches.iter().any(|patches| !patches.is_empty())
+    }
+}
+
+impl MeshletPages {
+    /// Per uploaded mesh, in the order of the upload: its number, its first BVH node in the node table
+    /// all meshes share and the page of each of its slots, to map page requests (`requests.rs`).
+    pub(crate) fn request_leaves(&self) -> impl Iterator<Item = (u32, u32, &[u32])> {
+        self.meshes
+            .iter()
+            .map(|(&id, mesh)| (id, mesh.bases.bvh_node, mesh.patches.leaf_pages()))
     }
 }
 

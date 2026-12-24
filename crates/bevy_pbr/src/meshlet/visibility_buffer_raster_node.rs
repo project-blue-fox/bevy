@@ -1,6 +1,7 @@
 use super::{
     pipelines::MeshletPipelines,
     raster_bins::MeshletRasterBins,
+    requests::RequestClass,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
     MeshletLodError,
 };
@@ -163,6 +164,9 @@ pub fn meshlet_visibility_buffer_raster(
         sized_viewport.as_ref(),
         max_compute_workgroups_per_dimension,
         lod_error,
+        resource_manager
+            .capacity
+            .request_immediates(RequestClass::Camera),
         None,
     );
 
@@ -286,6 +290,13 @@ pub fn meshlet_visibility_buffer_raster(
             None,
             max_compute_workgroups_per_dimension,
             lod_error,
+            resource_manager.capacity.request_immediates(
+                if let LightEntity::Directional { .. } = light_type {
+                    RequestClass::Sun
+                } else {
+                    RequestClass::OtherShadows
+                },
+            ),
             timers.and_then(|t| t.span_begin_compute(cascade_span)),
         );
 
@@ -421,6 +432,7 @@ fn cull_and_raster_view(
     viewport: Option<&Viewport>,
     max_compute_workgroups_per_dimension: u32,
     lod_error: u32,
+    requests: [u32; 2],
     first_pass_timestamp_writes: Option<ComputePassTimestampWrites>,
 ) {
     ctx.command_encoder().push_debug_group("meshlet_first_pass");
@@ -446,6 +458,7 @@ fn cull_and_raster_view(
             previous_view_offset,
             max_compute_workgroups_per_dimension,
             lod_error,
+            requests,
         );
         reserve_and_scatter_raster_bins(
             &mut pass,
@@ -517,6 +530,7 @@ fn cull_and_raster_view(
             previous_view_offset,
             max_compute_workgroups_per_dimension,
             lod_error,
+            requests,
         );
         reserve_and_scatter_raster_bins(
             &mut pass,
@@ -591,6 +605,7 @@ fn first_cull(
     previous_view_offset: &PreviousViewUniformOffset,
     max_compute_workgroups_per_dimension: u32,
     lod_error: u32,
+    requests: [u32; 2],
 ) {
     pass.push_debug_group("meshlet_first_instance_cull");
     set_cull_state(
@@ -646,6 +661,8 @@ fn first_cull(
                 level,
                 max_compute_workgroups_per_dimension,
                 lod_error,
+                requests[0],
+                requests[1],
             ],
         );
         pass.dispatch_workgroups_indirect(
@@ -693,6 +710,7 @@ fn second_cull(
     previous_view_offset: &PreviousViewUniformOffset,
     max_compute_workgroups_per_dimension: u32,
     lod_error: u32,
+    requests: [u32; 2],
 ) {
     pass.push_debug_group("meshlet_second_instance_cull");
     set_cull_state(
@@ -731,6 +749,8 @@ fn second_cull(
                 level,
                 max_compute_workgroups_per_dimension,
                 lod_error,
+                requests[0],
+                requests[1],
             ],
         );
         pass.dispatch_workgroups_indirect(

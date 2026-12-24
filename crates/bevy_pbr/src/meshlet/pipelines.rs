@@ -209,7 +209,7 @@ pub fn init_meshlet_pipelines(
             label: Some("meshlet_first_bvh_cull_pipeline".into()),
             layout: vec![first_bvh_cull_bind_group_layout.clone()],
             // [read_from_front, rightmost_slot, level, dispatch_width, lod_error_pixels]
-            immediate_size: 20,
+            immediate_size: 28,
             shader: cull_bvh.clone(),
             shader_defs: vec![
                 "MESHLET_BVH_CULLING_PASS".into(),
@@ -222,7 +222,7 @@ pub fn init_meshlet_pipelines(
             label: Some("meshlet_no_occlusion_bvh_cull_pipeline".into()),
             layout: vec![first_bvh_cull_bind_group_layout.clone()],
             // [read_from_front, rightmost_slot, level, dispatch_width, lod_error_pixels]
-            immediate_size: 20,
+            immediate_size: 28,
             shader: cull_bvh.clone(),
             shader_defs: vec![
                 "MESHLET_BVH_CULLING_PASS".into(),
@@ -236,7 +236,7 @@ pub fn init_meshlet_pipelines(
             label: Some("meshlet_second_bvh_cull_pipeline".into()),
             layout: vec![second_bvh_cull_bind_group_layout.clone()],
             // [read_from_front, rightmost_slot, level, dispatch_width, lod_error_pixels]
-            immediate_size: 20,
+            immediate_size: 28,
             shader: cull_bvh,
             shader_defs: vec![
                 "MESHLET_BVH_CULLING_PASS".into(),
