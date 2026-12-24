@@ -61,7 +61,8 @@ use bevy_color::{Color, LinearRgba};
 
 pub use atmosphere::*;
 use bevy_light::{
-    AmbientLight, DirectionalLight, PointLight, RectLight, ShadowFilteringMethod, SpotLight,
+    AmbientLight, DirectionalLight, PointLight, PointShadowRedraws, PointShadowSlots, RectLight,
+    ShadowFilteringMethod, SpotLight,
 };
 use bevy_shader::{load_shader_library, ShaderRef};
 pub use cluster::*;
@@ -364,6 +365,9 @@ impl Plugin for PbrPlugin {
             }
         }
 
+        app.init_resource::<PointShadowRedraws>();
+        let redraws = app.world().resource::<PointShadowRedraws>().clone();
+
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
@@ -391,6 +395,7 @@ impl Plugin for PbrPlugin {
                     extract_ambient_light,
                     extract_shadow_filtering_method,
                     extract_shadow_lod_origin,
+                    extract_kept_point_shadows,
                     late_sweep_material_instances,
                 ),
             )
@@ -400,6 +405,7 @@ impl Plugin for PbrPlugin {
                     prepare_lights
                         .in_set(RenderSystems::CreateViews)
                         .after(sort_cameras),
+                    check_kept_shadow_faces.in_set(RenderSystems::Cleanup),
                     prepare_clusters_for_cpu_clustering
                         .in_set(RenderSystems::PrepareResources)
                         .run_if(
@@ -410,6 +416,9 @@ impl Plugin for PbrPlugin {
                 ),
             )
             .init_gpu_resource::<LightMeta>()
+            .insert_resource(redraws)
+            .init_resource::<KeptShadowLayers>()
+            .init_resource::<PointShadowSlots>()
             .init_resource::<RenderShadowLodOrigin>();
 
         render_app
