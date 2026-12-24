@@ -221,6 +221,10 @@ pub struct GltfLoaderSettings {
     /// Mesh attribute compression arguments for the loaded meshes.
     /// If `None`, uses the global default set by [`GltfPlugin::mesh_compression`](crate::GltfPlugin::mesh_compression).
     pub mesh_compression: Option<MeshCompressionArgs>,
+    /// If true (the default), tangents are computed with the mikktspace algorithm for meshes that need
+    /// them and have none. Switch off when nothing reads them, as for meshes turned into meshlet meshes:
+    /// on a mesh with millions of triangles the computation takes seconds.
+    pub generate_tangents: bool,
 }
 
 impl Default for GltfLoaderSettings {
@@ -238,6 +242,7 @@ impl Default for GltfLoaderSettings {
             convert_coordinates: None,
             skinned_mesh_bounds_policy: None,
             mesh_compression: None,
+            generate_tangents: true,
         }
     }
 }
@@ -844,7 +849,8 @@ impl GltfLoader {
                     }
                 }
 
-                if !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT)
+                if settings.generate_tangents
+                    && !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT)
                     && mesh.contains_attribute(Mesh::ATTRIBUTE_NORMAL)
                     && needs_tangents(&primitive.material())
                 {

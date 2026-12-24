@@ -450,7 +450,7 @@ fn get_meshlet_vertex_normal(meshlet: ptr<function, Meshlet>, vertex_id: u32) ->
 }
 
 /// `width` bits, at most 31, from the bit `bit` after the word `word` of the pool on.
-@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER || MESHLET_MESH_MATERIAL_PASS)
+@if((MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER) || MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_pool_bits(word: u32, bit: u32, width: u32) -> u32 {
     let lower_word_index = word + bit / 32u;
     let lower_word_bit_offset = bit & 31u;
@@ -462,7 +462,7 @@ fn get_meshlet_pool_bits(word: u32, bit: u32, width: u32) -> u32 {
 }
 
 /// A UV is a point of the mesh's grid of `2^-exponent`: the meshlet's smallest one plus an offset.
-@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER || MESHLET_MESH_MATERIAL_PASS)
+@if((MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER) || MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_vertex_uv(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec2<f32> {
     let bits_u = extractBits((*meshlet).counts_and_uv, 16u, 5u);
     let bits_v = extractBits((*meshlet).counts_and_uv, 21u, 5u);

@@ -38,6 +38,7 @@ pub(crate) use self::{
     material_pipeline_prepare::{
         prepare_material_meshlet_meshes_main_opaque_pass, prepare_material_meshlet_meshes_prepass,
     },
+    visibility_buffer_raster_node::shadow_views_ready,
 };
 
 pub use self::assembly::{
@@ -117,7 +118,7 @@ use bevy_ecs::{
     entity::Entity,
     query::{Has, With, Without},
     reflect::ReflectComponent,
-    schedule::{common_conditions::resource_exists, IntoScheduleConfigs},
+    schedule::{common_conditions::resource_exists, IntoScheduleConfigs, SystemCondition as _},
     system::{Commands, Query, Res},
     template::FromTemplate,
 };
@@ -248,7 +249,12 @@ impl Plugin for MeshletPlugin {
                     .run_if(
                         bevy_ecs::schedule::common_conditions::any_with_component::<
                             bevy_light::StaggeredCascades,
-                        >,
+                        >
+                            .or_else(
+                                bevy_ecs::schedule::common_conditions::any_with_component::<
+                                    bevy_light::KeptShadowMap,
+                                >,
+                            ),
                     )
                     .after(bevy_light::SimulationLightSystems::CollectShadowCasterChanges)
                     .before(bevy_light::SimulationLightSystems::UpdateDirectionalLightCascades)
@@ -374,6 +380,9 @@ impl Plugin for MeshletPlugin {
                         .in_set(RenderSystems::PrepareResources)
                         .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
+                    crate::redraw_for_late_meshlets
+                        .in_set(RenderSystems::QueueMeshes)
+                        .after(queue_material_meshlet_meshes),
                     track_meshlet_instance_materials
                         .in_set(RenderSystems::QueueMeshes)
                         .before(raster_bins::prepare_meshlet_raster_bins),

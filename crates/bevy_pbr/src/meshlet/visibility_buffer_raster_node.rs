@@ -1,14 +1,16 @@
 use super::{
+    instance_manager::InstanceManager,
     pipelines::MeshletPipelines,
     raster_bins::MeshletRasterBins,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
     MeshletLodError,
 };
-use crate::{CachedShadowView, LightEntity, ShadowView, ViewLightEntities};
+use crate::{CachedShadowView, KeptShadowView, LightEntity, ShadowView, ViewLightEntities};
 use bevy_camera::{MainPassResolutionOverride, Viewport};
 use bevy_color::LinearRgba;
 use bevy_core_pipeline::prepass::PreviousViewUniformOffset;
-use bevy_ecs::prelude::*;
+use bevy_diagnostic::FrameCount;
+use bevy_ecs::{entity::EntityHashSet, prelude::*};
 use bevy_math::UVec2;
 use bevy_render::{
     camera::ExtractedCamera,
@@ -44,9 +46,14 @@ pub fn meshlet_visibility_buffer_raster(
             &PreviousViewUniformOffset,
             &MeshletViewBindGroups,
             &MeshletViewResources,
+            Has<KeptShadowView>,
         ),
         Without<CachedShadowView>,
     >,
+    frame: Res<FrameCount>,
+    // The kept point shadow faces rasterized this frame: they are shared by all cameras, and one
+    // draw is enough.
+    mut drawn_kept_views: Local<(u32, EntityHashSet)>,
     resource_manager: Res<ResourceManager>,
     lod_error: Res<MeshletLodError>,
     timers: Option<Res<crate::virtual_shadows::VirtualShadowTimerState>>,
@@ -200,8 +207,18 @@ pub fn meshlet_visibility_buffer_raster(
         previous_view_offset,
         meshlet_view_bind_groups,
         meshlet_view_resources,
+        kept,
     ) in view_light_query.iter()
     {
+        if kept {
+            if drawn_kept_views.0 != frame.0 {
+                drawn_kept_views.0 = frame.0;
+                drawn_kept_views.1.clear();
+            }
+            if !drawn_kept_views.1.insert(shadow_view_entity) {
+                continue;
+            }
+        }
         // Directional light cascades belong to one camera: rasterize only this camera's own.
         // TODO: Point and spot light shadow views are shared, and still rasterized once per camera.
         if let LightEntity::Directional { .. } = light_type
@@ -300,6 +317,22 @@ pub fn meshlet_visibility_buffer_raster(
         ctx.command_encoder().pop_debug_group();
         time_span_shadow.end(ctx.command_encoder());
     }
+}
+
+/// Whether the meshlets of this frame can draw into point and spot light shadow views.
+pub(crate) fn shadow_views_ready(world: &World) -> bool {
+    if world
+        .get_resource::<InstanceManager>()
+        .is_none_or(|instances| instances.scene_instance_count == 0)
+    {
+        return true;
+    }
+    MeshletPipelines::get(world).is_some()
+        && MeshletPipelines::no_occlusion_cull(world).is_some()
+        && world
+            .get_resource::<MeshletRasterBins>()
+            .zip(world.get_resource::<PipelineCache>())
+            .is_some_and(|(bins, cache)| bins.shadow_pipelines_ready(cache))
 }
 
 /// The pipelines of one view's cull and raster chain (camera or shadow view).
