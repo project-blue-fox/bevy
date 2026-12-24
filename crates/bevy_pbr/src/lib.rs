@@ -39,6 +39,7 @@ pub use contact_shadows::{
 pub mod decal;
 pub mod deferred;
 pub mod diagnostic;
+mod diffuse_indirect;
 mod extended_material;
 mod fog;
 mod light_probe;
@@ -67,6 +68,7 @@ use bevy_light::{
 use bevy_shader::{load_shader_library, ShaderRef};
 pub use cluster::*;
 pub use decal::clustered::ClusteredDecalPlugin;
+pub use diffuse_indirect::*;
 pub use extended_material::*;
 pub use fog::*;
 pub use light_probe::*;
@@ -204,6 +206,7 @@ impl Plugin for PbrPlugin {
         load_shader_library!(app, "render/pbr_functions.wesl");
         load_shader_library!(app, "render/rgb9e5.wesl");
         load_shader_library!(app, "render/pbr_ambient.wesl");
+        load_shader_library!(app, "render/diffuse_indirect.wesl");
         load_shader_library!(app, "render/pbr_fragment.wesl");
         load_shader_library!(app, "render/pbr.wesl");
         load_shader_library!(app, "render/pbr_prepass_functions.wesl");

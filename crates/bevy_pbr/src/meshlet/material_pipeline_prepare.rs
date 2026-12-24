@@ -61,6 +61,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 Has<DistanceFog>,
                 Has<virtual_shadows::ViewVirtualShadowMap>,
                 Has<virtual_shadows::ViewVirtualShadowMask>,
+                Has<ViewDiffuseIndirect>,
             ),
             (
                 Has<NormalPrepass>,
@@ -85,7 +86,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         tonemapping,
         dither,
         shadow_filter_method,
-        (ssao, distance_fog, virtual_shadow_map, virtual_shadow_mask),
+        (ssao, distance_fog, virtual_shadow_map, virtual_shadow_mask, diffuse_indirect),
         (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
         temporal_jitter,
         projection,
@@ -163,6 +164,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         }
         if virtual_shadow_mask {
             view_key |= MeshPipelineKey::VIRTUAL_SHADOW_MASK;
+        }
+        if diffuse_indirect {
+            view_key |= MeshPipelineKey::DIFFUSE_INDIRECT;
         }
 
         view_key |= MeshPipelineKey::from_primitive_topology_and_strip_index(

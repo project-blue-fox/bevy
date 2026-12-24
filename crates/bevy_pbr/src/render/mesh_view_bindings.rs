@@ -54,11 +54,11 @@ use crate::{
     },
     prepass,
     resources::{AtmosphereBuffer, AtmosphereSampler, AtmosphereTextures, GpuAtmosphere},
-    Bluenoise, ExtractedAtmosphere, FogMeta, GlobalClusterableObjectMeta, GpuClusteredLights,
-    GpuFog, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform, MeshPipeline,
-    MeshPipelineKey, RenderViewLightProbes, ScreenSpaceAmbientOcclusionResources,
+    Bluenoise, DiffuseIndirectFallback, ExtractedAtmosphere, FogMeta, GlobalClusterableObjectMeta,
+    GpuClusteredLights, GpuFog, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform,
+    MeshPipeline, MeshPipelineKey, RenderViewLightProbes, ScreenSpaceAmbientOcclusionResources,
     ScreenSpaceReflectionsBuffer, ScreenSpaceReflectionsUniform, ShadowSamplers,
-    ViewClusterBindings, ViewShadowBindings, ViewTransmissionTexture,
+    ViewClusterBindings, ViewDiffuseIndirect, ViewShadowBindings, ViewTransmissionTexture,
     CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT,
 };
 
@@ -102,6 +102,7 @@ bitflags::bitflags! {
         const VIEW_TRANSMISSION_TEXTURE        = 1 << 16;
         const VIRTUAL_SHADOW_MAP               = 1 << 17;
         const VIRTUAL_SHADOW_MASK              = 1 << 18;
+        const DIFFUSE_INDIRECT                 = 1 << 19;
     }
 }
 
@@ -184,6 +185,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::VIRTUAL_SHADOW_MASK) {
             result |= MeshPipelineViewLayoutKey::VIRTUAL_SHADOW_MASK;
+        }
+        if value.contains(MeshPipelineKey::DIFFUSE_INDIRECT) {
+            result |= MeshPipelineViewLayoutKey::DIFFUSE_INDIRECT;
         }
         if value.contains(MeshPipelineKey::DISTANCE_FOG) {
             result |= MeshPipelineViewLayoutKey::DISTANCE_FOG;
@@ -398,6 +402,12 @@ fn layout_entries(
         entries = entries.extend_with_indices((
             // The virtual shadow map's screen-space mask (`virtual_shadows::projection`)
             (42, texture_2d(TextureSampleType::Float { filterable: false })),
+        ));
+    }
+    if layout_key.contains(MeshPipelineViewLayoutKey::DIFFUSE_INDIRECT) {
+        entries = entries.extend_with_indices((
+            // The view's texture of diffuse indirect light, RGB9E5 in `r32uint`
+            (43, texture_2d(TextureSampleType::Uint)),
         ));
     }
     if layout_key.contains(MeshPipelineViewLayoutKey::SCREEN_SPACE_AMBIENT_OCCLUSION) {
@@ -699,12 +709,14 @@ pub fn prepare_mesh_view_bind_groups(
         (
             Option<&crate::virtual_shadows::ViewVirtualShadowMapBindings>,
             Option<&crate::virtual_shadows::ViewVirtualShadowMaskTexture>,
+            Option<&ViewDiffuseIndirect>,
         ),
     )>,
-    (images, fallback_image, fallback_image_zero): (
+    (images, fallback_image, fallback_image_zero, fallback_diffuse_indirect): (
         Res<RenderAssets<GpuImage>>,
         Res<FallbackImage>,
         Res<FallbackImageZero>,
+        Res<DiffuseIndirectFallback>,
     ),
     globals_buffer: Res<GlobalsBuffer>,
     tonemapping_luts: Res<TonemappingLuts>,
@@ -770,7 +782,7 @@ pub fn prepare_mesh_view_bind_groups(
                 view_oit_settings_offset,
                 has_transmission,
             ),
-            (virtual_shadow_map, virtual_shadow_mask),
+            (virtual_shadow_map, virtual_shadow_mask, diffuse_indirect),
         ) in &views
         {
             let mut entries = DynamicBindGroupEntries::new();
@@ -854,6 +866,15 @@ pub fn prepare_mesh_view_bind_groups(
                     layout_key |= MeshPipelineViewLayoutKey::VIRTUAL_SHADOW_MASK;
                     entries = entries.extend_with_indices(((42, &mask.0.default_view),));
                 }
+            }
+
+            if let Some(diffuse_indirect) = diffuse_indirect {
+                layout_key |= MeshPipelineViewLayoutKey::DIFFUSE_INDIRECT;
+                let texture = diffuse_indirect
+                    .texture
+                    .as_ref()
+                    .unwrap_or(&fallback_diffuse_indirect.0);
+                entries = entries.extend_with_indices(((43, texture),));
             }
 
             if let Some(view_oit_settings_offset) = view_oit_settings_offset {
@@ -1094,6 +1115,63 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|_| -> BindGroupEntry<'static> { unreachable!() })
                     .collect();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The layout entries of a desktop device, without its binding arrays.
+    fn entries(key: MeshPipelineKey) -> [Vec<BindGroupLayoutEntry>; 2] {
+        let storage = BufferBindingType::Storage { read_only: true };
+        let cube = || texture_cube(TextureSampleType::Float { filterable: true });
+        let volume = || texture_3d(TextureSampleType::Float { filterable: true });
+        let filtering = || sampler(SamplerBindingType::Filtering);
+        let params = MeshPipelineViewLayoutParams {
+            clustered_forward_buffer_binding_type: storage,
+            visibility_ranges_buffer_binding_type: storage,
+            environment_map_entries: [cube(), cube(), filtering()],
+            irradiance_volume_entries: [volume(), filtering()],
+            clustered_decal_entries: None,
+            is_oit_supported: true,
+        };
+        layout_entries(key.into(), &params)
+    }
+
+    #[test]
+    fn a_texture_of_diffuse_indirect_light_adds_one_binding_and_changes_no_other() {
+        let views = [
+            MeshPipelineKey::NONE,
+            MeshPipelineKey::DEPTH_PREPASS
+                | MeshPipelineKey::NORMAL_PREPASS
+                | MeshPipelineKey::ENVIRONMENT_MAP,
+            // Every feature a view can have.
+            MeshPipelineKey::from_bits_retain((MeshPipelineKey::LAST_FLAG.bits() << 1) - 1)
+                - MeshPipelineKey::DIFFUSE_INDIRECT,
+        ];
+        for view in views {
+            let [without, without_arrays] = entries(view);
+            assert!(without.iter().all(|entry| entry.binding != 43));
+
+            let [mut with, with_arrays] = entries(view | MeshPipelineKey::DIFFUSE_INDIRECT);
+            assert_eq!(without_arrays, with_arrays);
+            let at = with
+                .iter()
+                .position(|entry| entry.binding == 43)
+                .expect("the texture's binding");
+            let entry = with.remove(at);
+            assert_eq!(without, with);
+            assert_eq!(entry.visibility, ShaderStages::FRAGMENT);
+            assert_eq!(
+                entry.ty,
+                BindingType::Texture {
+                    sample_type: TextureSampleType::Uint,
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            );
         }
     }
 }
