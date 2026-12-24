@@ -2,7 +2,7 @@ use alloc::{sync::Arc, vec::Vec};
 use bevy_asset::{
     io::{Reader, Writer},
     saver::{AssetSaver, SavedAsset},
-    Asset, AssetLoader, AssetPath, AsyncWriteExt, LoadContext,
+    Asset, AssetLoader, AssetPath, AsyncReadExt, AsyncWriteExt, LoadContext,
 };
 use bevy_math::{Vec2, Vec3};
 use bevy_reflect::TypePath;
@@ -209,6 +209,31 @@ impl MeshletMesh {
     }
 }
 
+impl MeshletMesh {
+    /// The mesh of a file of format [`MESHLET_MESH_ASSET_VERSION`] without its pages, which stay in the
+    /// file: `start` is the file up to [`meshlet_mesh_pages_offset`]. For geometry streaming, where pages
+    /// are read one by one under [`MeshletPagePolicy::Manual`](super::MeshletPagePolicy::Manual); what
+    /// needs the whole payload ([`Self::coarse_mesh`], [`Self::to_file_bytes`]) does not work on it.
+    pub fn from_file_start(start: &[u8]) -> Result<Self, MeshletMeshSaveOrLoadError> {
+        match meshlet_mesh_file_version(start) {
+            Some(MESHLET_MESH_ASSET_VERSION) => {
+                let paged = PagedMeshletMesh::read_without_pages(&start[16..])?;
+                paged.validate()?;
+                Ok(Self {
+                    paged: Arc::new(paged),
+                })
+            }
+            Some(found) => Err(MeshletMeshSaveOrLoadError::WrongVersion { found }),
+            None => Err(MeshletMeshSaveOrLoadError::WrongFileType),
+        }
+    }
+
+    /// Whether the mesh holds its pages. Without them only its root block is in memory.
+    pub fn has_pages(&self) -> bool {
+        !self.paged.without_pages
+    }
+}
+
 /// The byte of a file of format [`MESHLET_MESH_ASSET_VERSION`] at which its pages begin, read from the
 /// first bytes of the file (64 are enough). `None` for any other file and for fewer bytes. A page lies
 /// `4 * first_word` bytes after it, see [`super::page_state::MeshletPagedMesh::first_word`].
@@ -258,9 +283,10 @@ impl AssetSaver for MeshletMeshSaver {
         asset: SavedAsset<'_, '_, MeshletMesh>,
         _settings: &(),
         _asset_path: AssetPath<'_>,
-    ) -> Result<(), MeshletMeshSaveOrLoadError> {
+    ) -> Result<bool, MeshletMeshSaveOrLoadError> {
         writer.write_all(&asset.to_file_bytes()?).await?;
-        Ok(())
+        // What is saved is read whole.
+        Ok(false)
     }
 }
 
@@ -270,16 +296,37 @@ pub struct MeshletMeshLoader;
 
 impl AssetLoader for MeshletMeshLoader {
     type Asset = MeshletMesh;
-    type Settings = ();
+    /// `true` leaves the pages in the file ([`MeshletMesh::from_file_start`]). A file of the format
+    /// before pages is read whole either way.
+    type Settings = bool;
     type Error = MeshletMeshSaveOrLoadError;
 
     async fn load(
         &self,
         reader: &mut dyn Reader,
-        _settings: &(),
+        without_pages: &bool,
         _load_context: &mut LoadContext<'_>,
     ) -> Result<MeshletMesh, MeshletMeshSaveOrLoadError> {
         let mut bytes = Vec::new();
+        if *without_pages {
+            // Enough for the header of a file of format 4.
+            bytes.resize(64, 0);
+            reader.read_exact(&mut bytes).await?;
+            if let Some(length) = meshlet_mesh_pages_offset(&bytes) {
+                // Read in pieces: a damaged header must not ask for memory the file does not have.
+                let mut piece = [0; 64 << 10];
+                while (bytes.len() as u64) < length {
+                    let wanted = (length - bytes.len() as u64).min(piece.len() as u64) as usize;
+                    let read = reader.read(&mut piece[..wanted]).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&piece[..read]);
+                }
+                bytes.truncate(length as usize);
+                return MeshletMesh::from_file_start(&bytes);
+            }
+        }
         reader.read_to_end(&mut bytes).await?;
         MeshletMesh::from_file_bytes(&bytes)
     }
@@ -295,6 +342,8 @@ pub enum MeshletMeshSaveOrLoadError {
     WrongFileType,
     #[error("expected asset version {MESHLET_MESH_ASSET_VERSION} or {MESHLET_MESH_FLAT_VERSION} but found version {found}")]
     WrongVersion { found: u64 },
+    #[error("the pages of the mesh were left in its file")]
+    PagesLeftOut,
     #[error("the MeshletMesh file is damaged: {0}")]
     Damaged(&'static str),
     #[error("failed to compress or decompress asset data")]

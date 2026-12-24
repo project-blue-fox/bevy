@@ -354,7 +354,8 @@ impl MeshletMeshManager {
                         bvh_node: ranges.bvh_nodes.start as u32,
                         meshlet: ranges.meshlets.start as u32,
                     };
-                    let Some(upload) = pages.add(asset_id, &mesh.paged, bases, render_device) else {
+                    let Some(upload) = pages.add(asset_id, &mesh.paged, bases, render_device)
+                    else {
                         self.planners.free(ranges);
                         if self.refused.insert(asset_id) {
                             error!(
@@ -403,7 +404,11 @@ impl MeshletMeshManager {
     /// `None` while the shared buffers have no room for it.
     pub fn get(&self, asset_id: AssetId<MeshletMesh>) -> Option<(u32, MeshletAabb, u32)> {
         let mesh = self.meshlet_mesh_slices.get(&asset_id)?;
-        Some((mesh.ranges.bvh_nodes.start as u32, mesh.aabb, mesh.bvh_depth))
+        Some((
+            mesh.ranges.bvh_nodes.start as u32,
+            mesh.aabb,
+            mesh.bvh_depth,
+        ))
     }
 
     /// Grows the buffers to the planned sizes, in elements: all of those that have to, or none.
@@ -419,7 +424,10 @@ impl MeshletMeshManager {
         } = *capacities;
         let buffers: [(&mut dyn GrowableBuffer, u64); 3] = [
             (&mut self.bvh_nodes, bvh_nodes * size_of::<BvhNode>() as u64),
-            (&mut self.meshlets, meshlets * size_of::<PagedCluster>() as u64),
+            (
+                &mut self.meshlets,
+                meshlets * size_of::<PagedCluster>() as u64,
+            ),
             (
                 &mut self.meshlet_cull_data,
                 meshlets * size_of::<MeshletCullData>() as u64,
@@ -684,7 +692,39 @@ mod tests {
             let mesh = f.pages.meshes().next().unwrap();
             assert_eq!(mesh.asset(), large);
             assert!(mesh.memory(0).is_none(), "loaded whole, its bytes are gone");
-            assert!(!f.pages.has_patches(), "its tables were written as they are");
+            assert!(
+                !f.pages.has_patches(),
+                "its tables were written as they are"
+            );
+        }
+
+        #[test]
+        fn a_mesh_without_its_pages_takes_them_from_who_reads_the_file() {
+            let file = LARGE.to_file_bytes().unwrap();
+            let offset = crate::meshlet::meshlet_mesh_pages_offset(&file).unwrap() as usize;
+            let mesh = MeshletMesh::from_file_start(&file[..offset]).unwrap();
+            let mut f = fixture(256, 64 << 20);
+            f.pages.set_policy(MeshletPagePolicy::Manual);
+            let id = f.add(&mesh);
+            f.upload(&[id]);
+            let paged = f.pages.meshes().next().unwrap();
+            assert!(paged.memory(0).is_none());
+            let page = MeshletPageId {
+                mesh: paged.id(),
+                page: 0,
+            };
+            let start = offset + 4 * paged.first_word(0) as usize;
+            let words: Vec<u32> =
+                bytemuck::pod_collect_to_vec(&file[start..start + 4 * paged.words(0) as usize]);
+            assert_eq!(
+                f.pages.load_from_memory(page),
+                Err(MeshletPageError::NotInMemory)
+            );
+            // Its tables are on the GPU: a change waits for the patch pass, which this has not.
+            assert_eq!(
+                f.pages.load(page, words.into()),
+                Err(MeshletPageError::NotReady)
+            );
         }
 
         #[test]
@@ -855,10 +895,7 @@ mod tests {
                 pages.load(child_id, words[child as usize].clone()),
                 Err(MeshletPageError::AlreadyResident)
             );
-            assert_eq!(
-                pages.evict(parent_id),
-                Err(MeshletPageError::ChildResident)
-            );
+            assert_eq!(pages.evict(parent_id), Err(MeshletPageError::ChildResident));
             for page in (0..=child).rev() {
                 let id = MeshletPageId {
                     mesh: child_id.mesh,
@@ -923,7 +960,10 @@ mod tests {
             f.manager.remove(&small, &mut f.pages);
             assert_eq!(f.stats().refused_meshes, 0, "to be asked again");
             f.upload(&[large]);
-            assert!(f.manager.get(large).is_none(), "the device still has no room");
+            assert!(
+                f.manager.get(large).is_none(),
+                "the device still has no room"
+            );
             assert_eq!(f.stats().refused_meshes, 1);
         }
 

@@ -21,8 +21,7 @@ use tracing::{error, warn};
 use super::{
     asset::{BvhNode, MeshletCullData},
     page_pool::{
-        pool_sizes, PagePatches, PagePool, Patch, Table, TableBases, MAX_POOL_BYTES,
-        MIN_POOL_BYTES,
+        pool_sizes, PagePatches, PagePool, Patch, Table, TableBases, MAX_POOL_BYTES, MIN_POOL_BYTES,
     },
     pages::{PagedCluster, PagedMeshletMesh, NONE},
     MeshletMesh,
@@ -73,6 +72,8 @@ pub enum MeshletPageError {
     PoolFull,
     #[error("the pass that patches the tables is not compiled yet")]
     NotReady,
+    #[error("the pages of the mesh were left in its file")]
+    NotInMemory,
 }
 
 /// The size of the page pool in bytes, in the main world. Read once, when the pool is made, which is
@@ -175,7 +176,10 @@ struct Uploaded {
 
 enum Pool {
     NotYet,
-    Ready { buffer: Buffer, plan: PagePool },
+    Ready {
+        buffer: Buffer,
+        plan: PagePool,
+    },
     /// The device gave no pool: no meshlet mesh is drawn.
     Off,
 }
@@ -316,6 +320,24 @@ impl MeshletPages {
         self.land(page, PageWords::Given(words))
     }
 
+    /// Loads a page of a mesh that holds its pages, from where they are: no copy of them is made.
+    pub fn load_from_memory(&mut self, page: MeshletPageId) -> Result<(), MeshletPageError> {
+        let (mesh, state) = self.page(page)?;
+        if state.slot.is_some() {
+            return Err(MeshletPageError::AlreadyResident);
+        }
+        if let Some(parent) = missing_parent(mesh, page.page) {
+            return Err(MeshletPageError::ParentMissing(parent));
+        }
+        let Some(memory) = mesh.memory.clone().filter(|memory| !memory.without_pages) else {
+            return Err(MeshletPageError::NotInMemory);
+        };
+        if mesh.on_gpu && !self.patch_ready {
+            return Err(MeshletPageError::NotReady);
+        }
+        self.land(page, PageWords::Page(memory, page.page))
+    }
+
     /// Evicts a page. The pages that need it have to leave first.
     pub fn evict(&mut self, page: MeshletPageId) -> Result<(), MeshletPageError> {
         let (mesh, state) = self.page(page)?;
@@ -365,7 +387,10 @@ impl MeshletPages {
             mesh.pages[parent as usize].children += 1;
         }
         if mesh.on_gpu {
-            queue_patches(&mut self.patches, mesh.patches.land(id.page, slot, mesh.bases));
+            queue_patches(
+                &mut self.patches,
+                mesh.patches.land(id.page, slot, mesh.bases),
+            );
         }
         self.resident_pages += 1;
         self.waiting
@@ -459,14 +484,20 @@ impl MeshletPages {
             })
             .collect();
         pages.reverse();
-        self.waiting.extend(
-            pages
-                .iter()
-                .enumerate()
-                .map(|(page, state)| (state.order, id, page as u32)),
-        );
+        // Pages left in the file never load on their own.
+        if !mesh.without_pages {
+            self.waiting.extend(
+                pages
+                    .iter()
+                    .enumerate()
+                    .map(|(page, state)| (state.order, id, page as u32)),
+            );
+        } else if self.policy == MeshletPagePolicy::Everything && !pages.is_empty() {
+            warn!("A meshlet mesh without its pages is drawn coarse: only the manual page policy loads them.");
+        }
         if !root.is_empty() {
-            self.writes.push((root.start, PageWords::Root(mesh.clone())));
+            self.writes
+                .push((root.start, PageWords::Root(mesh.clone())));
         }
         self.nodes.insert(bases.bvh_node, id);
         self.meshes.insert(
@@ -500,7 +531,8 @@ impl MeshletPages {
         while let Some(key) = next {
             let (_, id, page) = key;
             let mesh = &self.meshes[&id];
-            let possible = (!mesh.on_gpu || self.patch_ready) && missing_parent(mesh, page).is_none();
+            let possible =
+                (!mesh.on_gpu || self.patch_ready) && missing_parent(mesh, page).is_none();
             if possible && let Some(memory) = mesh.memory.clone() {
                 let words = PageWords::Page(memory, page);
                 if self.land(MeshletPageId { mesh: id, page }, words).is_err() {
@@ -572,7 +604,11 @@ impl MeshletPages {
         }
         for (page, state) in mesh.pages.iter().enumerate() {
             if let Some(slot) = state.slot {
-                apply(&mut tables, bases, &mesh.patches.land(page as u32, slot, bases));
+                apply(
+                    &mut tables,
+                    bases,
+                    &mesh.patches.land(page as u32, slot, bases),
+                );
             }
         }
         mesh.on_gpu = true;
@@ -712,6 +748,7 @@ impl<'a> MeshletPagedMesh<'a> {
         self.mesh
             .memory
             .as_deref()
+            .filter(|memory| !memory.without_pages)
             .map(|memory| page_words(memory, page))
     }
 }
