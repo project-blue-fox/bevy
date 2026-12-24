@@ -336,6 +336,8 @@ pub fn build_raytracing_tlas(
     pipeline: Res<TlasInstanceSetupPipeline>,
     mut render_context: RenderContext,
 ) {
+    let _diag = crate::scene::diag::span("build_raytracing_tlas");
+    crate::scene::diag::frame(bindings.instances.slots.high_water_mark() as usize, bindings.instances.live_count as usize);
     let bindings = &mut *bindings;
     let current_index = bindings.tlas.current_index;
 
@@ -348,6 +350,7 @@ pub fn build_raytracing_tlas(
     };
 
     if built {
+        crate::scene::diag::count("builds", 1);
         bindings.tlas.built[current_index] = true;
         // This structure no longer points at whatever was retired before it, which is what lets the
         // oldest retirements go

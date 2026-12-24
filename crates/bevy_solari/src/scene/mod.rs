@@ -1,5 +1,6 @@
 mod binder;
 mod blas;
+pub mod diag;
 mod extract;
 mod types;
 
