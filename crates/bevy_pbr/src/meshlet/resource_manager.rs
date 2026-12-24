@@ -858,6 +858,16 @@ pub(super) fn follow_instance_visibility_words(
     }
 }
 
+/// Drops what two per-view maps hold for views that are not `live` any more.
+fn forget_despawned_views<P, V>(
+    pyramids: &mut EntityHashMap<P>,
+    visibility: &mut EntityHashMap<V>,
+    live: impl Fn(Entity) -> bool,
+) {
+    pyramids.retain(|&view, _| live(view));
+    visibility.retain(|&view, _| live(view));
+}
+
 // TODO: Cache things per-view and skip running this system / optimize this system
 pub fn prepare_meshlet_per_frame_resources(
     mut resource_manager: ResMut<ResourceManager>,
@@ -941,6 +951,13 @@ pub fn prepare_meshlet_per_frame_resources(
         .flat_map(|lights| lights.lights.iter().copied())
         .collect();
 
+    // A despawned view's pyramid and visibility bits would stay for good.
+    forget_despawned_views(
+        &mut resource_manager.previous_depth_pyramids,
+        &mut instance_manager.view_instance_visibility,
+        |view| views.contains(view),
+    );
+
     for (
         view_entity,
         view,
@@ -960,6 +977,13 @@ pub fn prepare_meshlet_per_frame_resources(
         // A cascade whose map is kept from an earlier frame is not rasterized: drop last frame's
         // per-frame resources, and keep its previous depth pyramid for when it is drawn again.
         if cached {
+            // The face of a kept point light map holds nothing until it is drawn again: its pyramid
+            // would cost more than the face itself.
+            if !matches!(light_entity, Some(LightEntity::Directional { .. })) {
+                resource_manager
+                    .previous_depth_pyramids
+                    .remove(&view_entity);
+            }
             commands
                 .entity(view_entity)
                 .remove::<(MeshletViewResources, MeshletViewBindGroups)>();
@@ -1946,5 +1970,25 @@ mod tests {
             instance_visibility_words(&all, &RenderLayers::default(), InstanceView::Shadow),
             vec![1 << 2, 1 << 1]
         );
+    }
+
+    #[test]
+    fn despawned_shadow_views_leave_nothing_behind() {
+        let mut world = bevy_ecs::world::World::new();
+        let views: Vec<Entity> = (0..6).map(|_| world.spawn_empty().id()).collect();
+        let mut pyramids: EntityHashMap<()> = views.iter().map(|&v| (v, ())).collect();
+        let mut visibility = pyramids.clone();
+        for &view in &views {
+            world.despawn(view);
+        }
+        // A view spawned afterwards may take a despawned one's index; it is another entity.
+        let new = world.spawn_empty().id();
+        pyramids.insert(new, ());
+        visibility.insert(new, ());
+        forget_despawned_views(&mut pyramids, &mut visibility, |view| {
+            world.get_entity(view).is_ok()
+        });
+        assert_eq!(pyramids.keys().collect::<Vec<_>>(), [&new]);
+        assert_eq!(visibility.keys().collect::<Vec<_>>(), [&new]);
     }
 }

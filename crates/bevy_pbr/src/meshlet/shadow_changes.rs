@@ -16,7 +16,8 @@ use bevy_ecs::{
     prelude::*,
 };
 use bevy_light::{
-    KeptShadowMap, NotShadowCaster, ShadowCasterChanges, StaggeredCascades, WorldBox,
+    DynamicShadowCaster, KeptShadowMap, NotShadowCaster, ShadowCasterChanges, StaggeredCascades,
+    WorldBox,
 };
 use bevy_math::Vec3A;
 use bevy_platform::sync::Mutex;
@@ -50,8 +51,8 @@ pub(crate) fn collect_reported_shadow_boxes(
 /// What [`collect_meshlet_shadow_caster_changes`] remembers between frames.
 #[derive(Default)]
 pub struct MeshletCasterRecord {
-    /// The box of each meshlet entity while it casts.
-    casting: EntityHashMap<WorldBox>,
+    /// The box of each meshlet entity while it casts, and whether it is a dynamic caster.
+    casting: EntityHashMap<(WorldBox, bool)>,
     /// Entities whose mesh was not loaded yet; looked at again every frame.
     pending: EntityHashSet,
 }
@@ -81,6 +82,7 @@ pub fn collect_meshlet_shadow_caster_changes(
             &GlobalTransform,
             Option<&InheritedVisibility>,
             Has<NotShadowCaster>,
+            Has<DynamicShadowCaster>,
         ),
         Without<MeshletInstanceTemplate>,
     >,
@@ -94,7 +96,7 @@ pub fn collect_meshlet_shadow_caster_changes(
     todo.extend(pending.drain());
     for entity in todo {
         let now = match entities.get(entity) {
-            Ok((mesh, transform, visibility, not_caster)) => {
+            Ok((mesh, transform, visibility, not_caster, dynamic)) => {
                 if not_caster || visibility.is_some_and(|v| !v.get()) {
                     None
                 } else if let Some(aabb) = uploaded.get(mesh.0.id(), &meshes) {
@@ -102,7 +104,7 @@ pub fn collect_meshlet_shadow_caster_changes(
                         center: Vec3A::from(aabb.center),
                         half_extents: Vec3A::from(aabb.half_extent),
                     };
-                    Some(WorldBox::from_aabb(&aabb, transform))
+                    Some((WorldBox::from_aabb(&aabb, transform), dynamic))
                 } else {
                     pending.insert(entity);
                     None
@@ -114,9 +116,14 @@ pub fn collect_meshlet_shadow_caster_changes(
             Some(b) => casting.insert(entity, b),
             None => casting.remove(&entity),
         };
-        if before != now {
-            changes.boxes.extend(before);
-            changes.boxes.extend(now);
+        if before.map(|b| b.0) != now.map(|b| b.0) {
+            for (world_box, dynamic) in before.into_iter().chain(now) {
+                if dynamic {
+                    changes.dynamic_boxes.push(world_box);
+                } else {
+                    changes.boxes.push(world_box);
+                }
+            }
         }
     }
 }

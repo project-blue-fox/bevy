@@ -242,6 +242,9 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
         for world_box in &instance_manager.shadow_box_changes {
             boxes.push(*world_box);
         }
+        for world_box in &instance_manager.dynamic_shadow_box_changes {
+            boxes.push_dynamic(*world_box);
+        }
     } else {
         for world_box in instance_manager.caster_boxes() {
             boxes.push(world_box);

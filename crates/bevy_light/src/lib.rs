@@ -58,8 +58,9 @@ pub use kept_shadows::{
     PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES,
 };
 pub use virtual_shadow::{
-    classify_animated_shadow_casters, AnimatedShadowCaster, DynamicShadowCaster,
-    VirtualShadowDebugView, VirtualShadowFilter, VirtualShadowMap,
+    classify_animated_shadow_casters, classify_moving_shadow_casters, AnimatedShadowCaster,
+    DynamicShadowCaster, MovingShadowCaster, VirtualShadowDebugView, VirtualShadowFilter,
+    VirtualShadowMap,
 };
 mod point_light;
 pub use point_light::{
@@ -278,6 +279,14 @@ impl Plugin for LightPlugin {
                         )
                         .in_set(SimulationLightSystems::CollectShadowCasterChanges)
                         .after(collect_shadow_caster_changes)
+                        .after(TransformSystems::Propagate)
+                        .after(VisibilitySystems::CalculateBounds)
+                        .before(SimulationLightSystems::UpdateDirectionalLightCascades),
+                    classify_moving_shadow_casters
+                        .run_if(any_with_component::<VirtualShadowMap>)
+                        .in_set(SimulationLightSystems::CollectShadowCasterChanges)
+                        .after(collect_shadow_caster_changes)
+                        .after(classify_animated_shadow_casters)
                         .after(TransformSystems::Propagate)
                         .after(VisibilitySystems::CalculateBounds)
                         .before(SimulationLightSystems::UpdateDirectionalLightCascades),
