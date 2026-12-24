@@ -137,6 +137,9 @@ pub(crate) struct PagedMeshletMesh {
     pub parents: Vec<u32>,
     pub root: Vec<u32>,
     pub page_words: Vec<u32>,
+    /// The pages were left in the file ([`Self::read_without_pages`]): `page_words` is empty, and the
+    /// payload of a page comes from whoever reads it.
+    pub without_pages: bool,
 }
 
 /// The grid of the UVs of a mesh: `2^-16`, coarser only when a channel would need more than 31 bits.
@@ -621,6 +624,7 @@ impl PagedMeshletMesh {
             parents,
             root,
             page_words,
+            without_pages: false,
         })
     }
 
@@ -665,7 +669,7 @@ impl PagedMeshletMesh {
                 return Err(Error::Damaged("a page comes before one it needs"));
             }
         }
-        if next_word != self.page_words.len() as u64 {
+        if !self.without_pages && next_word != self.page_words.len() as u64 {
             return Err(Error::Damaged("the pages do not fill their section"));
         }
 
@@ -685,7 +689,17 @@ impl PagedMeshletMesh {
             if *unit_pages.entry(group.unit).or_insert(group.page) != group.page {
                 return Err(Error::Damaged("a unit lies on two pages"));
             }
-            let block = self.block(group)?;
+            // A page left in the file is not there to look into: its length has to do.
+            let (block, length) = if self.without_pages && group.page != NONE {
+                let page = self
+                    .pages
+                    .get(group.page as usize)
+                    .ok_or(Error::Damaged("a group names a page there is not"))?;
+                (None, page.words as usize)
+            } else {
+                let block = self.block(group)?;
+                (Some(block), block.len())
+            };
             let clusters = group.first_cluster as usize..;
             for (cluster, seen) in self.clusters[clusters.clone()]
                 .iter()
@@ -695,17 +709,18 @@ impl PagedMeshletMesh {
                 if core::mem::replace(seen, true) {
                     return Err(Error::Damaged("two groups share a cluster"));
                 }
-                let payload = block
-                    .get(cluster.payload_word as usize..)
-                    .and_then(|rest| rest.get(..cluster.payload_words()))
-                    .ok_or(Error::Damaged("a cluster reaches past its block"))?;
+                let end = cluster.payload_word as usize + cluster.payload_words();
+                if end > length {
+                    return Err(Error::Damaged("a cluster reaches past its block"));
+                }
                 if cluster.uv_exponent() > UV_EXPONENT
                     || cluster.position_bits.iter().any(|&width| width > 32)
                 {
                     return Err(Error::Damaged("a cluster's widths are out of range"));
                 }
+                let Some(block) = block else { continue };
                 let index_words = cluster.part_words()[3];
-                let bytes: &[u8] = bytemuck::cast_slice(&payload[payload.len() - index_words..]);
+                let bytes: &[u8] = bytemuck::cast_slice(&block[end - index_words..end]);
                 if bytes[..cluster.triangle_count() * 3]
                     .iter()
                     .any(|&i| usize::from(i) >= cluster.vertex_count())
@@ -742,6 +757,9 @@ impl PagedMeshletMesh {
 
     /// Everything unpacked into flat arrays, the payload in the order of the clusters.
     pub fn to_flat(&self) -> Result<FlatMeshletMesh, Error> {
+        if self.without_pages {
+            return Err(Error::PagesLeftOut);
+        }
         let count = self.clusters.len();
         if self.cull_data.len() != count || self.sources.len() != count {
             return Err(Error::Damaged("the tables do not fit together"));
@@ -847,6 +865,9 @@ impl PagedMeshletMesh {
     /// Writes what follows the magic number and the version: the header, the tables as one LZ4
     /// frame, the root block and the pages.
     pub fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        if self.without_pages {
+            return Err(Error::PagesLeftOut);
+        }
         let info = FrameInfo::new().content_checksum(true);
         let mut tables = FrameEncoder::with_frame_info(info, Vec::new());
         write_slice(&self.bvh, &mut tables)?;
@@ -877,19 +898,27 @@ impl PagedMeshletMesh {
 
     /// Reads what [`Self::write`] wrote, and nothing less or more.
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
-        let short = Error::Damaged("the file is cut short");
-        let (header, rest) = bytes.split_at_checked(size_of::<Header>()).ok_or(short)?;
-        let header: Header = bytemuck::pod_read_unaligned(header);
-        let [table_bytes, root_bytes, page_bytes] = [
-            header.table_bytes as u64,
-            u64::from(header.root_words) * 4,
-            u64::from(header.page_words) * 4,
-        ];
-        if table_bytes + root_bytes + page_bytes != rest.len() as u64 {
+        let header = read_header(bytes)?;
+        let before = length_of(&header);
+        if before + u64::from(header.page_words) * 4 != bytes.len() as u64 {
             return Err(Error::Damaged("the file is not as long as it says"));
         }
-        let (tables, rest) = rest.split_at(table_bytes as usize);
-        let (root, pages) = rest.split_at(root_bytes as usize);
+        let (start, pages) = bytes.split_at(before as usize);
+        let mut mesh = Self::read_without_pages(start)?;
+        mesh.page_words = bytemuck::pod_collect_to_vec(pages);
+        mesh.without_pages = false;
+        Ok(mesh)
+    }
+
+    /// Reads the header, the tables and the root block: `bytes` is what [`Self::write`] wrote up to the
+    /// pages, [`length_before_pages`] long.
+    pub fn read_without_pages(bytes: &[u8]) -> Result<Self, Error> {
+        let header = read_header(bytes)?;
+        if length_of(&header) != bytes.len() as u64 {
+            return Err(Error::Damaged("the file is cut short"));
+        }
+        let rest = &bytes[size_of::<Header>()..];
+        let (tables, root) = rest.split_at(header.table_bytes as usize);
 
         let mut tables = FrameDecoder::new(tables);
         let mesh = Self {
@@ -903,21 +932,38 @@ impl PagedMeshletMesh {
             pages: read_slice(&mut tables)?,
             parents: read_slice(&mut tables)?,
             root: bytemuck::pod_collect_to_vec(root),
-            page_words: bytemuck::pod_collect_to_vec(pages),
+            page_words: Vec::new(),
+            without_pages: true,
         };
         // The frame ends here, and its checksum holds.
         if tables.read(&mut [0])? != 0 {
             return Err(Error::Damaged("the tables are longer than their contents"));
         }
+        // What the pages section of the file holds is what the page table says.
+        let words: u64 = mesh.pages.iter().map(|page| u64::from(page.words)).sum();
+        if words != u64::from(header.page_words) {
+            return Err(Error::Damaged("the pages do not fill their section"));
+        }
         Ok(mesh)
     }
+}
+
+fn read_header(bytes: &[u8]) -> Result<Header, Error> {
+    let bytes = bytes
+        .get(..size_of::<Header>())
+        .ok_or(Error::Damaged("the file is cut short"))?;
+    Ok(bytemuck::pod_read_unaligned(bytes))
+}
+
+/// Header, tables and root block, in bytes.
+fn length_of(header: &Header) -> u64 {
+    size_of::<Header>() as u64 + u64::from(header.table_bytes) + u64::from(header.root_words) * 4
 }
 
 /// The bytes of a file of format 4 from the version's end to the pages, from the header at the start
 /// of `bytes`.
 pub(crate) fn length_before_pages(bytes: &[u8]) -> Option<u64> {
-    let header: Header = bytemuck::pod_read_unaligned(bytes.get(..size_of::<Header>())?);
-    Some(size_of::<Header>() as u64 + u64::from(header.table_bytes) + u64::from(header.root_words) * 4)
+    Some(length_of(&read_header(bytes).ok()?))
 }
 
 /// What a file of format 4 says before its tables.
@@ -1034,8 +1080,8 @@ fn pack_payload(
 #[cfg(all(test, feature = "meshlet_processor"))]
 pub(super) mod tests {
     use super::*;
-    use crate::meshlet::{meshlet_mesh_pages_offset, MeshletMesh};
     use crate::meshlet::MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR as FACTOR;
+    use crate::meshlet::{meshlet_mesh_pages_offset, MeshletMesh};
     use bevy_asset::RenderAssetUsages;
     use bevy_math::ops;
     use bevy_mesh::{Indices, Mesh};
@@ -1134,7 +1180,10 @@ pub(super) mod tests {
 
     /// The file format 4 of a freshly built mesh.
     fn file(mesh: &FlatMeshletMesh) -> Vec<u8> {
-        MeshletMesh::from_flat(mesh).unwrap().to_file_bytes().unwrap()
+        MeshletMesh::from_flat(mesh)
+            .unwrap()
+            .to_file_bytes()
+            .unwrap()
     }
 
     fn cluster_range(group: &PageGroup) -> core::ops::Range<usize> {
@@ -1366,7 +1415,13 @@ pub(super) mod tests {
             bytemuck::cast_slice::<_, u8>(&new.meshlet_cull_data)
         );
         // And once more gives the same file.
-        assert!(MeshletMesh::from_flat(&new).unwrap().to_file_bytes().unwrap() == v4);
+        assert!(
+            MeshletMesh::from_flat(&new)
+                .unwrap()
+                .to_file_bytes()
+                .unwrap()
+                == v4
+        );
     }
 
     #[test]
@@ -1422,6 +1477,32 @@ pub(super) mod tests {
         );
         assert_eq!(meshlet_mesh_pages_offset(&file[..20]), None);
         assert_eq!(meshlet_mesh_pages_offset(&flat_file(&LARGE)), None);
+    }
+
+    #[test]
+    fn a_file_is_read_without_its_pages() {
+        let whole = MeshletMesh::from_flat(&LARGE).unwrap();
+        let file = whole.to_file_bytes().unwrap();
+        let start = &file[..meshlet_mesh_pages_offset(&file).unwrap() as usize];
+        let mesh = MeshletMesh::from_file_start(start).unwrap();
+        assert!(!mesh.has_pages() && whole.has_pages());
+        assert!(mesh.paged.page_words.is_empty());
+        assert_eq!(mesh.paged.root, whole.paged.root);
+        assert_eq!(mesh.paged.pages.len(), whole.paged.pages.len());
+        assert_eq!(mesh.lod_errors(), whole.lod_errors());
+        // Nothing that needs the pages works on it.
+        assert!(mesh.to_file_bytes().is_err());
+        assert!(mesh.paged.to_flat().is_err());
+        // A start cut short, one too long and a damaged one are errors.
+        for length in [0, 40, start.len() - 1] {
+            assert!(MeshletMesh::from_file_start(&start[..length]).is_err());
+        }
+        assert!(MeshletMesh::from_file_start(&file[..start.len() + 4]).is_err());
+        for at in (16..start.len()).step_by(61) {
+            let mut damaged = start.to_vec();
+            damaged[at] ^= 0xa5;
+            let _ = MeshletMesh::from_file_start(&damaged);
+        }
     }
 
     #[test]
