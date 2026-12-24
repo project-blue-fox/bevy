@@ -526,10 +526,12 @@ impl ExecutorState {
 
                 // SAFETY: `can_run` returned true, so no system is running if this is a sync point.
                 if self.system_task_metadata[system_index].is_apply_deferred
+                    && !*gap::OLD_SYNC
                     && unsafe { self.nothing_to_apply(context) }
                 {
                     // Waking the main thread for it and a worker after it would take longer than
                     // most systems run.
+                    gap::rec(11, self.gap_run, system_index);
                     self.unapplied_systems.clear();
                     self.completed_systems.insert(system_index);
                     self.signal_dependents(system_index);

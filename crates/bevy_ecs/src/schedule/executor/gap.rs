@@ -30,6 +30,8 @@ static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 type Buf = Arc<Mutex<Vec<Rec>>>;
 static BUFS: Mutex<Vec<(u32, String, Buf)>> = Mutex::new(Vec::new());
+/// `BF_SYNC=old`: every sync point is applied on the main thread.
+pub static OLD_SYNC: LazyLock<bool> = LazyLock::new(|| std::env::var("BF_SYNC").is_ok_and(|v| v == "old"));
 pub static TICK_GLOBAL: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BF_TICK_GLOBAL").is_some());
 
 std::thread_local! {
