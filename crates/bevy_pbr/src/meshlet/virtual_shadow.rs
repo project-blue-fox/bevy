@@ -7,8 +7,8 @@ use super::{
     instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
     meshlet_mesh_manager::MeshletMeshManager,
     page_state::MeshletPages,
-    raster_bins::MeshletRasterBins,
     random_pages::MeshletPageDebugState,
+    raster_bins::MeshletRasterBins,
     requests::RequestClass,
     resource_manager::{InstanceView, ResourceManager},
     virtual_shadow_bins::{
