@@ -679,6 +679,12 @@ pub struct StandardMaterial {
     /// Whether to enable fog for this material.
     pub fog_enabled: bool,
 
+    /// Whether [`SurfaceWetness`](bevy_render::globals::SurfaceWetness) darkens and glosses this material.
+    ///
+    /// `false` keeps it dry: skin, glowing parts, water, what is indoors. Unlit and blended materials
+    /// stay dry either way, see [`takes_wetness`](Self::takes_wetness).
+    pub wetness_enabled: bool,
+
     /// How to apply the alpha channel of the `base_color_texture`.
     ///
     /// See [`AlphaMode`] for details. Defaults to [`AlphaMode::Opaque`].
@@ -933,6 +939,7 @@ impl Default for StandardMaterial {
             cull_mode: Some(Face::Back),
             unlit: false,
             fog_enabled: true,
+            wetness_enabled: true,
             alpha_mode: AlphaMode::Opaque,
             depth_bias: 0.0,
             depth_map: None,
@@ -971,6 +978,17 @@ impl From<Handle<Image>> for StandardMaterial {
 }
 
 impl StandardMaterial {
+    /// Whether surfaces of this material get wet: `wetness_enabled`, lit, and opaque, masked or
+    /// alpha-to-coverage.
+    pub fn takes_wetness(&self) -> bool {
+        self.wetness_enabled
+            && !self.unlit
+            && matches!(
+                self.alpha_mode,
+                AlphaMode::Opaque | AlphaMode::Mask(_) | AlphaMode::AlphaToCoverage
+            )
+    }
+
     #[inline]
     fn uses_screen_space_specular_transmission(&self) -> bool {
         self.specular_transmission > 0.0
@@ -1004,6 +1022,7 @@ bitflags::bitflags! {
         const SPECULAR_TEXTURE           = 1 << 18;
         const SPECULAR_TINT_TEXTURE      = 1 << 19;
         const METALLIC_ROUGHNESS_RG      = 1 << 20; // Roughness in red, metallic in green
+        const WETNESS_ENABLED            = 1 << 21; // `StandardMaterial::takes_wetness`
         const ALPHA_MODE_RESERVED_BITS   = Self::ALPHA_MODE_MASK_BITS << Self::ALPHA_MODE_SHIFT_BITS; // ← Bitmask reserving bits for the `AlphaMode`
         const ALPHA_MODE_OPAQUE          = 0 << Self::ALPHA_MODE_SHIFT_BITS;                          // ← Values are just sequential values bitshifted into
         const ALPHA_MODE_MASK            = 1 << Self::ALPHA_MODE_SHIFT_BITS;                          //   the bitmask, and can range from 0 to 7.
@@ -1111,6 +1130,9 @@ impl AsBindGroupShaderType<StandardMaterialUniform> for StandardMaterial {
         }
         if self.fog_enabled {
             flags |= StandardMaterialFlags::FOG_ENABLED;
+        }
+        if self.takes_wetness() {
+            flags |= StandardMaterialFlags::WETNESS_ENABLED;
         }
         if self.depth_map.is_some() {
             flags |= StandardMaterialFlags::DEPTH_MAP;
@@ -1627,5 +1649,62 @@ impl Material for StandardMaterial {
                 (key.bind_group_data.bits() >> STANDARD_MATERIAL_KEY_DEPTH_BIAS_SHIFT) as i32;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(material: &StandardMaterial) -> u32 {
+        let uniform: StandardMaterialUniform = material.as_bind_group_shader_type(&RenderAssets::default());
+        uniform.flags
+    }
+
+    fn wet_bit(material: &StandardMaterial) -> bool {
+        flags(material) & StandardMaterialFlags::WETNESS_ENABLED.bits() != 0
+    }
+
+    #[test]
+    fn lit_materials_that_are_not_blended_get_wet_unless_they_stay_out() {
+        for (alpha_mode, wets) in [
+            (AlphaMode::Opaque, true),
+            (AlphaMode::Mask(0.5), true),
+            (AlphaMode::AlphaToCoverage, true),
+            (AlphaMode::Blend, false),
+            (AlphaMode::Premultiplied, false),
+            (AlphaMode::Add, false),
+            (AlphaMode::Multiply, false),
+        ] {
+            let material = StandardMaterial {
+                alpha_mode,
+                ..Default::default()
+            };
+            assert_eq!(material.takes_wetness(), wets, "{alpha_mode:?}");
+            assert_eq!(wet_bit(&material), wets, "{alpha_mode:?}");
+        }
+        for dry in [
+            StandardMaterial {
+                unlit: true,
+                ..Default::default()
+            },
+            StandardMaterial {
+                wetness_enabled: false,
+                ..Default::default()
+            },
+        ] {
+            assert!(!dry.takes_wetness());
+            assert!(!wet_bit(&dry));
+        }
+    }
+
+    #[test]
+    fn the_shaders_read_the_bit_the_uniform_holds() {
+        let line = include_str!("render/pbr_types.wesl")
+            .lines()
+            .find(|l| l.starts_with("const STANDARD_MATERIAL_FLAGS_WETNESS_ENABLED_BIT"))
+            .expect("the bit in pbr_types.wesl");
+        assert!(line.ends_with("= 1u << 21u;"), "{line}");
+        assert_eq!(StandardMaterialFlags::WETNESS_ENABLED.bits(), 1 << 21);
     }
 }

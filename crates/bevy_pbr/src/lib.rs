@@ -58,6 +58,7 @@ mod sun_transmittance;
 mod transmission;
 pub mod virtual_shadows;
 mod volumetric_fog;
+pub mod wetness;
 
 use bevy_color::{Color, LinearRgba};
 
@@ -214,6 +215,7 @@ impl Plugin for PbrPlugin {
         load_shader_library!(app, "render/pbr_prepass_functions.wesl");
         load_shader_library!(app, "render/pbr_prepass.wesl");
         load_shader_library!(app, "render/parallax_mapping.wesl");
+        load_shader_library!(app, "wetness.wesl");
         load_shader_library!(app, "render/view_transformations.wesl");
         // `StandardMaterial`'s mask shader for the meshlet raster bins: registered with the material,
         // which loads it at once, not with `MeshletPlugin`, which may be added later.

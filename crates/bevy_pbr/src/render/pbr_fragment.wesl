@@ -27,6 +27,9 @@ import package::prepass::io::VertexOutput;
 @else
 import package::render::forward_io::VertexOutput;
 
+@if(!EXTENSION_APPLIES_WETNESS)
+import package::wetness::{surface_wetness, wet_albedo, wet_roughness};
+
 @if(BINDLESS)
 import package::render::pbr_bindings::material_indices;
 
@@ -105,6 +108,12 @@ fn pbr_input_from_standard_material(
 
     var pbr_input: pbr_types::PbrInput = pbr_input_from_vertex_output(in, is_front, double_sided);
     pbr_input.material.flags = flags;
+    // Wetness works on the material's factors, before the textures are multiplied in.
+@if(!EXTENSION_APPLIES_WETNESS)
+    let wetness = surface_wetness(flags);
+@if(!EXTENSION_APPLIES_WETNESS)
+    pbr_input.material.base_color *= vec4(wet_albedo(base_color.rgb, wetness), base_color.a);
+@else
     pbr_input.material.base_color *= base_color;
     pbr_input.material.deferred_lighting_pass_id = deferred_lighting_pass_id;
     let is_logically_front = pbr_functions::winding_corrected_front_facing(pbr_input.flags, is_front);
@@ -352,6 +361,8 @@ pbr_input.material.uv_transform = uv_transform;
         var perceptual_roughness: f32 = pbr_bindings::material_array[material_indices[slot].material].perceptual_roughness;
 @else
         var perceptual_roughness: f32 = pbr_bindings::material.perceptual_roughness;
+@if(!EXTENSION_APPLIES_WETNESS)
+        perceptual_roughness = wet_roughness(perceptual_roughness, wetness);
 
 @if(VERTEX_UVS)
         if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_TEXTURE_BIT) != 0u) {
