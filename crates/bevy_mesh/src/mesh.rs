@@ -409,8 +409,11 @@ impl Mesh {
     /// their own last pose.
     ///
     /// The format of this attribute is [`VertexFormat::Float32x3`].
-    pub const ATTRIBUTE_PREVIOUS_POSITION: MeshVertexAttribute =
-        MeshVertexAttribute::new("Vertex_PreviousPosition", 3_141_592_653, VertexFormat::Float32x3);
+    pub const ATTRIBUTE_PREVIOUS_POSITION: MeshVertexAttribute = MeshVertexAttribute::new(
+        "Vertex_PreviousPosition",
+        3_141_592_653,
+        VertexFormat::Float32x3,
+    );
 
     /// The first index that can be used for custom vertex attributes.
     /// Only the attributes with an index below this are used by Bevy.
