@@ -102,7 +102,8 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 @group(0) @binding(17) var environment_map_sampler: sampler;
 @group(0) @binding(18) var<storage> environment_map_light: EnvironmentMapLight;
 
-const RAY_T_MIN = 0.001f;
+@if(RTDIAG) const RAY_T_MIN = f32(constants::RTDIAG_TMIN_MM) * 0.001f;
+@else const RAY_T_MIN = 0.001f;
 const RAY_T_MAX = 100000.0f;
 
 const RAY_NO_CULL = 0xFFu;
