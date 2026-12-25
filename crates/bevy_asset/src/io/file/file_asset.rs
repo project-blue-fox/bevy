@@ -1,6 +1,6 @@
 use crate::io::{
     get_meta_path, AssetReader, AssetReaderError, AssetWriter, AssetWriterError, PathStream,
-    Reader, ReaderNotSeekableError, SeekableReader, Writer,
+    Reader, ReaderNotSeekableError, SeekableReader, StackFuture, Writer, STACK_FUTURE_SIZE,
 };
 use async_fs::{read_dir, File};
 #[cfg(not(target_os = "windows"))]
@@ -9,14 +9,14 @@ use async_io::Timer;
 use async_lock::{Semaphore, SemaphoreGuard};
 use futures_lite::StreamExt;
 
-use alloc::{borrow::ToOwned, boxed::Box};
+use alloc::{borrow::ToOwned, boxed::Box, vec::Vec};
 #[cfg(target_os = "windows")]
 use core::marker::PhantomData;
 #[cfg(not(target_os = "windows"))]
 use core::time::Duration;
 #[cfg(not(target_os = "windows"))]
 use futures_util::{future, pin_mut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{FileAssetReader, FileAssetWriter};
 
@@ -49,6 +49,8 @@ async fn maybe_get_semaphore<'a>() -> Option<SemaphoreGuard<'a>> {
 
 struct GuardedFile<'a> {
     file: File,
+    /// The path the file was opened at, until something reads from `file` or moves in it.
+    untouched: Option<PathBuf>,
     #[cfg(not(target_os = "windows"))]
     _guard: Option<SemaphoreGuard<'a>>,
     #[cfg(target_os = "windows")]
@@ -61,12 +63,31 @@ impl<'a> futures_io::AsyncRead for GuardedFile<'a> {
         cx: &mut core::task::Context<'_>,
         buf: &mut [u8],
     ) -> core::task::Poll<std::io::Result<usize>> {
+        self.untouched = None;
         core::pin::Pin::new(&mut self.file).poll_read(cx, buf)
     }
 }
 
 impl<'a> Reader for GuardedFile<'a> {
+    /// The whole file in one read into a buffer of its size. `File` would pass it through a pipe in between,
+    /// which takes several times as long for a file of tens of megabytes.
+    fn read_to_end<'b>(
+        &'b mut self,
+        buf: &'b mut Vec<u8>,
+    ) -> StackFuture<'b, std::io::Result<usize>, STACK_FUTURE_SIZE> {
+        StackFuture::from(Box::pin(async move {
+            match self.untouched.take() {
+                Some(path) if buf.is_empty() => {
+                    *buf = async_fs::read(path).await?;
+                    Ok(buf.len())
+                }
+                _ => futures_lite::AsyncReadExt::read_to_end(&mut self.file, buf).await,
+            }
+        }))
+    }
+
     fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
+        self.untouched = None;
         self.file.seekable()
     }
 }
@@ -81,13 +102,14 @@ impl AssetReader for FileAssetReader {
             .await
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    AssetReaderError::NotFound(full_path)
+                    AssetReaderError::NotFound(full_path.clone())
                 } else {
                     e.into()
                 }
             })
             .map(|file| GuardedFile {
                 file,
+                untouched: Some(full_path.clone()),
                 #[cfg(not(target_os = "windows"))]
                 _guard,
                 #[cfg(target_os = "windows")]
@@ -105,13 +127,14 @@ impl AssetReader for FileAssetReader {
             .await
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    AssetReaderError::NotFound(full_path)
+                    AssetReaderError::NotFound(full_path.clone())
                 } else {
                     e.into()
                 }
             })
             .map(|file| GuardedFile {
                 file,
+                untouched: Some(full_path.clone()),
                 #[cfg(not(target_os = "windows"))]
                 _guard,
                 #[cfg(target_os = "windows")]
@@ -262,5 +285,60 @@ impl AssetWriter for FileAssetWriter {
         async_fs::remove_dir_all(&full_path).await?;
         async_fs::create_dir_all(&full_path).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+    use bevy_tasks::block_on;
+    use futures_lite::{AsyncReadExt, AsyncSeekExt};
+    use std::io::SeekFrom;
+
+    /// Whether the file is read from its start or after something else moved in it, the vector gets what is left.
+    #[test]
+    fn read_to_end_appends_what_is_left_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("bevy-file-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let content: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("a.bin"), &content).unwrap();
+        let files = FileAssetReader::new(&dir);
+        block_on(async {
+            let mut bytes = Vec::new();
+            let mut file = files.read(Path::new("a.bin")).await.unwrap();
+            assert_eq!(
+                Reader::read_to_end(&mut file, &mut bytes).await.unwrap(),
+                content.len()
+            );
+            assert!(bytes == content, "the whole file");
+            assert_eq!(bytes.capacity(), content.len(), "read in one piece");
+
+            let mut file = files.read(Path::new("a.bin")).await.unwrap();
+            let mut start = [0; 10];
+            file.read_exact(&mut start).await.unwrap();
+            let mut bytes = start.to_vec();
+            assert_eq!(
+                Reader::read_to_end(&mut file, &mut bytes).await.unwrap(),
+                content.len() - 10
+            );
+            assert!(bytes == content, "the rest after ten bytes");
+
+            let mut file = files.read(Path::new("a.bin")).await.unwrap();
+            let seekable = file.seekable().unwrap();
+            seekable.seek(SeekFrom::Start(99_000)).await.unwrap();
+            let mut bytes = Vec::new();
+            Reader::read_to_end(&mut file, &mut bytes).await.unwrap();
+            assert!(bytes == content[99_000..], "the rest after a seek");
+
+            let mut file = files.read(Path::new("a.bin")).await.unwrap();
+            let mut bytes = b"before".to_vec();
+            Reader::read_to_end(&mut file, &mut bytes).await.unwrap();
+            assert!(
+                bytes[..6] == *b"before" && bytes[6..] == content,
+                "appended"
+            );
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
