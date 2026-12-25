@@ -101,9 +101,13 @@ impl RenderAsset for GpuImage {
             // reuse previous texture
             prev.texture.clone()
         } else if let Some(ref data) = image.data {
+            let mut descriptor = image.texture_descriptor.clone();
+            if crate::material_bind_groups::bf_diag::on() {
+                descriptor.usage |= TextureUsages::COPY_SRC;
+            }
             render_device.create_texture_with_data(
                 render_queue,
-                &image.texture_descriptor,
+                &descriptor,
                 image.data_order,
                 data,
             )

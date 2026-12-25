@@ -8,6 +8,7 @@
 
 use alloc::collections::BTreeSet;
 use bevy_render::{
+    material_bind_groups::bf_diag,
     render_resource::{
         encase::{internal::WriteInto, StorageBuffer},
         BindingResource, Buffer, BufferDescriptor, BufferUsages, ShaderSize, ShaderType,
@@ -297,7 +298,7 @@ impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
                 let buffer = device.create_buffer(&BufferDescriptor {
                     label: Some(self.label),
                     size: (u64::from(capacity) + u64::from(self.gpu_slots)) * stride,
-                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | bf_diag::read_usage(),
                     mapped_at_creation: false,
                 });
                 let capacity = SlotCapacity {
@@ -329,6 +330,23 @@ impl<T: ShaderType + ShaderSize + WriteInto + Clone> SlotBuffer<T> {
     #[cfg(test)]
     pub(crate) fn dirty_mut(&mut self) -> &mut Vec<u32> {
         &mut self.dirty
+    }
+
+    /// Compares a slot with what the GPU holds (diagnostics).
+    pub(crate) fn bf_read_back(&self, device: &RenderDevice, queue: &RenderQueue, slot: u32) {
+        let Some((buffer, _)) = &self.buffer else {
+            return;
+        };
+        let mut data = StorageBuffer::new(Vec::<u8>::new());
+        data.write(&vec![self.get(slot).clone()]).unwrap();
+        bf_diag::read_back(
+            device,
+            queue,
+            buffer,
+            u64::from(slot) * T::SHADER_SIZE.get(),
+            data.into_inner(),
+            format!("{} {slot}", self.label),
+        );
     }
 
     /// The GPU buffer, once something was uploaded.

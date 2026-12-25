@@ -28,7 +28,7 @@ use bevy_light::{NotShadowCaster, NotShadowReceiver, WorldBox};
 use bevy_math::{Affine3A, Vec3};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
-    material_bind_groups::RenderMaterialBindings,
+    material_bind_groups::{bf_diag, RenderMaterialBindings},
     render_resource::{Buffer, Face, ShaderType},
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, MainEntityHashSet},
@@ -147,6 +147,8 @@ pub struct InstanceManager {
     /// with the flags their instances get ([`MeshFlags::MESHLET_TWO_SIDED`] or
     /// [`MeshFlags::MESHLET_CULL_FRONT`]).
     material_face_flags: HashMap<UntypedAssetId, MeshFlags>,
+    bf_second: Option<std::time::Instant>,
+    bf_printed: HashSet<(u32, u32, Option<u32>, u32)>,
 }
 
 /// A view's instance visibility bits. They follow the slots that changed since the view was last
@@ -323,6 +325,8 @@ impl InstanceManager {
             material_states: HashMap::default(),
             material_tick_seen: 0,
             material_face_flags: HashMap::default(),
+            bf_second: None,
+            bf_printed: HashSet::default(),
         }
     }
 
@@ -633,6 +637,34 @@ impl InstanceManager {
             + self.instance_bvh_root_nodes.write_buffer(device, queue)
             + self.instance_raster_bins.write_buffer(device, queue);
         self.add_upload_bytes(bytes);
+        if bf_diag::on() && bf_diag::second(&mut self.bf_second) {
+            for material in bf_diag::watched() {
+                let slots: Vec<u32> = (0..self.slot_states.len() as u32)
+                    .filter(|slot| self.slot_states[*slot as usize].material == Some(material))
+                    .collect();
+                let held: HashSet<(u32, u32)> = slots
+                    .iter()
+                    .map(|slot| {
+                        (
+                            self.instance_uniforms
+                                .get(*slot)
+                                .material_and_lightmap_bind_group_slot
+                                & 0xffff,
+                            *self.instance_material_ids.get(*slot),
+                        )
+                    })
+                    .collect();
+                println!(
+                    "BFHOUSE {} instances {} of {material:?} hold (slot, id) {held:?}",
+                    bf_diag::now(),
+                    slots.len()
+                );
+                for slot in slots.into_iter().take(16) {
+                    self.instance_uniforms.bf_read_back(device, queue, slot);
+                    self.instance_material_ids.bf_read_back(device, queue, slot);
+                }
+            }
+        }
     }
 
     /// The slot counts, and the bytes uploaded since the last call.
@@ -752,7 +784,7 @@ impl InstanceManager {
         for slot in slots {
             self.refresh_slot(slot, raster_bins, render_material_bindings, cutout_changes);
         }
-        if std::env::var_os("BF_CHECK").is_some() {
+        if bf_diag::on() {
             for (slot, state) in self.slot_states.iter().enumerate() {
                 let Some(material) = state.material else {
                     continue;
@@ -767,8 +799,13 @@ impl InstanceManager {
                     .map(|binding| u32::from(binding.slot));
                 let id = *self.instance_material_ids.get(slot as u32);
                 let want_id = self.material_id_lookup.get(&material).copied();
-                if want.is_some_and(|want| want != have) || want_id != Some(id) {
-                    println!("BFWRONG instance {slot} {material:?} slot {have} want {want:?} id {id} want {want_id:?}");
+                if (want.is_some_and(|want| want != have) || want_id != Some(id))
+                    && self.bf_printed.insert((slot as u32, have, want, id))
+                {
+                    println!(
+                        "BFWRONG {} instance {slot} {material:?} slot {have} want {want:?} id {id} want {want_id:?}",
+                        bf_diag::now()
+                    );
                 }
             }
         }
