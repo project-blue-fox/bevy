@@ -122,6 +122,12 @@ struct PbrInput {
     /// Multiplier applied to all directional lights before cascade and contact shadows,
     /// use this for custom shadow maps. Defaults to 1.0.
     directional_shadow_factor: f32,
+    /// How far shadow lookups are moved towards their light, in world units. For a flat stand-in of
+    /// a solid object (an impostor), which would cut through its own caster in the shadow map: its
+    /// radius. Everything but the shadows uses `world_position`. Only in materials that set the
+    /// shader def. Defaults to 0.0.
+    @if(SHADOW_RECEIVER_OFFSET)
+    shadow_receiver_offset: f32,
 };
 
 /// Creates a PbrInput with default values
@@ -150,6 +156,8 @@ fn pbr_input_new() -> PbrInput {
 
     pbr_input.flags = 0u;
     pbr_input.directional_shadow_factor = 1.0;
+    @if(SHADOW_RECEIVER_OFFSET)
+    pbr_input.shadow_receiver_offset = 0.0;
 
     return pbr_input;
 }
