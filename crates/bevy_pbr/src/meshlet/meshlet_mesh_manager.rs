@@ -2,7 +2,7 @@ use super::{
     asset::{BvhNode, MeshletAabb, MeshletCullData},
     capacity::{MeshletBufferStats, MeshletBufferUse},
     page_pool::TableBases,
-    page_state::MeshletPages,
+    page_state::{MeshletPages, NoRoot},
     pages::PagedCluster,
     pages::PAGE_BYTES,
     persistent_buffer::{BufferRefused, ElementPlanner, GrowableBuffer, PersistentGpuBuffer},
@@ -354,16 +354,23 @@ impl MeshletMeshManager {
                         bvh_node: ranges.bvh_nodes.start as u32,
                         meshlet: ranges.meshlets.start as u32,
                     };
-                    let Some(upload) = pages.add(asset_id, &mesh.paged, bases, render_device)
-                    else {
-                        self.planners.free(ranges);
-                        if self.refused.insert(asset_id) {
-                            error!(
-                                "Meshlet mesh {asset_id} is not drawn: the page pool has no room for its root block of {} bytes. It is uploaded once other meshlet meshes are unloaded.",
-                                mesh.paged.root.len() * 4
-                            );
+                    let upload = match pages.add(asset_id, &mesh.paged, bases, render_device) {
+                        Ok(upload) => upload,
+                        Err(no_root) => {
+                            self.planners.free(ranges);
+                            if let NoRoot::Full {
+                                pool_bytes,
+                                root_bytes,
+                            } = no_root
+                                && self.refused.insert(asset_id)
+                            {
+                                error!(
+                                    "Meshlet mesh {asset_id} is not drawn: its root block of {} bytes does not fit the page pool of {pool_bytes} bytes, of which the root blocks of other meshes take {root_bytes}. It is uploaded once other meshlet meshes are unloaded.",
+                                    mesh.paged.root.len() * 4
+                                );
+                            }
+                            continue;
                         }
-                        continue;
                     };
                     self.refused.remove(&asset_id);
                     let mesh = self.uploaded_bounds.take_mesh(asset_id, assets).unwrap();
@@ -823,6 +830,154 @@ mod tests {
             f.upload(&meshes[1..]);
             assert!(f.manager.get(meshes[1]).is_some());
             assert_eq!(f.stats().refused_meshes, 0);
+        }
+
+        /// The resident pages as (mesh, page).
+        fn resident(pages: &MeshletPages) -> BTreeSet<(u32, u32)> {
+            pages
+                .meshes()
+                .flat_map(|mesh| {
+                    (0..mesh.page_count())
+                        .filter(move |&page| mesh.is_resident(page))
+                        .map(move |page| (mesh.id(), page))
+                })
+                .collect()
+        }
+
+        /// Loads every page there is room for, parents first, and notes it as a planner would.
+        fn load_all(pages: &mut MeshletPages, view: &mut BTreeSet<(u32, u32)>) {
+            let meshes: Vec<_> = pages
+                .meshes()
+                .map(|mesh| (mesh.id(), mesh.page_count()))
+                .collect();
+            for (mesh, count) in meshes {
+                for page in 0..count {
+                    if pages.load_from_memory(MeshletPageId { mesh, page }).is_ok() {
+                        view.insert((mesh, page));
+                    }
+                }
+            }
+        }
+
+        /// A pool of 4 MiB under the manual policy: two root blocks of [`LARGE`] fit the reserve.
+        fn streaming_fixture() -> Fixture {
+            let mut f = fixture(256, 4 << 20);
+            f.pages.set_policy(MeshletPagePolicy::Manual);
+            f.pages.set_patch_ready(true);
+            f
+        }
+
+        #[test]
+        fn a_root_block_past_the_reserve_takes_pages_out_and_the_mesh_is_drawn() {
+            let mut f = streaming_fixture();
+            let mut view = BTreeSet::new();
+            let mut left = 0;
+            for _ in 0..6 {
+                let mesh = f.add(&LARGE);
+                f.upload(&[mesh]);
+                assert!(f.manager.get(mesh).is_some(), "drawn");
+                for page in f.pages.take_displaced() {
+                    assert!(view.remove(&(page.mesh, page.page)), "{page:?}");
+                    left += 1;
+                }
+                load_all(&mut f.pages, &mut view);
+                f.pages.assert_sound();
+                assert_eq!(view, resident(&f.pages), "the planner's view");
+            }
+            assert_eq!(f.stats().refused_meshes, 0);
+            assert!(left > 0, "the roots passed the reserve");
+        }
+
+        #[test]
+        fn a_mesh_is_refused_only_when_the_root_blocks_alone_pass_the_pool() {
+            let mut f = streaming_fixture();
+            let mut view = BTreeSet::new();
+            let root = LARGE.paged.root.len() as u64 * 4;
+            let refused = (0..16).find_map(|_| {
+                let mesh = f.add(&LARGE);
+                f.upload(&[mesh]);
+                for page in f.pages.take_displaced() {
+                    view.remove(&(page.mesh, page.page));
+                }
+                load_all(&mut f.pages, &mut view);
+                f.pages.assert_sound();
+                f.manager.get(mesh).is_none().then_some(mesh)
+            });
+            assert!(refused.is_some(), "sixteen do not fit");
+            assert!(f.pages.pool().root_bytes + root > 4 << 20);
+            assert_eq!(f.stats().refused_meshes, 1);
+            assert_eq!(view, resident(&f.pages));
+        }
+
+        #[test]
+        fn until_the_tables_can_be_patched_a_root_block_waits_for_its_room() {
+            let mut f = streaming_fixture();
+            let mut view = BTreeSet::new();
+            let first = [f.add(&LARGE), f.add(&LARGE)];
+            f.upload(&first);
+            load_all(&mut f.pages, &mut view);
+
+            f.pages.set_patch_ready(false);
+            let third = f.add(&LARGE);
+            f.upload(&[third]);
+            assert!(f.manager.get(third).is_none());
+            assert_eq!(f.stats().refused_meshes, 0, "it only waits");
+            assert_eq!(view, resident(&f.pages));
+            assert!(f.pages.take_displaced().is_empty());
+
+            f.pages.set_patch_ready(true);
+            f.upload(&[third]);
+            assert!(f.manager.get(third).is_some());
+            assert!(!f.pages.take_displaced().is_empty());
+            f.pages.assert_sound();
+        }
+
+        #[test]
+        fn under_the_everything_policy_pages_that_gave_way_wait_again() {
+            let mut f = fixture(256, 4 << 20);
+            f.pages.set_patch_ready(true);
+            let first = [f.add(&LARGE), f.add(&LARGE)];
+            f.upload(&first);
+            let third = f.add(&LARGE);
+            f.upload(&[third]);
+            assert!(f.manager.get(third).is_some());
+            f.pages.assert_sound();
+            let stats = f.stats();
+            assert_eq!(
+                stats.resident_pages + stats.waiting_pages,
+                3 * page_count(&LARGE)
+            );
+        }
+
+        #[test]
+        fn under_the_manual_policy_no_page_waits() {
+            let mut f = streaming_fixture();
+            let large = f.add(&LARGE);
+            f.upload(&[large]);
+            assert_eq!(f.stats().waiting_pages, 0);
+            f.pages.set_policy(MeshletPagePolicy::Everything);
+            assert_eq!(f.stats().waiting_pages, page_count(&LARGE));
+            f.pages.set_policy(MeshletPagePolicy::Manual);
+            assert_eq!(f.stats().waiting_pages, 0);
+        }
+
+        #[test]
+        fn a_mesh_without_its_pages_keeps_nothing_in_memory_after_its_upload() {
+            let mut f = streaming_fixture();
+            let mut paged = (*LARGE.paged).clone();
+            paged.without_pages = true;
+            paged.page_words = Default::default();
+            let left_in_file = f.assets.add(MeshletMesh {
+                paged: SharedArc::new(paged),
+            });
+            let large = f.add(&LARGE);
+            f.upload(&[left_in_file.id(), large]);
+            let held: Vec<_> = f
+                .pages
+                .meshes()
+                .map(|mesh| (mesh.asset() == large, f.pages.holds_memory(mesh.id())))
+                .collect();
+            assert_eq!(held, [(false, false), (true, true)]);
         }
 
         #[test]

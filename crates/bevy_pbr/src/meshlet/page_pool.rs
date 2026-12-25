@@ -3,7 +3,7 @@
 //! pages lie in the one payload buffer, and which words of the BVH, cull data and cluster record tables
 //! change when a page lands or leaves. No GPU work happens here; `page_state.rs` does that.
 
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeSet, vec, vec::Vec};
 use core::ops::Range;
 use range_alloc::RangeAllocator;
 
@@ -19,8 +19,8 @@ pub(crate) const MIN_POOL_BYTES: u64 = 128 << 20;
 /// same so that there is one behaviour.
 pub(crate) const MAX_POOL_BYTES: u64 = (1 << 31) - PAGE_BYTES as u64;
 
-/// How much of the pool only root blocks may take, so that pages never keep a mesh from being drawn:
-/// a quarter, at most this much (the roots of the 339 meshes of one game are 171 MB).
+/// How much of the pool pages leave to root blocks, so that a mesh mostly gets its root block without a page
+/// having to leave: a quarter, at most this much (the roots of the 339 meshes of one game are 171 MB).
 const MAX_ROOT_RESERVE_BYTES: u64 = 256 << 20;
 
 /// The sizes to ask the device for, in the order to try them: the budget, then halves of it down to
@@ -33,17 +33,20 @@ pub(crate) fn pool_sizes(budget: u64) -> impl Iterator<Item = u64> {
 }
 
 /// The pool, in words. Root blocks, of any size, fill it from the start; page slots, all of one size,
-/// from the end. They meet where the pool is full, so neither has a share of its own to run out of.
+/// from the end. They meet where the pool is full, and from there on root blocks come first: the slots at
+/// the floor are given up for them ([`Self::floor_for_root`]).
 pub(crate) struct PagePool {
     words: u32,
     /// Holds the root blocks in `0..root_end`.
     roots: RangeAllocator<u32>,
     root_end: u32,
-    /// Slots stay above this word.
+    /// Words of the root blocks, without the holes between them.
+    root_words: u32,
+    /// Pages take no slot below this word.
     reserve: u32,
     /// The lowest word any slot has used.
     slot_floor: u32,
-    free_slots: Vec<u32>,
+    free_slots: BTreeSet<u32>,
 }
 
 impl PagePool {
@@ -53,8 +56,9 @@ impl PagePool {
             reserve: (u64::from(words / 4)).min(MAX_ROOT_RESERVE_BYTES / 4) as u32,
             roots: RangeAllocator::new(0..0),
             root_end: 0,
+            root_words: 0,
             slot_floor: words,
-            free_slots: Vec::new(),
+            free_slots: BTreeSet::new(),
         }
     }
 
@@ -64,6 +68,7 @@ impl PagePool {
             return Some(0..0);
         }
         if let Ok(range) = self.roots.allocate_range(words) {
+            self.root_words += words;
             return Some(range);
         }
         let end = self.root_end.checked_add(words)?;
@@ -72,13 +77,31 @@ impl PagePool {
         }
         self.roots.grow_to(end);
         self.root_end = end;
-        self.roots.allocate_range(words).ok()
+        let range = self.roots.allocate_range(words).ok()?;
+        self.root_words += words;
+        Some(range)
+    }
+
+    /// The word the slots have to begin at for a root block of `words` that has no room now. `None` when
+    /// the root blocks alone would pass the pool.
+    pub fn floor_for_root(&self, words: u32) -> Option<u32> {
+        let end = self.root_end.checked_add(words)?;
+        let above = self.words.checked_sub(end)?;
+        Some(self.words - above / SLOT_WORDS * SLOT_WORDS)
+    }
+
+    /// Takes the slots below `floor` away from pages. No page may be in one of them any more.
+    pub fn raise_floor(&mut self, floor: u32) {
+        self.free_slots = self.free_slots.split_off(&floor);
+        self.slot_floor = self.slot_floor.max(floor);
+        self.compact_floor();
     }
 
     pub fn free_root(&mut self, range: Range<u32>) {
         if range.is_empty() {
             return;
         }
+        self.root_words -= range.end - range.start;
         self.roots.free_range(range);
         // Give what is free at the end back to the slots.
         let end = self
@@ -106,7 +129,8 @@ impl PagePool {
 
     /// The first word of a slot for one page, or `None` when the pool is full.
     pub fn allocate_slot(&mut self) -> Option<u32> {
-        if let Some(slot) = self.free_slots.pop() {
+        // The highest one: the slots at the floor empty first, for the root blocks.
+        if let Some(slot) = self.free_slots.pop_last() {
             return Some(slot);
         }
         let floor = self.slot_floor.checked_sub(SLOT_WORDS)?;
@@ -118,10 +142,13 @@ impl PagePool {
     }
 
     pub fn free_slot(&mut self, slot: u32) {
-        self.free_slots.push(slot);
-        // Free slots at the floor go back to the roots.
-        while let Some(at) = self.free_slots.iter().position(|&s| s == self.slot_floor) {
-            self.free_slots.swap_remove(at);
+        self.free_slots.insert(slot);
+        self.compact_floor();
+    }
+
+    /// Free slots at the floor go back to the roots.
+    fn compact_floor(&mut self) {
+        while self.free_slots.remove(&self.slot_floor) {
             self.slot_floor += SLOT_WORDS;
         }
     }
@@ -138,10 +165,7 @@ impl PagePool {
 
     /// Words of the root blocks.
     pub fn root_words(&self) -> u32 {
-        self.roots
-            .allocated_ranges()
-            .map(|range| range.end - range.start)
-            .sum()
+        self.root_words
     }
 
     /// Slots that hold a page.
@@ -360,7 +384,10 @@ mod tests {
         assert_eq!(pool.used_slots() as usize, slots.len());
         assert_eq!(
             pool.root_words(),
-            roots.iter().map(|range| range.end - range.start).sum::<u32>()
+            roots
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum::<u32>()
         );
         roots.drain(..).for_each(|range| pool.free_root(range));
         slots.drain(..).for_each(|slot| pool.free_slot(slot));
@@ -381,6 +408,42 @@ mod tests {
         assert_eq!(pool.used_slots(), 6);
         assert_eq!(pool.allocate_root(2 * SLOT_WORDS), Some(0..2 * SLOT_WORDS));
         assert_eq!(pool.allocate_root(1), None);
+    }
+
+    #[test]
+    fn root_blocks_past_the_reserve_take_the_slots_at_the_floor() {
+        const MIB: u32 = (1 << 20) / 4;
+        // The Low preset with every slot taken, then the root blocks of a large forest (97 MiB) and on to those
+        // of every mesh of a game (171 MiB).
+        let mut pool = PagePool::new(512 * MIB);
+        let mut slots: BTreeSet<u32> = core::iter::from_fn(|| pool.allocate_slot()).collect();
+        let all = slots.len();
+        for n in 0..171 {
+            let root = match pool.allocate_root(MIB) {
+                Some(root) => root,
+                None => {
+                    let floor = pool
+                        .floor_for_root(MIB)
+                        .expect("the roots alone fit the pool");
+                    let below: Vec<u32> = slots.range(..floor).copied().collect();
+                    for slot in below {
+                        slots.remove(&slot);
+                        pool.free_slot(slot);
+                    }
+                    pool.raise_floor(floor);
+                    pool.allocate_root(MIB).expect("the slots gave way")
+                }
+            };
+            assert!(slots.first().is_none_or(|&slot| root.end <= slot));
+            if n == 96 {
+                assert_eq!(slots.len(), all, "the forest's roots fit the reserve");
+            }
+        }
+        // 43 MiB past the reserve of 128 MiB: that many slots left, no more.
+        assert_eq!(all - slots.len(), (43 << 20) / PAGE_BYTES);
+        assert_eq!(pool.used_slots() as usize, slots.len());
+        assert_eq!(pool.root_words(), 171 * MIB);
+        assert_eq!(pool.floor_for_root(512 * MIB), None, "more than the pool");
     }
 
     #[test]
@@ -475,9 +538,9 @@ mod tests {
                     records.len(),
                     groups.iter().map(|g| g.cluster_count as usize).sum()
                 );
-                assert!(records.iter().all(|p| {
-                    (2 * SLOT_WORDS..2 * SLOT_WORDS + page.words).contains(&p.value)
-                }));
+                assert!(records
+                    .iter()
+                    .all(|p| { (2 * SLOT_WORDS..2 * SLOT_WORDS + page.words).contains(&p.value) }));
             }
         }
     }
