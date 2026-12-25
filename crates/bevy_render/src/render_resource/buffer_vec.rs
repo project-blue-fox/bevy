@@ -532,6 +532,12 @@ where
         ))
     }
 
+    /// The bytes that the next upload writes.
+    #[cfg(test)]
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Returns the amount of space that the GPU will use before reallocating.
     #[inline]
     pub fn capacity(&self) -> usize {

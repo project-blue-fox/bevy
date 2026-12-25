@@ -336,6 +336,30 @@ fn calculate_contact_shadow(
     return 1.0;
 }
 
+/// The view space z of a world position.
+@if(!PREPASS_FRAGMENT)
+fn view_z_of(world_position: vec4<f32>) -> f32 {
+    return dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z
+    ), world_position);
+}
+
+/// Where the shadow of a point or spot light is looked up for a surface at `world_position`: `offset`
+/// (`PbrInput::shadow_receiver_offset`) towards the light, but never all the way to it.
+@if(!PREPASS_FRAGMENT && SHADOW_RECEIVER_OFFSET)
+fn clustered_light_shadow_position(
+    world_position: vec4<f32>,
+    offset: f32,
+    light_id: u32,
+) -> vec4<f32> {
+    let to_light = view_bindings::clustered_lights.data[light_id].position_radius.xyz - world_position.xyz;
+    let fraction = min(offset / max(length(to_light), 1e-4), 0.9);
+    return vec4<f32>(world_position.xyz + to_light * fraction, world_position.w);
+}
+
 @if(!PREPASS_FRAGMENT)
 fn apply_pbr_lighting(
     in: pbr_types::PbrInput,
@@ -458,12 +482,7 @@ fn apply_pbr_lighting(
 }
 }
 
-    let view_z = dot(vec4<f32>(
-        view_bindings::view.view_from_world[0].z,
-        view_bindings::view.view_from_world[1].z,
-        view_bindings::view.view_from_world[2].z,
-        view_bindings::view.view_from_world[3].z
-    ), in.world_position);
+    let view_z = view_z_of(in.world_position);
     let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, view_z, in.is_orthographic);
     var clusterable_object_index_ranges =
         clustering::unpack_clusterable_object_index_ranges(cluster_index);
@@ -488,10 +507,15 @@ fn apply_pbr_lighting(
         @else   // LIGHTMAP
         let enable_diffuse = true;
 
+        @if(SHADOW_RECEIVER_OFFSET)
+        let shadow_position = clustered_light_shadow_position(in.world_position, in.shadow_receiver_offset, light_id);
+        @else   // SHADOW_RECEIVER_OFFSET
+        let shadow_position = in.world_position;
+
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_point_shadow(light_id, in.world_position, in.world_normal, in.frag_coord.xy);
+            shadow = shadows::fetch_point_shadow(light_id, shadow_position, in.world_normal, in.frag_coord.xy);
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
@@ -499,7 +523,7 @@ fn apply_pbr_lighting(
                 (view_bindings::clustered_lights.data[light_id].flags &
                     mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
             let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz);
-            shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
+            shadow *= calculate_contact_shadow(shadow_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
         let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
@@ -542,13 +566,18 @@ fn apply_pbr_lighting(
         @else   // LIGHTMAP
         let enable_diffuse = true;
 
+        @if(SHADOW_RECEIVER_OFFSET)
+        let shadow_position = clustered_light_shadow_position(in.world_position, in.shadow_receiver_offset, light_id);
+        @else   // SHADOW_RECEIVER_OFFSET
+        let shadow_position = in.world_position;
+
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::clustered_lights.data[light_id].flags &
                     mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
             shadow = shadows::fetch_spot_shadow(
                 light_id,
-                in.world_position,
+                shadow_position,
                 in.world_normal,
                 view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
                 in.frag_coord.xy,
@@ -560,7 +589,7 @@ fn apply_pbr_lighting(
                 (view_bindings::clustered_lights.data[light_id].flags &
                     mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
             let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz);
-            shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
+            shadow *= calculate_contact_shadow(shadow_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
         let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
@@ -614,6 +643,18 @@ fn apply_pbr_lighting(
         @else   // LIGHTMAP
         let enable_diffuse = true;
 
+        @if(SHADOW_RECEIVER_OFFSET)
+        let shadow_position = vec4<f32>(
+            in.world_position.xyz + (*light).direction_to_light * in.shadow_receiver_offset,
+            in.world_position.w,
+        );
+        @else   // SHADOW_RECEIVER_OFFSET
+        let shadow_position = in.world_position;
+        @if(SHADOW_RECEIVER_OFFSET)
+        let shadow_view_z = view_z_of(shadow_position);
+        @else   // SHADOW_RECEIVER_OFFSET
+        let shadow_view_z = view_z;
+
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
@@ -626,7 +667,7 @@ fn apply_pbr_lighting(
                 masked = true;
             }
             if !masked {
-                shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+                shadow = shadows::fetch_directional_shadow(i, shadow_position, in.world_normal, shadow_view_z, in.frag_coord.xy);
             }
             shadow *= in.directional_shadow_factor;
         }
@@ -636,7 +677,7 @@ fn apply_pbr_lighting(
                 (view_bindings::lights.directional_lights[i].flags &
                     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
             let L = view_bindings::lights.directional_lights[i].direction_to_light;
-            shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
+            shadow *= calculate_contact_shadow(shadow_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
         @if(SUN_TRANSMITTANCE)
