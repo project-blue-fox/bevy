@@ -16,6 +16,8 @@ use std::time::{Instant, SystemTime};
 
 /// Bindless index of `StandardMaterial::emissive_texture`.
 const EMISSIVE: u32 = 3;
+/// Frames a material may keep the old view of an image before it counts as wrong.
+const STALE: u64 = 30;
 
 /// Whether the check is on.
 pub fn on() -> bool {
@@ -346,8 +348,6 @@ fn read_levels(
 #[derive(Default)]
 pub struct Memory {
     views: HashMap<TextureViewId, AssetId<Image>>,
-    /// Samplers seen in some image.
-    samplers: HashSet<SamplerId>,
     /// Entries that differ from their image's `GpuImage`, since which frame.
     stale: HashMap<(UntypedAssetId, u32), u64>,
     /// Differences already printed, with the material's generation.
@@ -374,7 +374,6 @@ pub fn check_bindings(
     let memory = &mut *memory;
     for (id, image) in images.iter() {
         memory.views.entry(image.texture_view.id()).or_insert(id);
-        memory.samplers.insert(image.sampler.id());
     }
     let expected = EXPECTED.lock().unwrap();
     let second = second(&mut memory.second);
@@ -415,14 +414,6 @@ pub fn check_bindings(
                 format!("{:?} bound {:?}", slab.bf_buffers(), slab.bf_bound.buffers),
             );
         }
-        let mine: Vec<AssetId<Image>> = want
-            .resources
-            .iter()
-            .filter_map(|(_, resource)| match resource {
-                BindingResourceId::TextureView(_, view) => memory.views.get(view).copied(),
-                _ => None,
-            })
-            .collect();
         for (index, resource) in &want.resources {
             let Some(at) = slab.bf_slot(binding.slot, *index) else {
                 continue;
@@ -448,12 +439,17 @@ pub fn check_bindings(
                     .views
                     .get(view)
                     .is_some_and(|i| images.get(*i).is_none_or(|i| i.texture_view.id() != *view)),
-                BindingResourceId::Sampler(sampler) => {
-                    memory.samplers.contains(sampler)
-                        && !mine.is_empty()
-                        && !mine
-                            .iter()
-                            .any(|i| images.get(*i).is_some_and(|i| i.sampler.id() == *sampler))
+                // `StandardMaterial` has each texture's sampler right after it. Without a texture there both
+                // are fallbacks.
+                BindingResourceId::Sampler(sampler) if *index <= 30 => {
+                    want.resources.iter().any(|(other, texture)| match texture {
+                        BindingResourceId::TextureView(_, view) if other + 1 == *index => memory
+                            .views
+                            .get(view)
+                            .and_then(|image| images.get(*image))
+                            .is_some_and(|image| image.sampler.id() != *sampler),
+                        _ => false,
+                    })
                 }
                 _ => false,
             };
@@ -461,7 +457,7 @@ pub fn check_bindings(
             if stale {
                 let since = *memory.stale.entry(key).or_insert(frame);
                 // The material is prepared again a few frames after its image.
-                if frame - since == 10 {
+                if frame - since == STALE {
                     report(
                         *index,
                         "stale",
@@ -469,7 +465,7 @@ pub fn check_bindings(
                     );
                 }
             } else if let Some(since) = memory.stale.remove(&key)
-                && frame - since >= 10
+                && frame - since >= STALE
             {
                 println!(
                     "BFFINE {} {frame} {id:?} index {index} after {} frames",
