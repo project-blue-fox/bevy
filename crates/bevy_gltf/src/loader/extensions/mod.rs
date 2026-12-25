@@ -7,12 +7,13 @@ mod khr_materials_specular;
 use alloc::sync::Arc;
 use async_lock::RwLock;
 
-use bevy_asset::{Handle, LoadContext};
+use bevy_asset::{Handle, LoadContext, RenderAssetUsages};
 use bevy_ecs::{
     entity::Entity,
     resource::Resource,
     world::{EntityWorldMut, World},
 };
+use bevy_image::ImageSamplerDescriptor;
 use bevy_mesh::{Mesh, MeshVertexAttribute};
 use bevy_tasks::{BoxedFuture, ConditionalSendFuture};
 use gltf::Node;
@@ -32,6 +33,21 @@ pub(crate) use self::{
 /// can be added by users and also passed to the glTF loader
 #[derive(Resource, Default)]
 pub struct GltfExtensionHandlers(pub Arc<RwLock<Vec<Box<dyn ErasedGltfExtensionHandler>>>>);
+
+/// An image as a glTF holds it, before it is decoded (see [`GltfExtensionHandler::on_encoded_image`]).
+#[derive(Clone, Copy, Debug)]
+pub struct EncodedImage<'a> {
+    /// The encoded file, for example a PNG.
+    pub bytes: &'a [u8],
+    /// What the glTF says the bytes are, for example `image/png`.
+    pub mime_type: &'a str,
+    /// Whether the loader would make a texture with an sRGB format of it: no material reads it as data.
+    pub is_srgb: bool,
+    /// The sampler the loader gives the image.
+    pub sampler: &'a ImageSamplerDescriptor,
+    /// The usages the loader gives the image.
+    pub asset_usage: RenderAssetUsages,
+}
 
 /// glTF Extensions can attach data to any objects in a glTF file.
 /// This is done by inserting data in the `extensions` sub-object, and
@@ -107,6 +123,23 @@ pub trait GltfExtensionHandler: Send + Sync + 'static {
         named_animations: &HashMap<Box<str>, Handle<AnimationClip>>,
         animation_roots: &HashSet<usize>,
     ) {
+    }
+
+    /// Called with each image inside the glTF itself (a buffer view or a data URI) before it is decoded. An
+    /// extension that has the finished image already, from a cache of its own for example, returns it: the
+    /// loader then neither decodes the bytes nor calls [`on_image`](Self::on_image) for that texture. The
+    /// first extension that returns one wins. It runs on the task that would decode the image, after
+    /// [`on_root`](Self::on_root) and before [`on_texture`](Self::on_texture).
+    #[expect(
+        unused,
+        reason = "default trait implementations do not use the arguments because they are no-ops"
+    )]
+    fn on_encoded_image(
+        &self,
+        gltf_texture: &gltf::Texture,
+        encoded: &EncodedImage,
+    ) -> Option<bevy_image::Image> {
+        None
     }
 
     /// Called with each image the loader decoded from the glTF itself (a buffer view or a data URI),
@@ -321,6 +354,13 @@ pub trait ErasedGltfExtensionHandler: Send + Sync + 'static {
         animation_roots: &HashSet<usize>,
     );
 
+    /// Called with an image before it is decoded; one that is returned is used as it is
+    fn on_encoded_image(
+        &self,
+        gltf_texture: &gltf::Texture,
+        encoded: &EncodedImage,
+    ) -> Option<bevy_image::Image>;
+
     /// Called with an image the loader decoded, before it becomes an asset
     fn on_image(&self, gltf_texture: &gltf::Texture, image: &mut bevy_image::Image);
 
@@ -451,6 +491,14 @@ impl<H: GltfExtensionHandler> ErasedGltfExtensionHandler for H {
             named_animations,
             animation_roots,
         );
+    }
+
+    fn on_encoded_image(
+        &self,
+        gltf_texture: &gltf::Texture,
+        encoded: &EncodedImage,
+    ) -> Option<bevy_image::Image> {
+        Self::on_encoded_image(self, gltf_texture, encoded)
     }
 
     fn on_image(&self, gltf_texture: &gltf::Texture, image: &mut bevy_image::Image) {
