@@ -59,7 +59,8 @@ pub struct SurfaceWetness(pub f32);
 
 /// A camera that shows every surface dry, whatever [`SurfaceWetness`] says.
 ///
-/// For pictures that outlast the weather: thumbnails, impostor atlases and other bakes.
+/// For pictures that must not depend on the weather: previews, inventory pictures, thumbnails,
+/// impostor atlases and other bakes.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Reflect)]
 #[reflect(Component, Default, Clone, PartialEq)]
 pub struct DrySurfaces;

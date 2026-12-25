@@ -1531,3 +1531,59 @@ pub fn prepare_view_targets(
         });
     }
 }
+
+#[cfg(test)]
+mod uniform_layout_tests {
+    use super::*;
+    use crate::render_resource::{encase, ShaderSize};
+
+    #[test]
+    fn dry_surfaces_takes_no_room_of_its_own() {
+        let zero = Mat4::ZERO;
+        let uniform = ViewUniform {
+            clip_from_world: zero,
+            unjittered_clip_from_world: zero,
+            world_from_clip: zero,
+            world_from_view: zero,
+            view_from_world: zero,
+            clip_from_view: zero,
+            view_from_clip: zero,
+            world_position: Vec3::ZERO,
+            exposure: 0.0,
+            viewport: Vec4::ZERO,
+            main_pass_viewport: Vec4::ZERO,
+            frustum: [Vec4::ZERO; 6],
+            lod_view_world_position: Vec3::ZERO,
+            color_grading: ColorGradingUniform {
+                balance: Mat3::ZERO,
+                saturation: Vec3::ZERO,
+                contrast: Vec3::ZERO,
+                gamma: Vec3::ZERO,
+                gain: Vec3::ZERO,
+                lift: Vec3::ZERO,
+                midtone_range: Vec2::ZERO,
+                exposure: 0.0,
+                hue: 0.0,
+                post_saturation: 0.0,
+            },
+            mip_bias: f32::from_bits(0x1111_1111),
+            frame_count: 0x2222_2222,
+            dry_surfaces: 0x3333_3333,
+        };
+        let mut buffer = encase::UniformBuffer::new(Vec::<u8>::new());
+        buffer.write(&uniform).unwrap();
+        let bytes = buffer.into_inner();
+        let offset_of = |marker: u32| bytes.windows(4).position(|w| w == marker.to_le_bytes());
+        // Without the field the view is as large and `mip_bias` and `frame_count` lie where they
+        // do here.
+        assert_eq!(
+            (
+                ViewUniform::SHADER_SIZE.get(),
+                offset_of(0x1111_1111),
+                offset_of(0x2222_2222),
+                offset_of(0x3333_3333),
+            ),
+            (784, Some(768), Some(772), Some(776))
+        );
+    }
+}
