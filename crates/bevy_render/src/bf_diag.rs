@@ -135,7 +135,7 @@ impl MaterialBindlessSlab {
     fn bf_buffers(&self) -> Vec<Option<BufferId>> {
         let tables = self.bindless_index_tables.iter().map(|t| t.buffer.buffer());
         let mut data: Vec<_> = self.data_buffers.iter().collect();
-        data.sort_by_key(|(index, _)| **index);
+        data.sort_by_key(|(index, _)| index.0);
         tables
             .chain(data.into_iter().map(|(_, d)| d.buffer.buffer()))
             .map(|b| b.map(Buffer::id))
