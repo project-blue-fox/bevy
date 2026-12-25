@@ -535,12 +535,6 @@ pub fn init_solari_lighting_pipelines(
             }
         }
         shader_defs.extend_from_slice(&extra_shader_defs);
-        // Temporary measurement switches: BLUEFOX_RTDIAG=<mode>,<ray offset in mm>.
-        let diag = std::env::var("BLUEFOX_RTDIAG").unwrap_or_default();
-        let mut diag = diag.split(',').map(|v| v.parse::<u32>().ok());
-        let (mode, tmin) = (diag.next().flatten().unwrap_or(0), diag.next().flatten().unwrap_or(1));
-        shader_defs.push(ShaderDefVal::UInt("RTDIAG_MODE".into(), mode));
-        shader_defs.push(ShaderDefVal::UInt("RTDIAG_TMIN_MM".into(), tmin));
         shader_defs.push("RTDIAG".into());
 
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {

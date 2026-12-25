@@ -5,6 +5,7 @@ use bevy_pbr::{deferred::SkipDeferredLighting, RequestStandInGroups, ViewStandIn
 use bevy_render::{sync_world::RenderEntity, MainWorld};
 
 pub fn extract_solari_lighting(mut main_world: ResMut<MainWorld>, mut commands: Commands) {
+    commands.insert_resource(main_world.resource::<super::RtDiag>().clone());
     let mut cameras_3d = main_world.query::<(RenderEntity, &Camera, Option<&mut SolariLighting>)>();
 
     for (entity, camera, solari_lighting) in cameras_3d.iter_mut(&mut main_world) {

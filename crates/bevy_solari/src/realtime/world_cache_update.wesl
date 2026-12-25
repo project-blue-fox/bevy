@@ -3,7 +3,7 @@ import bevy_pbr::render::utils::{rand_f, rand_range_u, sample_cosine_hemisphere}
 import bevy_render::maths::PI;
 import package::realtime::presample_light_tiles::unpack_resolved_light_sample;
 import package::scene::sampling::{calculate_resolved_light_contribution, is_finite3, trace_visibility, sample_environment_map_light};
-import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN};
+import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN, RAY_MASK};
 import package::realtime::world_cache_query::query_world_cache;
 import package::realtime::bindings::{
     light_tile_resolved_samples,
@@ -16,6 +16,8 @@ enable wgpu_ray_query;
 
 @compute @workgroup_size(64, 1, 1)
 fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) active_cell_id: vec3<u32>) {
+    RAY_T_MIN = constants.diag_tmin;
+    RAY_MASK = constants.diag_mask;
     if active_cell_id.x >= world_cache.active_cells_count { return; }
 
     let cell_index = world_cache.active_cell_indices[active_cell_id.x];
@@ -31,6 +33,8 @@ fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
 
 @compute @workgroup_size(64, 1, 1)
 fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) active_cell_id: vec3<u32>) {
+    RAY_T_MIN = constants.diag_tmin;
+    RAY_MASK = constants.diag_mask;
     if active_cell_id.x >= world_cache.active_cells_count { return; }
 
     let cell_index = world_cache.active_cell_indices[active_cell_id.x];

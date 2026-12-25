@@ -75,6 +75,10 @@ struct SolariLightingUniforms {
     world_cache_position_lod_scale: f32,
     frame_rng: u32,
     reset: u32,
+    diag_mode: u32,
+    diag_tmin: f32,
+    diag_mask: u32,
+    diag_pad: u32,
 }
 
 impl SolariLightingUniforms {
@@ -92,6 +96,10 @@ impl SolariLightingUniforms {
             world_cache_position_lod_scale: settings.world_cache_position_lod_scale,
             frame_rng: frame_count.wrapping_mul(5782582),
             reset: (settings.reset || force_reset) as u32,
+            diag_mode: 0,
+            diag_tmin: 0.001,
+            diag_mask: 0xFF,
+            diag_pad: 0,
         }
     }
 }
@@ -146,6 +154,7 @@ pub fn prepare_solari_lighting_resources(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     frame_count: Res<FrameCount>,
+    diag: Res<super::RtDiag>,
     mut commands: Commands,
 ) {
     for query_item in &query {
@@ -172,8 +181,9 @@ pub fn prepare_solari_lighting_resources(
         let reusable = solari_lighting_resources.filter(|r| {
             r.view_size == view_size && r.reservoirs.is_some() == solari_lighting.restir
         });
-        let uniforms =
+        let mut uniforms =
             SolariLightingUniforms::new(solari_lighting, frame_count.0, reusable.is_none());
+        (uniforms.diag_mode, uniforms.diag_tmin, uniforms.diag_mask) = (diag.mode, diag.tmin, diag.mask);
 
         if let Some(solari_lighting_resources) = reusable {
             // The constants uniform can change every frame, so always upload it.

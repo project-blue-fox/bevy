@@ -1,5 +1,6 @@
 import package::scene::bindings::set_stand_in_view;
-@if(RTDIAG) import package::scene::bindings::{trace_ray, trace_ray_once, geometry_ids, transforms, load_vertices, transform_positions, stand_in_pixel_group, RAY_T_MIN};
+@if(RTDIAG) import package::scene::bindings::{trace_ray, trace_ray_once, geometry_ids, transforms, load_vertices, transform_positions, stand_in_pixel_group};
+import package::scene::bindings::{RAY_T_MIN, RAY_MASK};
 @if(RTDIAG) import bevy_pbr::render::utils::sample_cosine_hemisphere;
 @if(RTDIAG) import bevy_render::maths::affine3_to_square;
 import package::realtime::gbuffer_utils::gpixel_resolve;
@@ -13,6 +14,8 @@ enable wgpu_ray_query;
 
 @compute @workgroup_size(8, 8, 1)
 fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
+    RAY_T_MIN = constants.diag_tmin;
+    RAY_MASK = constants.diag_mask;
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
     set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w, textureLoad(stand_in_groups, global_id.xy, 0).r);
 
@@ -60,7 +63,7 @@ fn rtdiag_back_face(instance: u32, primitive: u32, direction: vec3<f32>) -> bool
 
 @if(RTDIAG)
 fn rtdiag_store(pixel: vec2<u32>, position: vec3<f32>, normal: vec3<f32>, rng: ptr<function, u32>) {
-    let mode = constants::RTDIAG_MODE;
+    let mode = constants.diag_mode;
     if mode == 0u { return; }
     var class_id = 0u;
     let to = position - view.world_position;

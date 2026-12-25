@@ -102,8 +102,8 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 @group(0) @binding(17) var environment_map_sampler: sampler;
 @group(0) @binding(18) var<storage> environment_map_light: EnvironmentMapLight;
 
-@if(RTDIAG) const RAY_T_MIN = f32(constants::RTDIAG_TMIN_MM) * 0.001f;
-@else const RAY_T_MIN = 0.001f;
+var<private> RAY_T_MIN: f32 = 0.001f;
+var<private> RAY_MASK: u32 = 0xFFu;
 const RAY_T_MAX = 100000.0f;
 
 const RAY_NO_CULL = 0xFFu;
@@ -160,7 +160,7 @@ fn stand_in_origin_on_group(group: u32) {
 }
 
 fn trace_ray_once(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
-    let ray = RayDesc(ray_flag, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
+    let ray = RayDesc(ray_flag, RAY_MASK, ray_t_min, ray_t_max, ray_origin, ray_direction);
     var rq: ray_query;
     rayQueryInitialize(&rq, tlas, ray);
     rayQueryProceed(&rq);
@@ -168,7 +168,7 @@ fn trace_ray_once(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f3
 }
 
 fn trace_ray_once_previous_frame(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
-    let ray = RayDesc(ray_flag, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
+    let ray = RayDesc(ray_flag, RAY_MASK, ray_t_min, ray_t_max, ray_origin, ray_direction);
     var rq: ray_query;
     rayQueryInitialize(&rq, previous_frame_tlas, ray);
     rayQueryProceed(&rq);

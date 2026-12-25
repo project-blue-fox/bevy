@@ -62,6 +62,10 @@ struct SolariLightingSettings {
     world_cache_position_lod_scale: f32,
     frame_rng: u32,
     reset: u32,
+    diag_mode: u32,
+    diag_tmin: f32,
+    diag_mask: u32,
+    diag_pad: u32,
 }
 
 /// Don't adjust the size of this struct without also adjusting `prepare::RESOLVED_LIGHT_SAMPLE_STRUCT_SIZE`.

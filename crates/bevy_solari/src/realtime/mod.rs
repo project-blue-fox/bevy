@@ -21,7 +21,7 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::Has,
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectResource},
     schedule::IntoScheduleConfigs,
     system::{Commands, Query},
 };
@@ -60,6 +60,7 @@ impl Plugin for SolariLightingPlugin {
         load_shader_library!(app, "resolve_dlss_rr_textures.wesl");
 
         app.insert_resource(DefaultOpaqueRendererMethod::deferred());
+        app.init_resource::<RtDiag>().register_type::<RtDiag>();
     }
 
     fn finish(&self, app: &mut App) {
@@ -99,6 +100,23 @@ impl Plugin for SolariLightingPlugin {
                     .before(main_opaque_pass_3d)
                     .in_set(Core3dSystems::MainPass),
             );
+    }
+}
+
+/// Temporary measurement switches, changed over the remote protocol (never merge).
+#[derive(bevy_ecs::resource::Resource, Reflect, Clone)]
+#[reflect(Resource, Default, Clone)]
+pub struct RtDiag {
+    pub mode: u32,
+    /// Ray offset and `t_min` in metres.
+    pub tmin: f32,
+    /// Instance mask of every ray; 0 hits nothing.
+    pub mask: u32,
+}
+
+impl Default for RtDiag {
+    fn default() -> Self {
+        Self { mode: 0, tmin: 0.001, mask: 0xFF }
     }
 }
 
