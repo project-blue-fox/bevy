@@ -94,6 +94,8 @@ struct View {
     color_grading: ColorGrading,
     mip_bias: f32,
     frame_count: u32,
+    /// Not 0 for a camera with `DrySurfaces`: it shows every surface dry.
+    dry_surfaces: u32,
 };
 
 // -----------------
