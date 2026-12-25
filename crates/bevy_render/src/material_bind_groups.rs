@@ -542,6 +542,7 @@ impl Plugin for MaterialBindGroupPlugin {
                 (
                     prepare_material_bind_groups,
                     write_material_bind_group_buffers,
+                    bf_check_bindings,
                 )
                     .chain()
                     .in_set(RenderSystems::PrepareBindGroups),
@@ -1660,6 +1661,7 @@ impl MaterialBindlessSlab {
         let required_binding_array_size = if render_device
             .features()
             .contains(WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY)
+            && std::env::var_os("BF_SLAB_LIMIT").is_none()
         {
             None
         } else {
@@ -2717,6 +2719,86 @@ pub fn prepare_material_bind_groups(
     }
 }
 
+static BF_EXPECTED: std::sync::LazyLock<
+    std::sync::Mutex<
+        HashMap<UntypedAssetId, (TypeId, Vec<(u32, BindingResourceId)>, Vec<(u32, Vec<u8>)>)>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Temporary: compares every slab with what its materials were prepared with.
+pub fn bf_check_bindings(
+    allocators: Res<MaterialBindGroupAllocators>,
+    bindings: Res<RenderMaterialBindings>,
+    mut frame: bevy_ecs::system::Local<u64>,
+) {
+    if std::env::var_os("BF_CHECK").is_none() {
+        return;
+    }
+    *frame += 1;
+    let expected = BF_EXPECTED.lock().unwrap();
+    let (mut checked, mut wrong, mut slabs) = (0, 0, 0);
+    for (_, allocator) in allocators.iter() {
+        slabs += allocator.slab_count();
+    }
+    for (id, binding) in bindings.iter() {
+        let Some((type_id, resources, data)) = expected.get(id) else {
+            continue;
+        };
+        let Some(MaterialBindGroupAllocator::Bindless(allocator)) = allocators.get(type_id) else {
+            continue;
+        };
+        let slab = &allocator.slabs[binding.group.0 as usize];
+        checked += 1;
+        if slab.bind_group.is_none() {
+            println!("BFWRONG {} no bind group {id:?}", *frame);
+        }
+        for (index, want) in resources {
+            let index = BindlessIndex(*index);
+            let Some(slot) = slab
+                .get_bindless_index_table(index)
+                .and_then(|t| t.get_binding(binding.slot, index))
+            else {
+                continue;
+            };
+            let found = match want {
+                BindingResourceId::TextureView(dimension, _) => slab
+                    .textures
+                    .get(&BindlessResourceType::from(*dimension))
+                    .is_some_and(|a| a.slot_references(slot, *want)),
+                BindingResourceId::Sampler(_) => {
+                    slab.samplers.values().any(|a| a.slot_references(slot, *want))
+                }
+                _ => true,
+            };
+            if !found {
+                wrong += 1;
+                println!("BFWRONG {} {id:?} {binding:?} index {index:?} slot {slot}", *frame);
+            }
+        }
+        for (index, want) in data {
+            let index = BindlessIndex(*index);
+            let Some(slot) = slab
+                .get_bindless_index_table(index)
+                .and_then(|t| t.get_binding(binding.slot, index))
+            else {
+                continue;
+            };
+            let Some(buffer) = slab.data_buffers.get(&index) else {
+                continue;
+            };
+            let size = buffer.aligned_element_size as usize;
+            let start = slot as usize * size;
+            if buffer.buffer.values()[start..start + size] != want[..] {
+                wrong += 1;
+                println!("BFWRONG {} {id:?} data differs", *frame);
+            }
+        }
+    }
+    if *frame % 300 == 0 {
+        println!("BFCHECK frame {} materials {checked} wrong {wrong} slabs {slabs}", *frame);
+    }
+}
+
 /// Uploads the contents of all buffers that the [`MaterialBindGroupAllocator`]
 /// manages to the GPU.
 ///
@@ -2806,13 +2888,22 @@ impl RenderMaterialBindings {
                             let new_binding = bind_group_allocator
                                 .allocate_unprepared(&mut self.bind_group_builder, material_layout);
                             *occupied_entry.get_mut() = new_binding;
+                            if std::env::var_os("BF_LOG_SLAB").is_some() {
+                                println!("BFALLOC move {:?} {}/{} -> {}/{}", material_id, old_binding.group.0, old_binding.slot.0, new_binding.group.0, new_binding.slot.0);
+                            }
                             Ok(new_binding)
                         }
                     }
-                    Entry::Vacant(vacant_entry) => Ok(*vacant_entry.insert(
-                        bind_group_allocator
-                            .allocate_unprepared(&mut self.bind_group_builder, material_layout),
-                    )),
+                    Entry::Vacant(vacant_entry) => {
+                        let binding = *vacant_entry.insert(
+                            bind_group_allocator
+                                .allocate_unprepared(&mut self.bind_group_builder, material_layout),
+                        );
+                        if std::env::var_os("BF_LOG_SLAB").is_some() {
+                            println!("BFALLOC new {:?} {}/{}", material_id, binding.group.0, binding.slot.0);
+                        }
+                        Ok(binding)
+                    }
                 }
             }
             Err(AsBindGroupError::RetryNextUpdate) => {
@@ -2845,6 +2936,34 @@ impl RenderMaterialBindings {
             Err(other) => Err(PrepareAssetError::AsBindGroupError(other)),
         };
 
+        if result.is_ok() && std::env::var_os("BF_CHECK").is_some() {
+            let expected = self
+                .bind_group_builder
+                .binding_resources
+                .iter()
+                .filter(|(_, r)| !matches!(r, UnpreparedBindingResource::Data(_)))
+                .map(|(index, r)| (*index, BindingResourceId::from(r)))
+                .collect();
+            let data = self
+                .bind_group_builder
+                .binding_resources
+                .iter()
+                .filter_map(|(index, r)| match r {
+                    UnpreparedBindingResource::Data(range) => Some((
+                        *index,
+                        self.bind_group_builder.data_buffer
+                            [(range.start as usize)..(range.end as usize)]
+                            .to_vec(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            BF_EXPECTED
+                .lock()
+                .unwrap()
+                .insert(material_id.into(), (TypeId::of::<M>(), expected, data));
+        }
+
         // Clear out the bind group builder (but retain its heap allocations; we
         // don't want to allocate here).
         self.bind_group_builder.clear();
@@ -2863,6 +2982,9 @@ impl RenderMaterialBindings {
         if let Some(material_binding_id) = self.remove(&source_asset.untyped()) {
             let bind_group_allocator = bind_group_allocators.get_mut(&TypeId::of::<M>()).unwrap();
             bind_group_allocator.free(material_binding_id);
+            if std::env::var_os("BF_LOG_SLAB").is_some() {
+                println!("BFALLOC free {:?} {}/{}", source_asset, material_binding_id.group.0, material_binding_id.slot.0);
+            }
         }
     }
 }

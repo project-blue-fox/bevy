@@ -1108,7 +1108,7 @@ impl AsBindGroupShaderType<StandardMaterialUniform> for StandardMaterial {
         if self.base_color_texture.is_some() {
             flags |= StandardMaterialFlags::BASE_COLOR_TEXTURE;
         }
-        if self.emissive_texture.is_some() {
+        if self.emissive_texture.is_some() && std::env::var_os("BF_EMISSIVE_WHITE").is_none() {
             flags |= StandardMaterialFlags::EMISSIVE_TEXTURE;
         }
         if let Some(handle) = &self.metallic_roughness_texture {

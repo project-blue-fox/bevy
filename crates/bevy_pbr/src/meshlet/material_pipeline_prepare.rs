@@ -77,6 +77,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         With<Camera3d>,
     >,
 ) {
+    let mut bf_skipped: Vec<(u32, u32)> = Vec::new();
     let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
 
     for (
@@ -278,12 +279,21 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             else {
                 continue;
             };
-            let Some(bind_group) = material_bind_group.bind_group() else {
+            let group = material.binding.group.0;
+            let skip_test = std::env::var_os("BF_SKIP_ODD").is_some() && group % 2 == 1;
+            let Some(bind_group) = material_bind_group.bind_group().filter(|_| !skip_test) else {
+                bf_skipped.push((group, material_id));
                 continue;
             };
 
             materials.push((material_id, pipeline_id, (*bind_group).clone()));
         }
+    }
+    if std::env::var_os("BF_LOG_SLAB").is_some() && !bf_skipped.is_empty() {
+        let mut groups: Vec<u32> = bf_skipped.iter().map(|s| s.0).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        println!("BFSKIP main pass skips {} materials of groups {groups:?}", bf_skipped.len());
     }
 }
 
