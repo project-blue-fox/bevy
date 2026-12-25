@@ -9,7 +9,7 @@ import package::realtime::gbuffer_utils::{gpixel_resolve, permute_pixel, pixel_d
 import package::realtime::initial_path::{generate_initial_path, InitialSamplingResult};
 import package::realtime::bindings::{depth_buffer, stand_in_groups, empty_reservoir, gbuffer, reservoir_is_finite, load_motion_vector, previous_depth_buffer, previous_gbuffer, previous_view, reservoirs_a, reservoirs_b, Reservoir, constants, view, view_output};
 import package::scene::sampling::{balance_heuristic, calculate_resolved_light_contribution, is_finite3, isinf, isnan, LightSample, NULL_LIGHT_ID, power_heuristic, resolve_light_sample, ResolvedLightSample, trace_visibility, trace_visibility_previous_frame};
-import package::scene::bindings::{light_sources, LIGHT_NOT_PRESENT_THIS_FRAME, previous_frame_light_id_translations, RAY_T_MAX, RAY_T_MIN, RAY_MASK, ResolvedMaterial};
+import package::scene::bindings::{light_sources, LIGHT_NOT_PRESENT_THIS_FRAME, previous_frame_light_id_translations, RAY_T_MAX, RAY_T_MIN, RAY_MASK, RTDIAG_FACING, ResolvedMaterial};
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
 enable wgpu_ray_query;
@@ -20,6 +20,7 @@ const SPATIAL_REUSE_RADIUS_PIXELS = 30.0;
 fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
     RAY_T_MIN = constants.diag_tmin;
     RAY_MASK = constants.diag_mask;
+    RTDIAG_FACING = (constants.diag_mask & 0x100u) != 0u;
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
     set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w, textureLoad(stand_in_groups, global_id.xy, 0).r);
 
@@ -73,6 +74,7 @@ fn store_reservoir_a(pixel_index: u32, reservoir: Reservoir) {
 fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
     RAY_T_MIN = constants.diag_tmin;
     RAY_MASK = constants.diag_mask;
+    RTDIAG_FACING = (constants.diag_mask & 0x100u) != 0u;
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
     set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w, textureLoad(stand_in_groups, global_id.xy, 0).r);
 

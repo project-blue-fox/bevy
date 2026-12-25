@@ -4,7 +4,7 @@ import bevy_pbr::render::pbr_functions::calculate_F0_dielectric;
 import bevy_pbr::render::utils::{rand_f, sample_cosine_hemisphere};
 import bevy_render::maths::{PI, orthonormalize};
 import package::scene::sampling::{sample_ggx_vndf, ggx_vndf_pdf, ggx_vndf_sample_invalid};
-import package::scene::bindings::{ResolvedMaterial, MIRROR_ROUGHNESS_THRESHOLD, brdf_dfg_lut, brdf_dfg_lut_sampler};
+import package::scene::bindings::{ResolvedMaterial, MIRROR_ROUGHNESS_THRESHOLD, RTDIAG_FACING, brdf_dfg_lut, brdf_dfg_lut_sampler};
 
 enable wgpu_ray_query;
 
@@ -49,11 +49,12 @@ fn evaluate_and_sample_brdf(
     rng: ptr<function, u32>,
 ) -> EvaluateAndSampleBrdfResult {
     let NdotV = dot(world_normal, wo);
-    if NdotV < 0.0001 { return EvaluateAndSampleBrdfResult(vec3(0.0), vec3(0.0), 0.0, false); }
+    if NdotV < 0.0001 && !RTDIAG_FACING { return EvaluateAndSampleBrdfResult(vec3(0.0), vec3(0.0), 0.0, false); }
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
     let rho = lobe_reflectances(F0_metal, F0_dielectric, material, F_ab);
-    let specular_weight = specular_lobe_sampling_probability(rho, material.perceptual_roughness);
+    var specular_weight = specular_lobe_sampling_probability(rho, material.perceptual_roughness);
+    if NdotV < 0.0001 { specular_weight = 0.0; }
     let diffuse_weight = 1.0 - specular_weight;
 
     let TBN = orthonormalize(world_normal);
@@ -107,7 +108,7 @@ fn evaluate_brdf(
 fn evaluate_diffuse_brdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>, material: ResolvedMaterial, F_ab: vec2<f32>) -> vec3<f32> {
     let NdotL = dot(world_normal, wi);
     let NdotV = dot(world_normal, wo);
-    if NdotL < 0.0001 || NdotV < 0.0001 { return vec3(0.0); }
+    if NdotL < 0.0001 || (NdotV < 0.0001 && !RTDIAG_FACING) { return vec3(0.0); }
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
     let rho = lobe_reflectances(F0_metal, F0_dielectric, material, F_ab);
@@ -119,8 +120,9 @@ fn evaluate_specular_brdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>,
     let NdotL = dot(world_normal, wi);
     let NdotH = min(dot(world_normal, H), 1.0);
     let LdotH = dot(wi, H);
-    let NdotV = dot(world_normal, wo);
-    if NdotL < 0.0001 || NdotH < 0.0001 || LdotH < 0.0001 || NdotV < 0.0001 { return vec3(0.0); }
+    var NdotV = dot(world_normal, wo);
+    if NdotL < 0.0001 || NdotH < 0.0001 || LdotH < 0.0001 || (NdotV < 0.0001 && !RTDIAG_FACING) { return vec3(0.0); }
+    NdotV = max(NdotV, 0.0001);
 
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
@@ -150,7 +152,8 @@ fn brdf_pdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>, material: Res
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
     let rho = lobe_reflectances(F0_metal, F0_dielectric, material, F_ab);
-    let specular_weight = specular_lobe_sampling_probability(rho, material.perceptual_roughness);
+    var specular_weight = specular_lobe_sampling_probability(rho, material.perceptual_roughness);
+    if dot(world_normal, wo) < 0.0001 && RTDIAG_FACING { specular_weight = 0.0; }
     let diffuse_weight = 1.0 - specular_weight;
 
     let TBN = orthonormalize(world_normal);

@@ -104,6 +104,7 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 
 var<private> RAY_T_MIN: f32 = 0.001f;
 var<private> RAY_MASK: u32 = 0xFFu;
+var<private> RTDIAG_FACING: bool = false;
 const RAY_T_MAX = 100000.0f;
 
 const RAY_NO_CULL = 0xFFu;

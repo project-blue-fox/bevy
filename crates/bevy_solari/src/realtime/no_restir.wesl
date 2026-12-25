@@ -1,6 +1,6 @@
 import package::scene::bindings::set_stand_in_view;
 @if(RTDIAG) import package::scene::bindings::{trace_ray, trace_ray_once, geometry_ids, transforms, load_vertices, transform_positions, stand_in_pixel_group};
-import package::scene::bindings::{RAY_T_MIN, RAY_MASK};
+import package::scene::bindings::{RAY_T_MIN, RAY_MASK, RTDIAG_FACING};
 @if(RTDIAG) import bevy_pbr::render::utils::sample_cosine_hemisphere;
 @if(RTDIAG) import bevy_render::maths::affine3_to_square;
 import package::realtime::gbuffer_utils::gpixel_resolve;
@@ -16,6 +16,7 @@ enable wgpu_ray_query;
 fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
     RAY_T_MIN = constants.diag_tmin;
     RAY_MASK = constants.diag_mask;
+    RTDIAG_FACING = (constants.diag_mask & 0x100u) != 0u;
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
     set_stand_in_view(view.world_position, view.clip_from_view, view.main_pass_viewport.w, textureLoad(stand_in_groups, global_id.xy, 0).r);
 
@@ -81,6 +82,12 @@ fn rtdiag_store(pixel: vec2<u32>, position: vec3<f32>, normal: vec3<f32>, rng: p
             if hit.kind == RAY_QUERY_INTERSECTION_NONE { open += 1.0 / 32.0; }
         }
         textureStore(view_output, pixel, vec4(vec3(open), 1.0));
+        return;
+    }
+    if mode == 7u {
+        // Red: the normal faces away from the camera.
+        let facing = dot(normal, normalize(view.world_position - position));
+        textureStore(view_output, pixel, vec4(select(vec3(0.6), vec3(1.0, 0.0, 0.0), facing < 0.0001), 1.0));
         return;
     }
     var class_id = 0u;
