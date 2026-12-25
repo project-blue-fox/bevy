@@ -163,9 +163,14 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     // See https://github.com/gfx-rs/naga/issues/2416
     let prev_model = mesh_functions::get_previous_world_from_local(vertex_no_morph.instance_index);
 
+@if(VERTEX_PREVIOUS_POSITIONS && !SKINNED && !MORPH_TARGETS)
+    let prev_position = vertex_no_morph.previous_position;
+@else
+    let prev_position = prev_vertex.position;
+
     out.previous_world_position = mesh_functions::mesh_position_local_to_world(
         prev_model,
-        vec4<f32>(prev_vertex.position, 1.0)
+        vec4<f32>(prev_position, 1.0)
     );
 }
 

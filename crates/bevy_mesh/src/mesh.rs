@@ -402,6 +402,16 @@ impl Mesh {
     pub const ATTRIBUTE_JOINT_INDEX: MeshVertexAttribute =
         MeshVertexAttribute::new("Vertex_JointIndex", 7, VertexFormat::Uint16x4);
 
+    /// Where the vertex was in the last frame, in the mesh's space: for a mesh whose vertices are rewritten on the CPU
+    /// every frame (cloth, soft bodies). The motion vector prepass places the vertex of last frame there instead of at
+    /// [`Self::ATTRIBUTE_POSITION`], which would say the surface stood still. Whoever writes the positions writes this
+    /// too, and makes the two equal once the mesh stops changing. Ignored on skinned and morphed meshes, which bring
+    /// their own last pose.
+    ///
+    /// The format of this attribute is [`VertexFormat::Float32x3`].
+    pub const ATTRIBUTE_PREVIOUS_POSITION: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_PreviousPosition", 3_141_592_653, VertexFormat::Float32x3);
+
     /// The first index that can be used for custom vertex attributes.
     /// Only the attributes with an index below this are used by Bevy.
     pub const FIRST_AVAILABLE_CUSTOM_ATTRIBUTE: u64 = 8;
