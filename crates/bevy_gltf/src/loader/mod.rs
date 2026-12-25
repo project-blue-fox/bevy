@@ -255,7 +255,7 @@ impl GltfLoader {
         load_context: &'b mut LoadContext<'c>,
         settings: &'b GltfLoaderSettings,
     ) -> Result<Gltf, GltfError> {
-        let gltf = if settings.validate {
+        let mut gltf = if settings.validate {
             gltf::Gltf::from_slice(bytes)?
         } else {
             gltf::Gltf::from_slice_without_validation(bytes)?
@@ -280,7 +280,13 @@ impl GltfLoader {
                 "Gltf file name invalid",
             ))))?
             .to_string();
-        let buffer_data = load_buffers(&gltf, load_context).await?;
+        // Often most of the file: only copied for a source that is kept whole.
+        let blob = if settings.include_source {
+            gltf.blob.clone()
+        } else {
+            gltf.blob.take()
+        };
+        let buffer_data = load_buffers(&gltf, blob, load_context).await?;
 
         let linear_textures = get_linear_textures(&gltf.document);
 
@@ -1942,11 +1948,14 @@ fn load_node(
 /// Loads the raw glTF buffer data for a specific glTF file.
 async fn load_buffers(
     gltf: &gltf::Gltf,
+    mut blob: Option<Vec<u8>>,
     load_context: &mut LoadContext<'_>,
 ) -> Result<Vec<Vec<u8>>, GltfError> {
     const VALID_MIME_TYPES: &[&str] = &["application/octet-stream", "application/gltf-buffer"];
 
     let mut buffer_data = Vec::new();
+    // The buffer that got the binary chunk.
+    let mut bin = None;
     for buffer in gltf.buffers() {
         match buffer.source() {
             gltf::buffer::Source::Uri(uri) => {
@@ -1971,11 +1980,14 @@ async fn load_buffers(
                 buffer_data.push(buffer_bytes);
             }
             gltf::buffer::Source::Bin => {
-                if let Some(blob) = gltf.blob.as_deref() {
-                    buffer_data.push(blob.into());
-                } else {
-                    return Err(GltfError::MissingBlob);
-                }
+                // Only a further buffer without a URI needs a copy.
+                let bytes = match (blob.take(), bin) {
+                    (Some(blob), _) => blob,
+                    (None, Some(first)) => Vec::clone(&buffer_data[first]),
+                    (None, None) => return Err(GltfError::MissingBlob),
+                };
+                bin.get_or_insert(buffer_data.len());
+                buffer_data.push(bytes);
             }
         }
     }
