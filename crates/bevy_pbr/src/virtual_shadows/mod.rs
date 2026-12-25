@@ -74,6 +74,8 @@ use bevy_shader::{load_shader_library, ShaderDefVal};
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::default;
 
+#[cfg(test)]
+mod filter_model;
 pub(crate) mod material_changes;
 #[cfg(test)]
 mod model;
@@ -83,7 +85,8 @@ mod timers;
 
 pub use projection::{
     virtual_shadow_projection, ViewVirtualShadowMask, ViewVirtualShadowMaskTexture,
-    VirtualShadowProjectionBindGroup, VirtualShadowProjectionPipeline,
+    ViewVirtualShadowTracedTexture, VirtualShadowProjectionBindGroup,
+    VirtualShadowProjectionPipeline,
 };
 
 pub(crate) use standard::VIRTUAL_SHADOW_TARGET_FORMAT;
@@ -110,6 +113,7 @@ impl Plugin for VirtualShadowMapPlugin {
         load_shader_library!(app, "projection_bindings.wesl");
         embedded_asset!(app, "management.wesl");
         embedded_asset!(app, "projection.wesl");
+        embedded_asset!(app, "mask_filter.wesl");
 
         let stats = VirtualShadowMapStats::default();
         app.insert_resource(stats.clone())
@@ -554,6 +558,7 @@ fn extract_virtual_shadow_views(
                     entity.remove::<(
                         ViewVirtualShadowMask,
                         ViewVirtualShadowMaskTexture,
+                        ViewVirtualShadowTracedTexture,
                         VirtualShadowProjectionBindGroup,
                     )>();
                 }
@@ -566,6 +571,7 @@ fn extract_virtual_shadow_views(
                     VirtualShadowBindGroups,
                     ViewVirtualShadowMask,
                     ViewVirtualShadowMaskTexture,
+                    ViewVirtualShadowTracedTexture,
                     VirtualShadowProjectionBindGroup,
                 )>();
             }
