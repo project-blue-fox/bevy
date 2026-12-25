@@ -30,6 +30,13 @@ fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(gl
     let path = generate_initial_path(surface.world_position, surface.world_normal, surface.material, workgroup_id.xy, global_id.xy, &rng);
 
     var pixel_color = path.radiance;
+    @if(RTDIAG)
+    if constants.diag_mode == 5u {
+        for (var i = 1u; i < 16u; i++) {
+            pixel_color += generate_initial_path(surface.world_position, surface.world_normal, surface.material, workgroup_id.xy, global_id.xy, &rng).radiance;
+        }
+        pixel_color /= 16.0;
+    }
     pixel_color += surface.material.emissive;
     pixel_color *= view.exposure;
     // Later passes (temporal anti-aliasing, bloom) would spread a non-finite pixel: it goes black alone.
@@ -64,7 +71,18 @@ fn rtdiag_back_face(instance: u32, primitive: u32, direction: vec3<f32>) -> bool
 @if(RTDIAG)
 fn rtdiag_store(pixel: vec2<u32>, position: vec3<f32>, normal: vec3<f32>, rng: ptr<function, u32>) {
     let mode = constants.diag_mode;
-    if mode == 0u { return; }
+    if mode == 0u || mode == 5u { return; }
+    if mode == 6u {
+        // The share of cosine rays from the drawn surface that reach 200 m: white is open sky.
+        var open = 0.0;
+        for (var i = 0u; i < 32u; i++) {
+            let wi = sample_cosine_hemisphere(normal, rng);
+            let hit = trace_ray(position + normal * RAY_T_MIN, wi, RAY_T_MIN, 200.0, RAY_FLAG_NONE);
+            if hit.kind == RAY_QUERY_INTERSECTION_NONE { open += 1.0 / 32.0; }
+        }
+        textureStore(view_output, pixel, vec4(vec3(open), 1.0));
+        return;
+    }
     var class_id = 0u;
     let to = position - view.world_position;
     let drawn = length(to);

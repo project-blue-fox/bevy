@@ -184,6 +184,9 @@ pub fn prepare_solari_lighting_resources(
         let mut uniforms =
             SolariLightingUniforms::new(solari_lighting, frame_count.0, reusable.is_none());
         (uniforms.diag_mode, uniforms.diag_tmin, uniforms.diag_mask) = (diag.mode, diag.tmin, diag.mask);
+        if diag.mode == 5 {
+            uniforms.max_bounces = 8;
+        }
 
         if let Some(solari_lighting_resources) = reusable {
             // The constants uniform can change every frame, so always upload it.
