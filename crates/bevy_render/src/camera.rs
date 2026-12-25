@@ -4,6 +4,7 @@ use crate::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     extract_resource::{extract_resource, ExtractResource, ExtractResourcePlugin},
+    globals::DrySurfaces,
     render_asset::RenderAssets,
     render_resource::TextureView,
     sync_component::SyncComponent,
@@ -493,6 +494,7 @@ pub fn extract_cameras(
                 Option<&RenderLayers>,
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
+                Has<DrySurfaces>,
             ),
         )>,
     >,
@@ -518,6 +520,7 @@ pub fn extract_cameras(
         RenderLayers,
         Projection,
         NoIndirectDrawing,
+        DrySurfaces,
         ViewUniformOffset,
     );
 
@@ -540,6 +543,7 @@ pub fn extract_cameras(
             render_layers,
             projection,
             no_indirect_drawing,
+            dry_surfaces,
         ),
     ) in query.iter()
     {
@@ -680,6 +684,12 @@ pub fn extract_cameras(
                 commands.insert(render_layers.clone());
             } else {
                 commands.remove::<RenderLayers>();
+            }
+
+            if dry_surfaces {
+                commands.insert(DrySurfaces);
+            } else {
+                commands.remove::<DrySurfaces>();
             }
 
             if let Some(projection) = projection {
