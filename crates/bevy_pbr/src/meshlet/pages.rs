@@ -1,4 +1,4 @@
-//! The paged form of a mesh: what a [`MeshletMesh`](super::MeshletMesh) holds, what a file of format 4
+//! The paged form of a mesh: what a [`MeshletMesh`](super::MeshletMesh) holds, what a file of format 5
 //! holds, and what geometry streaming loads (engine `docs/superpowers/specs/2026-12-24-geometry-streaming-design.md`).
 //!
 //! The *tables* (BVH, cull data, cluster records) always go together. The *payload* of the clusters
@@ -119,6 +119,18 @@ pub(crate) struct Page {
     /// The pages its groups' parents lie on, a range of the parent list. All of them come before it.
     pub first_parent: u32,
     pub parent_count: u32,
+    /// [`meshlet_page_checksum`] of the page's words.
+    pub checksum: u32,
+}
+
+/// The checksum a meshlet mesh file keeps of each of its pages and of its root block (FNV-1a over the
+/// words): whoever reads a page on its own compares it with
+/// [`MeshletPagedMesh::checksum`](super::MeshletPagedMesh::checksum). Every change within one word
+/// changes it.
+pub fn meshlet_page_checksum(words: &[u32]) -> u32 {
+    words.iter().fold(0x811c_9dc5, |sum, &word| {
+        (sum ^ word).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// The paged form of a mesh.
@@ -607,6 +619,7 @@ impl PagedMeshletMesh {
                 group_count: group_count as u32,
                 first_parent: parents.len() as u32,
                 parent_count: needs.len() as u32,
+                checksum: meshlet_page_checksum(&page_words[first_word..]),
             });
             first_group += group_count;
             parents.extend(needs);
@@ -888,6 +901,7 @@ impl PagedMeshletMesh {
             table_bytes: length(tables.len())?,
             root_words: length(self.root.len())?,
             page_words: length(self.page_words.len())?,
+            root_checksum: meshlet_page_checksum(&self.root),
         };
         out.write_all(bytemuck::bytes_of(&header))?;
         out.write_all(&tables)?;
@@ -907,6 +921,15 @@ impl PagedMeshletMesh {
         let mut mesh = Self::read_without_pages(start)?;
         mesh.page_words = bytemuck::pod_collect_to_vec(pages);
         mesh.without_pages = false;
+        for page in &mesh.pages {
+            let words = mesh
+                .page_words
+                .get(page.first_word as usize..)
+                .and_then(|rest| rest.get(..page.words as usize));
+            if words.map(meshlet_page_checksum) != Some(page.checksum) {
+                return Err(Error::Damaged("a page does not have its checksum"));
+            }
+        }
         Ok(mesh)
     }
 
@@ -935,6 +958,9 @@ impl PagedMeshletMesh {
             page_words: Vec::new(),
             without_pages: true,
         };
+        if meshlet_page_checksum(&mesh.root) != header.root_checksum {
+            return Err(Error::Damaged("the root block does not have its checksum"));
+        }
         // The frame ends here, and its checksum holds.
         if tables.read(&mut [0])? != 0 {
             return Err(Error::Damaged("the tables are longer than their contents"));
@@ -960,13 +986,13 @@ fn length_of(header: &Header) -> u64 {
     size_of::<Header>() as u64 + u64::from(header.table_bytes) + u64::from(header.root_words) * 4
 }
 
-/// The bytes of a file of format 4 from the version's end to the pages, from the header at the start
+/// The bytes of a file of format 5 from the version's end to the pages, from the header at the start
 /// of `bytes`.
 pub(crate) fn length_before_pages(bytes: &[u8]) -> Option<u64> {
     Some(length_of(&read_header(bytes).ok()?))
 }
 
-/// What a file of format 4 says before its tables.
+/// What a file of format 5 says before its tables.
 #[derive(Copy, Clone, Pod, Zeroable)]
 #[repr(C)]
 struct Header {
@@ -975,6 +1001,7 @@ struct Header {
     table_bytes: u32,
     root_words: u32,
     page_words: u32,
+    root_checksum: u32,
 }
 
 /// The record of a meshlet of a flat mesh, with the widths of its UVs on the grid.
@@ -1178,7 +1205,7 @@ pub(super) mod tests {
             .unzip()
     }
 
-    /// The file format 4 of a freshly built mesh.
+    /// The file format 5 of a freshly built mesh.
     fn file(mesh: &FlatMeshletMesh) -> Vec<u8> {
         MeshletMesh::from_flat(mesh)
             .unwrap()
@@ -1396,7 +1423,7 @@ pub(super) mod tests {
             .unwrap();
         let new = MeshletMesh::from_file_bytes(&v4).unwrap().flat();
 
-        assert_eq!(super::super::meshlet_mesh_file_version(&v4), Some(4));
+        assert_eq!(super::super::meshlet_mesh_file_version(&v4), Some(5));
         assert_eq!(new.meshlets.len(), old.meshlets.len());
         for (a, b) in old.meshlets.iter().zip(new.meshlets.iter()) {
             let (old_corners, old_uvs) = corners(&old, a);
@@ -1464,6 +1491,24 @@ pub(super) mod tests {
             MeshletMesh::from_file_bytes(&v4),
             Err(Error::WrongVersion { found: 9 })
         ));
+    }
+
+    #[test]
+    fn one_flipped_bit_in_the_root_block_or_a_page_is_an_error() {
+        let file = file(&LARGE);
+        let paged = MeshletMesh::from_file_bytes(&file).unwrap();
+        let pages = meshlet_mesh_pages_offset(&file[..64]).unwrap() as usize;
+        let root = pages - paged.paged.root.len() * 4;
+        assert!(paged.paged.pages.len() > 1);
+        for at in [root, pages - 1, pages, file.len() - 1] {
+            let mut damaged = file.clone();
+            damaged[at] ^= 1;
+            assert!(
+                MeshletMesh::from_file_bytes(&damaged).is_err(),
+                "byte {at} of {}",
+                file.len()
+            );
+        }
     }
 
     #[test]

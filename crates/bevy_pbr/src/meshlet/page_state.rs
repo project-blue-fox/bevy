@@ -149,6 +149,7 @@ fn page_words(mesh: &PagedMeshletMesh, page: u32) -> &[u32] {
 struct PageState {
     words: u32,
     first_word: u32,
+    checksum: u32,
     parents: Range<u32>,
     /// Coarse pages load first: the largest parent error among the page and those before it.
     order: Reverse<u32>,
@@ -280,6 +281,18 @@ impl MeshletPages {
                 );
             }
         }
+    }
+
+    /// Whether pages can be loaded and evicted. Not while the pipeline that patches the tables is not
+    /// compiled: [`MeshletPageError::NotReady`].
+    pub fn is_ready(&self) -> bool {
+        self.patch_ready
+    }
+
+    /// Changes whenever a mesh is uploaded or unloaded, so that whoever follows the meshes does not have
+    /// to list them each frame.
+    pub fn mesh_set(&self) -> (u32, usize) {
+        (self.next_mesh, self.meshes.len())
     }
 
     /// Takes effect if the pool has not been made.
@@ -614,6 +627,7 @@ impl MeshletPages {
                 PageState {
                     words: page.words,
                     first_word: page.first_word,
+                    checksum: page.checksum,
                     parents: page.first_parent..page.first_parent + page.parent_count,
                     order: Reverse(order),
                     slot: None,
@@ -878,6 +892,11 @@ impl<'a> MeshletPagedMesh<'a> {
     /// Where a page begins in the pages section of the file, in words.
     pub fn first_word(&self, page: u32) -> u32 {
         self.mesh.pages[page as usize].first_word
+    }
+
+    /// The [`meshlet_page_checksum`](super::meshlet_page_checksum) of a page, to check what was read.
+    pub fn checksum(&self, page: u32) -> u32 {
+        self.mesh.pages[page as usize].checksum
     }
 
     /// The pages that have to be resident for this one to be. All of them come before it.

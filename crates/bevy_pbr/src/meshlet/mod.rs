@@ -71,6 +71,7 @@ pub use self::page_state::{
     MeshletPageBudget, MeshletPageError, MeshletPageId, MeshletPagePolicy, MeshletPageRequests,
     MeshletPageSystems, MeshletPagedMesh, MeshletPages, MeshletPoolUse, MESHLET_PAGE_PRIORITY_ONE,
 };
+pub use self::pages::meshlet_page_checksum;
 pub use self::random_pages::{MeshletPageDebug, MeshletRandomPages};
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
