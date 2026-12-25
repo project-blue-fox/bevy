@@ -8,6 +8,9 @@
 //! material. What is not in the depth prepass keeps sampling the map itself: blended and transmissive
 //! surfaces, the back side of diffuse transmission and fog read it with the hard filter.
 //!
+//! A second pass (`mask_filter.wesl`) smooths the grain of the few rays per pixel over neighbours on the same
+//! surface.
+//!
 //! The camera needs the normal prepass (added with the map when it traces) and no multisampling; a
 //! view without either traces in its lighting shader as before.
 
@@ -34,15 +37,24 @@ pub struct ViewVirtualShadowMask;
 #[derive(Component)]
 pub struct ViewVirtualShadowMaskTexture(pub CachedTexture);
 
-/// Render world: the projection's bind group of a view.
+/// Render world, on a camera with [`ViewVirtualShadowMask`]: the mask as it was traced, before its filter.
 #[derive(Component)]
-pub struct VirtualShadowProjectionBindGroup(BindGroup);
+pub struct ViewVirtualShadowTracedTexture(CachedTexture);
 
-/// The projection's compute pipeline.
+/// Render world: the bind groups of a view's projection and of its mask filter.
+#[derive(Component)]
+pub struct VirtualShadowProjectionBindGroup {
+    projection: BindGroup,
+    filter: BindGroup,
+}
+
+/// The compute pipelines of the projection and of its mask filter.
 #[derive(Resource)]
 pub struct VirtualShadowProjectionPipeline {
     layout: BindGroupLayoutDescriptor,
     pipeline: CachedComputePipelineId,
+    filter_layout: BindGroupLayoutDescriptor,
+    filter_pipeline: CachedComputePipelineId,
     /// `R8Unorm` where the device writes it from compute shaders, else `Rgba8Unorm`.
     format: TextureFormat,
 }
@@ -85,13 +97,37 @@ pub(super) fn init_virtual_shadow_projection_pipeline(
         label: Some("virtual_shadow_projection".into()),
         layout: vec![layout.clone()],
         shader: load_embedded_asset!(asset_server.as_ref(), "projection.wesl"),
-        shader_defs,
+        shader_defs: shader_defs.clone(),
         entry_point: Some("project".into()),
+        ..default()
+    });
+    let filter_layout = BindGroupLayoutDescriptor::new(
+        "virtual_shadow_mask_filter_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                uniform_buffer::<VirtualShadowUniform>(false),
+                uniform_buffer::<ViewUniform>(true),
+                texture_depth_2d(),
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_storage_2d(format, StorageTextureAccess::WriteOnly),
+            ),
+        ),
+    );
+    let filter_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("virtual_shadow_mask_filter".into()),
+        layout: vec![filter_layout.clone()],
+        shader: load_embedded_asset!(asset_server.as_ref(), "mask_filter.wesl"),
+        shader_defs,
+        entry_point: Some("filter_mask".into()),
         ..default()
     });
     commands.insert_resource(VirtualShadowProjectionPipeline {
         layout,
         pipeline,
+        filter_layout,
+        filter_pipeline,
         format,
     });
 }
@@ -108,25 +144,28 @@ pub(super) fn prepare_virtual_shadow_masks(
         return;
     };
     for (entity, prepass) in &views {
-        let texture = texture_cache.get(
-            &device,
-            TextureDescriptor {
-                label: Some("virtual_shadow_mask"),
-                size: Extent3d {
-                    depth_or_array_layers: 1,
-                    ..prepass.size
+        let mut texture = |label| {
+            texture_cache.get(
+                &device,
+                TextureDescriptor {
+                    label: Some(label),
+                    size: Extent3d {
+                        depth_or_array_layers: 1,
+                        ..prepass.size
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: pipeline.format,
+                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: pipeline.format,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
-        commands
-            .entity(entity)
-            .insert(ViewVirtualShadowMaskTexture(texture));
+            )
+        };
+        commands.entity(entity).insert((
+            ViewVirtualShadowTracedTexture(texture("virtual_shadow_traced_mask")),
+            ViewVirtualShadowMaskTexture(texture("virtual_shadow_mask")),
+        ));
     }
 }
 
@@ -140,13 +179,14 @@ pub(super) fn prepare_virtual_shadow_projection_bind_groups(
         Entity,
         &VirtualShadowMapState,
         &ViewPrepassTextures,
+        &ViewVirtualShadowTracedTexture,
         &ViewVirtualShadowMaskTexture,
     )>,
 ) {
     let (Some(pipeline), Some(view_binding)) = (pipeline, view_uniforms.uniforms.binding()) else {
         return;
     };
-    for (entity, state, prepass, mask) in &views {
+    for (entity, state, prepass, traced, mask) in &views {
         let (Some(depth), Some(normals), Some(uniform)) = (
             prepass.depth_only_view(),
             prepass.normal_view(),
@@ -154,27 +194,39 @@ pub(super) fn prepare_virtual_shadow_projection_bind_groups(
         ) else {
             continue;
         };
-        let bind_group = device.create_bind_group(
+        let projection = device.create_bind_group(
             "virtual_shadow_projection",
             &pipeline_cache.get_bind_group_layout(&pipeline.layout),
             &BindGroupEntries::sequential((
-                uniform,
+                uniform.clone(),
                 state.gpu.page_table.as_entire_binding(),
                 &state.gpu.pool_view,
                 view_binding.clone(),
                 depth,
                 normals,
+                &traced.0.default_view,
+            )),
+        );
+        let filter = device.create_bind_group(
+            "virtual_shadow_mask_filter",
+            &pipeline_cache.get_bind_group_layout(&pipeline.filter_layout),
+            &BindGroupEntries::sequential((
+                uniform,
+                view_binding.clone(),
+                depth,
+                normals,
+                &traced.0.default_view,
                 &mask.0.default_view,
             )),
         );
         commands
             .entity(entity)
-            .insert(VirtualShadowProjectionBindGroup(bind_group));
+            .insert(VirtualShadowProjectionBindGroup { projection, filter });
     }
 }
 
-/// Core3d: projects the camera's virtual shadow map into its mask, after the map's raster and before
-/// the lighting. Without its pipeline or bind group the mask keeps its last contents.
+/// Core3d: projects the camera's virtual shadow map into its mask and filters it, after the map's raster and
+/// before the lighting. Without its pipelines or bind groups the mask keeps its last contents.
 pub fn virtual_shadow_projection(
     view: ViewQuery<(
         &VirtualShadowProjectionBindGroup,
@@ -189,20 +241,32 @@ pub fn virtual_shadow_projection(
     let Some(pipeline) = pipeline else {
         return;
     };
-    let Some(compute) = pipeline_cache.get_compute_pipeline(pipeline.pipeline) else {
+    let (Some(project), Some(filter)) = (
+        pipeline_cache.get_compute_pipeline(pipeline.pipeline),
+        pipeline_cache.get_compute_pipeline(pipeline.filter_pipeline),
+    ) else {
         return;
     };
-    let (bind_group, view_offset, prepass) = view.into_inner();
+    let (bind_groups, view_offset, prepass) = view.into_inner();
     let encoder = ctx.command_encoder();
-    let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some("virtual_shadow_projection"),
-        timestamp_writes: super::timed_compute_pass(timers.as_deref(), "virtual_shadow_projection"),
-    });
-    pass.set_pipeline(compute);
-    pass.set_bind_group(0, &bind_group.0, &[view_offset.offset]);
-    pass.dispatch_workgroups(
-        prepass.size.width.div_ceil(8),
-        prepass.size.height.div_ceil(8),
-        1,
-    );
+    for (label, compute, bind_group) in [
+        (
+            "virtual_shadow_projection",
+            project,
+            &bind_groups.projection,
+        ),
+        ("virtual_shadow_mask_filter", filter, &bind_groups.filter),
+    ] {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: super::timed_compute_pass(timers.as_deref(), label),
+        });
+        pass.set_pipeline(compute);
+        pass.set_bind_group(0, bind_group, &[view_offset.offset]);
+        pass.dispatch_workgroups(
+            prepass.size.width.div_ceil(8),
+            prepass.size.height.div_ceil(8),
+            1,
+        );
+    }
 }
