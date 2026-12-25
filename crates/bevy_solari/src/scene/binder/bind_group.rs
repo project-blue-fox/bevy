@@ -21,7 +21,8 @@ use core::{mem::size_of, ops::Deref};
 use tracing::info_span;
 
 pub struct BindGroupCacheState {
-    cached: [Option<BindGroup>; 2],
+    /// By the index of the current and of the previous frame's TLAS.
+    cached: [[Option<BindGroup>; 2]; 2],
     pub invalid: bool,
     last_buffer_ids: [Option<BufferId>; 10],
     last_light_count: u32,
@@ -41,7 +42,7 @@ impl BindGroupCacheState {
         });
 
         Self {
-            cached: [None, None],
+            cached: Default::default(),
             invalid: true,
             last_buffer_ids: [None; 10],
             last_light_count: 0,
@@ -132,6 +133,7 @@ impl RaytracingSceneBindings {
     fn create_bind_group(
         &self,
         current_index: usize,
+        previous_index: usize,
         render_device: &RenderDevice,
         layout: &BindGroupLayout,
         fallback_texture: &FallbackImage,
@@ -213,10 +215,7 @@ impl RaytracingSceneBindings {
             .as_entire_buffer_binding();
 
         let current = self.tlas.structures[current_index].as_ref().unwrap();
-        let previous = self.tlas.structures[current_index ^ 1]
-            .as_ref()
-            .filter(|_| self.tlas.built[current_index ^ 1])
-            .unwrap_or(current);
+        let previous = self.tlas.structures[previous_index].as_ref().unwrap();
 
         render_device.create_bind_group(
             "raytracing_scene_bind_group",
@@ -248,6 +247,7 @@ impl RaytracingSceneBindings {
     fn cache_bind_group(
         &mut self,
         current_index: usize,
+        previous_index: usize,
         render_device: &RenderDevice,
         pipeline_cache: &PipelineCache,
         fallback_texture: &FallbackImage,
@@ -255,7 +255,7 @@ impl RaytracingSceneBindings {
         dfg_sampler: &Sampler,
         environment_map_light: &TextureView,
     ) -> BindGroup {
-        if let Some(bind_group) = &self.bind_groups.cached[current_index] {
+        if let Some(bind_group) = &self.bind_groups.cached[current_index][previous_index] {
             return bind_group.clone();
         }
 
@@ -263,6 +263,7 @@ impl RaytracingSceneBindings {
         let layout = pipeline_cache.get_bind_group_layout(&self.bind_group_layout);
         let bind_group = self.create_bind_group(
             current_index,
+            previous_index,
             render_device,
             &layout,
             fallback_texture,
@@ -270,9 +271,7 @@ impl RaytracingSceneBindings {
             dfg_sampler,
             environment_map_light,
         );
-        if self.tlas.previous_binding_is_stable() {
-            self.bind_groups.cached[current_index] = Some(bind_group.clone());
-        }
+        self.bind_groups.cached[current_index][previous_index] = Some(bind_group.clone());
         bind_group
     }
 }
@@ -336,12 +335,14 @@ pub fn prepare_raytracing_scene_bind_group(
     );
 
     if bindings.take_bind_group_invalidation(dfg_view, dfg_sampler, environment_map_light) {
-        bindings.bind_groups.cached = [None, None];
+        bindings.bind_groups.cached = Default::default();
     }
 
     let current_index = bindings.tlas.current_index;
+    let previous_index = bindings.tlas.previous_index();
     bindings.bind_group = Some(bindings.cache_bind_group(
         current_index,
+        previous_index,
         &render_device,
         &pipeline_cache,
         &fallback_texture,

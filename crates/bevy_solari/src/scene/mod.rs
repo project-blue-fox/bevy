@@ -1,6 +1,7 @@
 mod binder;
 mod blas;
 mod extract;
+mod range;
 mod types;
 
 use bevy_asset::embedded_asset;
@@ -10,6 +11,7 @@ pub use binder::{
     RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData, MAX_MESH_SLAB_COUNT,
     MAX_TEXTURE_COUNT,
 };
+pub use range::RaytracingRange;
 pub use types::{RaytracingMesh3d, RaytracingStandIn};
 
 use crate::SolariPlugins;
@@ -35,6 +37,7 @@ use extract::{
     extract_raytracing_scene_transforms, extract_raytracing_stand_ins,
     ExtractedEnvironmentMapLight, StandardMaterialAssets,
 };
+use range::{extract_raytracing_ranges, ExtractedViewers};
 use tracing::warn;
 
 /// Creates acceleration structures and binding arrays of resources for raytracing.
@@ -68,6 +71,7 @@ impl Plugin for RaytracingScenePlugin {
 
         render_app
             .init_resource::<ExtractedEnvironmentMapLight>()
+            .init_resource::<ExtractedViewers>()
             .init_gpu_resource::<BlasManager>()
             .init_gpu_resource::<StandardMaterialAssets>()
             .init_gpu_resource::<RaytracingSceneBindings>()
@@ -81,6 +85,7 @@ impl Plugin for RaytracingScenePlugin {
                     extract_raytracing_stand_ins,
                     extract_raytracing_material_assets,
                     extract_raytracing_environment_map_light,
+                    extract_raytracing_ranges,
                 ),
             )
             .add_systems(
