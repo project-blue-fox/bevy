@@ -306,7 +306,15 @@ impl BindlessSlabResourceLimit {
     /// Determines the actual bindless slab resource limit on this platform.
     pub fn resolve(&self) -> u32 {
         match *self {
-            BindlessSlabResourceLimit::Auto => AUTO_BINDLESS_SLAB_RESOURCE_LIMIT,
+            BindlessSlabResourceLimit::Auto => {
+                static LIMIT: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+                    std::env::var("BF_SLAB_LIMIT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(AUTO_BINDLESS_SLAB_RESOURCE_LIMIT)
+                });
+                *LIMIT
+            }
             BindlessSlabResourceLimit::Custom(limit) => limit,
         }
     }

@@ -752,6 +752,26 @@ impl InstanceManager {
         for slot in slots {
             self.refresh_slot(slot, raster_bins, render_material_bindings, cutout_changes);
         }
+        if std::env::var_os("BF_CHECK").is_some() {
+            for (slot, state) in self.slot_states.iter().enumerate() {
+                let Some(material) = state.material else {
+                    continue;
+                };
+                let have = self
+                    .instance_uniforms
+                    .get(slot as u32)
+                    .material_and_lightmap_bind_group_slot
+                    & 0xffff;
+                let want = render_material_bindings
+                    .get(&material)
+                    .map(|binding| u32::from(binding.slot));
+                let id = *self.instance_material_ids.get(slot as u32);
+                let want_id = self.material_id_lookup.get(&material).copied();
+                if want.is_some_and(|want| want != have) || want_id != Some(id) {
+                    println!("BFWRONG instance {slot} {material:?} slot {have} want {want:?} id {id} want {want_id:?}");
+                }
+            }
+        }
     }
 
     /// Writes a slot's material ID, raster bin, material bind group slot, face flags and effective
