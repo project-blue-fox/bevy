@@ -54,6 +54,7 @@ mod render;
 mod ssao;
 mod ssr;
 mod stand_in;
+mod sun_transmittance;
 mod transmission;
 pub mod virtual_shadows;
 mod volumetric_fog;
@@ -84,6 +85,7 @@ pub use render::*;
 pub use ssao::*;
 pub use ssr::*;
 pub use stand_in::*;
+pub use sun_transmittance::{SunTransmittance, SunTransmittanceUniform};
 pub use transmission::*;
 pub use volumetric_fog::VolumetricFogPlugin;
 
@@ -219,6 +221,8 @@ impl Plugin for PbrPlugin {
         // which loads it at once, not with `MeshletPlugin`, which may be added later.
         #[cfg(feature = "meshlet")]
         embedded_asset!(app, "meshlet/standard_material_mask.wesl");
+
+        app.add_plugins(sun_transmittance::SunTransmittancePlugin);
 
         app.register_asset_reflect::<StandardMaterial>()
             .init_resource::<DefaultOpaqueRendererMethod>()

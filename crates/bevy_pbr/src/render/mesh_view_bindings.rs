@@ -38,6 +38,7 @@ use bevy_render::{
 use core::fmt::Write;
 use core::num::NonZero;
 
+use crate::sun_transmittance::{SunTransmittanceBinding, SunTransmittanceUniform};
 use crate::{
     contact_shadows::{
         ContactShadowsBuffer, ContactShadowsUniform, ViewContactShadowsUniformOffset,
@@ -103,6 +104,7 @@ bitflags::bitflags! {
         const VIRTUAL_SHADOW_MAP               = 1 << 17;
         const VIRTUAL_SHADOW_MASK              = 1 << 18;
         const DIFFUSE_INDIRECT                 = 1 << 19;
+        const SUN_TRANSMITTANCE                = 1 << 20;
     }
 }
 
@@ -188,6 +190,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::DIFFUSE_INDIRECT) {
             result |= MeshPipelineViewLayoutKey::DIFFUSE_INDIRECT;
+        }
+        if value.contains(MeshPipelineKey::SUN_TRANSMITTANCE) {
+            result |= MeshPipelineViewLayoutKey::SUN_TRANSMITTANCE;
         }
         if value.contains(MeshPipelineKey::DISTANCE_FOG) {
             result |= MeshPipelineViewLayoutKey::DISTANCE_FOG;
@@ -401,13 +406,26 @@ fn layout_entries(
     if layout_key.contains(MeshPipelineViewLayoutKey::VIRTUAL_SHADOW_MASK) {
         entries = entries.extend_with_indices((
             // The virtual shadow map's screen-space mask (`virtual_shadows::projection`)
-            (42, texture_2d(TextureSampleType::Float { filterable: false })),
+            (
+                42,
+                texture_2d(TextureSampleType::Float { filterable: false }),
+            ),
         ));
     }
     if layout_key.contains(MeshPipelineViewLayoutKey::DIFFUSE_INDIRECT) {
         entries = entries.extend_with_indices((
             // The view's texture of diffuse indirect light, RGB9E5 in `r32uint`
             (43, texture_2d(TextureSampleType::Uint)),
+        ));
+    }
+    if layout_key.contains(MeshPipelineViewLayoutKey::SUN_TRANSMITTANCE) {
+        entries = entries.extend_with_indices((
+            // The map of the sun's light (`SunTransmittance`) and where it lies
+            (
+                44,
+                texture_2d(TextureSampleType::Float { filterable: false }),
+            ),
+            (45, uniform_buffer::<SunTransmittanceUniform>(false)),
         ));
     }
     if layout_key.contains(MeshPipelineViewLayoutKey::SCREEN_SPACE_AMBIENT_OCCLUSION) {
@@ -712,11 +730,12 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&ViewDiffuseIndirect>,
         ),
     )>,
-    (images, fallback_image, fallback_image_zero, fallback_diffuse_indirect): (
+    (images, fallback_image, fallback_image_zero, fallback_diffuse_indirect, sun_transmittance): (
         Res<RenderAssets<GpuImage>>,
         Res<FallbackImage>,
         Res<FallbackImageZero>,
         Res<DiffuseIndirectFallback>,
+        Option<Res<SunTransmittanceBinding>>,
     ),
     globals_buffer: Res<GlobalsBuffer>,
     tonemapping_luts: Res<TonemappingLuts>,
@@ -875,6 +894,14 @@ pub fn prepare_mesh_view_bind_groups(
                     .as_ref()
                     .unwrap_or(&fallback_diffuse_indirect.0);
                 entries = entries.extend_with_indices(((43, texture),));
+            }
+
+            if let Some(sun_transmittance) = &sun_transmittance
+                && let Some(uniform) = sun_transmittance.uniform.binding()
+            {
+                layout_key |= MeshPipelineViewLayoutKey::SUN_TRANSMITTANCE;
+                entries =
+                    entries.extend_with_indices(((44, &sun_transmittance.map), (45, uniform)));
             }
 
             if let Some(view_oit_settings_offset) = view_oit_settings_offset {
@@ -1172,6 +1199,55 @@ mod tests {
                     multisampled: false,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn a_map_of_the_suns_light_adds_its_two_bindings_and_changes_no_other() {
+        let views = [
+            MeshPipelineKey::NONE,
+            MeshPipelineKey::DEPTH_PREPASS
+                | MeshPipelineKey::NORMAL_PREPASS
+                | MeshPipelineKey::ENVIRONMENT_MAP,
+            // Every feature a view can have.
+            MeshPipelineKey::from_bits_retain((MeshPipelineKey::LAST_FLAG.bits() << 1) - 1)
+                - MeshPipelineKey::SUN_TRANSMITTANCE,
+        ];
+        for view in views {
+            let [without, without_arrays] = entries(view);
+            assert!(without
+                .iter()
+                .all(|entry| ![44, 45].contains(&entry.binding)));
+
+            let [mut with, with_arrays] = entries(view | MeshPipelineKey::SUN_TRANSMITTANCE);
+            assert_eq!(without_arrays, with_arrays);
+            let mut take = |binding| {
+                let at = with
+                    .iter()
+                    .position(|entry| entry.binding == binding)
+                    .expect("a binding of the map");
+                with.remove(at)
+            };
+            let (map, uniform) = (take(44), take(45));
+            assert_eq!(without, with);
+            assert_eq!(map.visibility, ShaderStages::FRAGMENT);
+            assert_eq!(
+                map.ty,
+                BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: false },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            );
+            assert_eq!(uniform.visibility, ShaderStages::FRAGMENT);
+            assert!(matches!(
+                uniform.ty,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    ..
+                }
+            ));
         }
     }
 }

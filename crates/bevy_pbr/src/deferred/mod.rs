@@ -292,6 +292,9 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
         if key.contains(MeshPipelineKey::DIFFUSE_INDIRECT) {
             shader_defs.push("DIFFUSE_INDIRECT".into());
         }
+        if key.contains(MeshPipelineKey::SUN_TRANSMITTANCE) {
+            shader_defs.push("SUN_TRANSMITTANCE".into());
+        }
 
         if key.contains(MeshPipelineKey::HAS_PREVIOUS_SKIN) {
             shader_defs.push("HAS_PREVIOUS_SKIN".into());
