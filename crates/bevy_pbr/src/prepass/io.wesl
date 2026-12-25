@@ -65,6 +65,10 @@ struct Vertex {
     @if(VERTEX_COLORS)
     @location(7) color: vec4<f32>,
 
+    // Where a mesh that is rewritten on the CPU had this vertex in the last frame.
+    @if(VERTEX_PREVIOUS_POSITIONS)
+    @location(8) previous_position: vec3<f32>,
+
     @if(MORPH_TARGETS)
     @builtin(vertex_index) index: u32,
 }

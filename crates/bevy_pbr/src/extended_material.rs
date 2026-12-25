@@ -167,7 +167,9 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
 #[reflect(type_path = false)]
 #[reflect(Clone)]
 pub struct ExtendedMaterial<B: Material, E: MaterialExtension> {
+    #[dependency]
     pub base: B,
+    #[dependency]
     pub extension: E,
 }
 
@@ -378,3 +380,44 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
 
 #[deprecated = "Use `bevy_render::combined_bind_group::CombinedBindGroupData` instead"]
 pub type MaterialExtensionBindGroupData<B, E> = cbg::CombinedBindGroupData<B, E>;
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use bevy_asset::{uuid_handle, Asset, Handle, VisitAssetDependencies};
+    use bevy_image::Image;
+    use bevy_reflect::TypePath;
+    use bevy_render::render_resource::AsBindGroup;
+
+    use super::{ExtendedMaterial, MaterialExtension};
+    use crate::StandardMaterial;
+
+    const BASE: Handle<Image> = uuid_handle!("5e0c1f0a-0f56-4b5e-9a3e-3f8f4a1f7a01");
+    const EXTENSION: Handle<Image> = uuid_handle!("5e0c1f0a-0f56-4b5e-9a3e-3f8f4a1f7a02");
+
+    #[derive(Asset, AsBindGroup, TypePath, Clone)]
+    struct Overlay {
+        #[texture(100)]
+        #[sampler(101)]
+        #[dependency]
+        image: Handle<Image>,
+    }
+
+    impl MaterialExtension for Overlay {}
+
+    #[test]
+    fn dependencies_of_base_and_extension_are_visited() {
+        let material = ExtendedMaterial {
+            base: StandardMaterial {
+                base_color_texture: Some(BASE),
+                ..Default::default()
+            },
+            extension: Overlay { image: EXTENSION },
+        };
+        let mut found = Vec::new();
+        material.visit_dependencies(&mut |id| found.push(id));
+        assert!(found.contains(&BASE.id().untyped()));
+        assert!(found.contains(&EXTENSION.id().untyped()));
+    }
+}

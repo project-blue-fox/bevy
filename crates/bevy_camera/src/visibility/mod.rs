@@ -30,7 +30,12 @@
 mod range;
 mod render_layers;
 
+use alloc::sync::Arc;
 use core::any::TypeId;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock, PoisonError},
+};
 
 use bevy_ecs::entity::EntityHashMap;
 use bevy_ecs::lifecycle::HookContext;
@@ -44,7 +49,7 @@ pub use render_layers::*;
 
 use bevy_app::{Plugin, PostUpdate, ValidateParentHasComponentPlugin};
 use bevy_asset::prelude::AssetChanged;
-use bevy_asset::{AssetEventSystems, Assets};
+use bevy_asset::{AssetEventSystems, AssetId, Assets};
 use bevy_ecs::prelude::*;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::{components::GlobalTransform, TransformSystems};
@@ -550,6 +555,22 @@ impl Plugin for VisibilityPlugin {
 #[derive(Component, Clone, Debug, Default, Reflect)]
 pub struct NoAutoAabb;
 
+/// The bounds of the meshes one run of [`calculate_bounds`] came across. Finding them reads every vertex, and
+/// a mesh with many instances usually changes for all of them at once.
+#[derive(Default)]
+struct BoundsByMesh(Mutex<HashMap<AssetId<Mesh>, Arc<OnceLock<Option<Aabb>>>>>);
+
+impl BoundsByMesh {
+    /// The bounds of `mesh`, computed by the first who asks.
+    fn get(&self, mesh: AssetId<Mesh>, compute: impl FnOnce() -> Option<Aabb>) -> Option<Aabb> {
+        let bounds = {
+            let mut meshes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            meshes.entry(mesh).or_default().clone()
+        };
+        *bounds.get_or_init(compute)
+    }
+}
+
 /// Computes and adds an [`Aabb`] component to entities with a
 /// [`Mesh3d`] component and without a [`NoFrustumCulling`] component.
 ///
@@ -574,10 +595,12 @@ pub fn calculate_bounds(
         ),
     >,
 ) {
+    let bounds = BoundsByMesh::default();
+    let bounds_of =
+        |mesh: &Mesh3d| bounds.get(mesh.id(), || meshes.get(mesh).and_then(MeshAabb::get_aabb));
+
     for (entity, mesh_handle) in &new_aabb {
-        if let Some(mesh) = meshes.get(mesh_handle)
-            && let Some(aabb) = mesh.get_aabb()
-        {
+        if let Some(aabb) = bounds_of(mesh_handle) {
             commands.entity(entity).try_insert(aabb);
         }
     }
@@ -585,7 +608,7 @@ pub fn calculate_bounds(
     update_aabb
         .par_iter_mut()
         .for_each(|(mesh_handle, mut old_aabb)| {
-            if let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
+            if let Some(aabb) = bounds_of(mesh_handle) {
                 *old_aabb = aabb;
             }
         });
@@ -945,6 +968,79 @@ pub fn add_visibility_class<C>(
 mod test {
     use super::*;
     use bevy_app::prelude::*;
+    use bevy_asset::{uuid::Uuid, AssetApp, RenderAssetUsages};
+    use bevy_math::Vec3;
+    use bevy_mesh::PrimitiveTopology;
+
+    #[test]
+    fn the_bounds_of_a_mesh_are_computed_once_for_all_its_instances() {
+        let bounds = BoundsByMesh::default();
+        let (a, b) = (
+            AssetId::from(Uuid::from_u128(1)),
+            AssetId::from(Uuid::from_u128(2)),
+        );
+        let one = Aabb::from_min_max(Vec3::ZERO, Vec3::ONE);
+        let mut computed = 0;
+        for _ in 0..3 {
+            let got = bounds.get(a, || {
+                computed += 1;
+                Some(one)
+            });
+            assert_eq!(got, Some(one));
+        }
+        assert_eq!(computed, 1);
+        assert_eq!(bounds.get(b, || None), None, "another mesh has its own");
+    }
+
+    #[test]
+    fn every_instance_gets_the_bounds_of_its_mesh_and_follows_its_changes() {
+        let mut app = App::new();
+        app.add_plugins(bevy_asset::AssetPlugin::default())
+            .init_asset::<Mesh>()
+            .add_systems(PostUpdate, calculate_bounds.after(AssetEventSystems));
+        let mesh = |to: f32| {
+            Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            )
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0.0, 0.0, 0.0], [to, 0.0, 0.0], [0.0, to, to]],
+            )
+        };
+        let upto = |to: f32| Aabb::from_min_max(Vec3::ZERO, Vec3::splat(to));
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let (small, large) = (meshes.add(mesh(1.0)), meshes.add(mesh(4.0)));
+        // Some start without bounds, some with those another source gave them.
+        let given = Aabb::from_min_max(Vec3::ZERO, Vec3::splat(9.0));
+        let entities: Vec<(Entity, bool)> = (0..200)
+            .map(|i| {
+                let is_small = i % 2 == 0;
+                let handle = if is_small { &small } else { &large };
+                let mut entity = app.world_mut().spawn(Mesh3d(handle.clone()));
+                if i % 3 == 0 {
+                    entity.insert(given);
+                }
+                (entity.id(), is_small)
+            })
+            .collect();
+        let check = |app: &App, small: f32| {
+            for (entity, is_small) in &entities {
+                let expected = upto(if *is_small { small } else { 4.0 });
+                assert_eq!(app.world().get::<Aabb>(*entity), Some(&expected));
+            }
+        };
+        app.update();
+        check(&app, 1.0);
+        let changed = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .insert(small.id(), mesh(2.0));
+        assert!(changed.is_ok());
+        app.update();
+        app.update();
+        check(&app, 2.0);
+    }
 
     #[test]
     fn visibility_propagation() {

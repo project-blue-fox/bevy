@@ -255,7 +255,7 @@ impl GltfLoader {
         load_context: &'b mut LoadContext<'c>,
         settings: &'b GltfLoaderSettings,
     ) -> Result<Gltf, GltfError> {
-        let gltf = if settings.validate {
+        let mut gltf = if settings.validate {
             gltf::Gltf::from_slice(bytes)?
         } else {
             gltf::Gltf::from_slice_without_validation(bytes)?
@@ -280,7 +280,13 @@ impl GltfLoader {
                 "Gltf file name invalid",
             ))))?
             .to_string();
-        let buffer_data = load_buffers(&gltf, load_context).await?;
+        // Often most of the file: only copied for a source that is kept whole.
+        let blob = if settings.include_source {
+            gltf.blob.clone()
+        } else {
+            gltf.blob.take()
+        };
+        let buffer_data = load_buffers(&gltf, blob, load_context).await?;
 
         let linear_textures = get_linear_textures(&gltf.document);
 
@@ -627,7 +633,7 @@ impl GltfLoader {
         let mut texture_handles = Vec::new();
         if gltf.textures().len() == 1 || cfg!(target_arch = "wasm32") {
             for texture in gltf.textures() {
-                let mut image = load_image(
+                let image = load_image(
                     texture.clone(),
                     &buffer_data,
                     &linear_textures,
@@ -635,9 +641,9 @@ impl GltfLoader {
                     loader.supported_compressed_formats,
                     default_sampler,
                     settings,
+                    &extensions,
                 )
                 .await?;
-                image.pass_to_extensions(&texture, &extensions);
                 image.process_loaded_texture(load_context, &mut texture_handles);
                 // let extensions handle texture data
                 for extension in extensions.iter_mut() {
@@ -656,18 +662,17 @@ impl GltfLoader {
                         let buffer_data = &buffer_data;
                         let extensions = &extensions;
                         scope.spawn(async move {
-                            let mut image = load_image(
-                                gltf_texture.clone(),
+                            load_image(
+                                gltf_texture,
                                 buffer_data,
                                 linear_textures,
                                 &asset_path,
                                 loader.supported_compressed_formats,
                                 default_sampler,
                                 settings,
+                                extensions,
                             )
-                            .await?;
-                            image.pass_to_extensions(&gltf_texture, extensions);
-                            Ok::<_, GltfError>(image)
+                            .await
                         });
                     });
                 });
@@ -1216,6 +1221,7 @@ async fn load_image<'a, 'b>(
     supported_compressed_formats: CompressedImageFormats,
     default_sampler: &ImageSamplerDescriptor,
     settings: &GltfLoaderSettings,
+    extensions: &[Box<dyn extensions::ErasedGltfExtensionHandler>],
 ) -> Result<ImageOrPath, GltfError> {
     let is_srgb = !linear_textures.contains(&gltf_texture.index());
     let sampler_descriptor = if settings.override_sampler {
@@ -1223,24 +1229,47 @@ async fn load_image<'a, 'b>(
     } else {
         texture_sampler(&gltf_texture, default_sampler)
     };
+    // The image of an extension that has it ready, else the decoded one after the extensions saw it.
+    let image_from = |bytes: &[u8], mime_type: &str, sampler: ImageSamplerDescriptor| {
+        let encoded = extensions::EncodedImage {
+            bytes,
+            mime_type,
+            is_srgb,
+            sampler: &sampler,
+            asset_usage: settings.load_materials,
+        };
+        let ready = extensions
+            .iter()
+            .find_map(|extension| extension.on_encoded_image(&gltf_texture, &encoded));
+        let image = match ready {
+            Some(image) => image,
+            None => {
+                let mut image = Image::from_buffer(
+                    bytes,
+                    ImageType::MimeType(mime_type),
+                    supported_compressed_formats,
+                    is_srgb,
+                    ImageSampler::Descriptor(sampler),
+                    settings.load_materials,
+                )?;
+                for extension in extensions {
+                    extension.on_image(&gltf_texture, &mut image);
+                }
+                image
+            }
+        };
+        Ok::<_, GltfError>(ImageOrPath::Image {
+            image,
+            label: GltfAssetLabel::Texture(gltf_texture.index()),
+        })
+    };
 
     match gltf_texture.source().source() {
         Source::View { view, mime_type } => {
             let start = view.offset();
             let end = view.offset() + view.length();
             let buffer = &buffer_data[view.buffer().index()][start..end];
-            let image = Image::from_buffer(
-                buffer,
-                ImageType::MimeType(mime_type),
-                supported_compressed_formats,
-                is_srgb,
-                ImageSampler::Descriptor(sampler_descriptor),
-                settings.load_materials,
-            )?;
-            Ok(ImageOrPath::Image {
-                image,
-                label: GltfAssetLabel::Texture(gltf_texture.index()),
-            })
+            image_from(buffer, mime_type, sampler_descriptor)
         }
         Source::Uri { uri, mime_type } => {
             let uri = percent_encoding::percent_decode_str(uri)
@@ -1249,18 +1278,11 @@ async fn load_image<'a, 'b>(
             let uri = uri.as_ref();
             if let Ok(data_uri) = DataUri::parse(uri) {
                 let bytes = data_uri.decode()?;
-                let image_type = ImageType::MimeType(data_uri.mime_type);
-                Ok(ImageOrPath::Image {
-                    image: Image::from_buffer(
-                        &bytes,
-                        mime_type.map(ImageType::MimeType).unwrap_or(image_type),
-                        supported_compressed_formats,
-                        is_srgb,
-                        ImageSampler::Descriptor(sampler_descriptor),
-                        settings.load_materials,
-                    )?,
-                    label: GltfAssetLabel::Texture(gltf_texture.index()),
-                })
+                image_from(
+                    &bytes,
+                    mime_type.unwrap_or(data_uri.mime_type),
+                    sampler_descriptor,
+                )
             } else {
                 let image_path = gltf_path
                     .resolve_embed_str(uri)
@@ -1926,11 +1948,14 @@ fn load_node(
 /// Loads the raw glTF buffer data for a specific glTF file.
 async fn load_buffers(
     gltf: &gltf::Gltf,
+    mut blob: Option<Vec<u8>>,
     load_context: &mut LoadContext<'_>,
 ) -> Result<Vec<Vec<u8>>, GltfError> {
     const VALID_MIME_TYPES: &[&str] = &["application/octet-stream", "application/gltf-buffer"];
 
     let mut buffer_data = Vec::new();
+    // The buffer that got the binary chunk.
+    let mut bin = None;
     for buffer in gltf.buffers() {
         match buffer.source() {
             gltf::buffer::Source::Uri(uri) => {
@@ -1955,11 +1980,14 @@ async fn load_buffers(
                 buffer_data.push(buffer_bytes);
             }
             gltf::buffer::Source::Bin => {
-                if let Some(blob) = gltf.blob.as_deref() {
-                    buffer_data.push(blob.into());
-                } else {
-                    return Err(GltfError::MissingBlob);
-                }
+                // Only a further buffer without a URI needs a copy.
+                let bytes = match (blob.take(), bin) {
+                    (Some(blob), _) => blob,
+                    (None, Some(first)) => Vec::clone(&buffer_data[first]),
+                    (None, None) => return Err(GltfError::MissingBlob),
+                };
+                bin.get_or_insert(buffer_data.len());
+                buffer_data.push(bytes);
             }
         }
     }
@@ -2018,19 +2046,6 @@ enum ImageOrPath {
 }
 
 impl ImageOrPath {
-    /// Lets the extensions see an image the loader decoded itself, while it can still be changed.
-    fn pass_to_extensions(
-        &mut self,
-        gltf_texture: &gltf::Texture,
-        extensions: &[Box<dyn extensions::ErasedGltfExtensionHandler>],
-    ) {
-        if let ImageOrPath::Image { image, .. } = self {
-            for extension in extensions {
-                extension.on_image(gltf_texture, image);
-            }
-        }
-    }
-
     // TODO: use the threaded impl on wasm once wasm thread pool doesn't deadlock on it
     // See https://github.com/bevyengine/bevy/issues/1924 for more details
     // The taskpool use is also avoided when there is only one texture for performance reasons and
@@ -2723,6 +2738,81 @@ mod test {
                 .is_loaded_with_dependencies(&handle)
                 .then_some(())
         });
+    }
+
+    /// A handler that has the image of every texture ready, and notes what it was asked and shown.
+    #[derive(Clone, Default)]
+    struct ReadyImages {
+        asked: alloc::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<u8>, bool)>>>,
+        decoded: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::extensions::GltfExtensionHandler for ReadyImages {
+        fn dyn_clone(&self) -> Box<dyn crate::extensions::ErasedGltfExtensionHandler> {
+            Box::new(self.clone())
+        }
+
+        fn on_encoded_image(
+            &self,
+            gltf_texture: &gltf::Texture,
+            encoded: &crate::extensions::EncodedImage,
+        ) -> Option<Image> {
+            self.asked.lock().unwrap().push((
+                gltf_texture.index(),
+                encoded.bytes.to_vec(),
+                encoded.is_srgb,
+            ));
+            Some(Image::default())
+        }
+
+        fn on_image(&self, _gltf_texture: &gltf::Texture, _image: &mut Image) {
+            self.decoded
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes are no image, so the file only loads because nothing decodes them.
+    #[test]
+    fn an_extension_that_has_the_image_saves_decoding_it() {
+        for textures in [1, 2] {
+            let texture = r#"{ "source": 0 }"#;
+            let gltf = format!(
+                r#"{{
+    "asset": {{ "version": "2.0" }},
+    "textures": [{}],
+    "images": [{{ "bufferView": 0, "mimeType": "image/png" }}],
+    "buffers": [{{ "byteLength": 3, "uri": "data:application/gltf-buffer;base64,AQID" }}],
+    "bufferViews": [{{ "buffer": 0, "byteLength": 3 }}]
+}}"#,
+                vec![texture; textures].join(",")
+            );
+            let dir = Dir::default();
+            dir.insert_asset_text(Path::new("abc.gltf"), &gltf);
+            let mut app = test_app(dir);
+            app.init_asset::<Image>();
+            let handler = ReadyImages::default();
+            app.world()
+                .resource::<crate::extensions::GltfExtensionHandlers>()
+                .0
+                .write_blocking()
+                .push(Box::new(handler.clone()));
+            let asset_server = app.world().resource::<AssetServer>().clone();
+            let handle: Handle<Gltf> = asset_server.load("abc.gltf");
+            run_app_until(&mut app, |_| match asset_server.load_state(&handle) {
+                LoadState::Loaded => Some(()),
+                LoadState::Failed(err) => panic!("{err}"),
+                _ => None,
+            });
+            let mut asked = handler.asked.lock().unwrap().clone();
+            asked.sort();
+            let expected: Vec<_> = (0..textures).map(|k| (k, vec![1, 2, 3], true)).collect();
+            assert_eq!(asked, expected);
+            assert_eq!(
+                handler.decoded.load(core::sync::atomic::Ordering::Relaxed),
+                0,
+                "on_image is for decoded images"
+            );
+        }
     }
 
     #[test]

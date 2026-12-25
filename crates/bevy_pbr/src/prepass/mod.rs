@@ -600,6 +600,10 @@ impl PrepassPipeline {
         }
         if mesh_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS) {
             shader_defs.push("MOTION_VECTOR_PREPASS".into());
+            if layout.0.contains(Mesh::ATTRIBUTE_PREVIOUS_POSITION) {
+                shader_defs.push("VERTEX_PREVIOUS_POSITIONS".into());
+                vertex_attributes.push(Mesh::ATTRIBUTE_PREVIOUS_POSITION.at_shader_location(8));
+            }
         }
         if mesh_key.contains(MeshPipelineKey::HAS_PREVIOUS_SKIN) {
             shader_defs.push("HAS_PREVIOUS_SKIN".into());
