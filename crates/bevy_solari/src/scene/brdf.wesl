@@ -41,6 +41,13 @@ fn specular_lobe_sampling_probability(rho: LobeReflectances, perceptual_roughnes
     return max(energy_probability, roughness_biased_probability);
 }
 
+/// The share of BRDF samples that go to the specular lobe. None where the normal leans away from the view:
+/// there is no visible microfacet to reflect from, so only the diffuse lobe can be sampled.
+fn specular_sampling_weight(NdotV: f32, rho: LobeReflectances, perceptual_roughness: f32) -> f32 {
+    if NdotV < 0.0001 { return 0.0; }
+    return specular_lobe_sampling_probability(rho, perceptual_roughness);
+}
+
 fn evaluate_and_sample_brdf(
     wo: vec3<f32>,
     world_normal: vec3<f32>,
@@ -49,11 +56,10 @@ fn evaluate_and_sample_brdf(
     rng: ptr<function, u32>,
 ) -> EvaluateAndSampleBrdfResult {
     let NdotV = dot(world_normal, wo);
-    if NdotV < 0.0001 { return EvaluateAndSampleBrdfResult(vec3(0.0), vec3(0.0), 0.0, false); }
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
     let rho = lobe_reflectances(F0_metal, F0_dielectric, material, F_ab);
-    let specular_weight = specular_lobe_sampling_probability(rho, material.perceptual_roughness);
+    let specular_weight = specular_sampling_weight(NdotV, rho, material.perceptual_roughness);
     let diffuse_weight = 1.0 - specular_weight;
 
     let TBN = orthonormalize(world_normal);
@@ -87,9 +93,8 @@ fn evaluate_and_sample_brdf(
         }
     }
 
-    let diffuse_pdf = wi_tangent.z / PI;
-    let specular_pdf = ggx_vndf_pdf(wo_tangent, wi_tangent, material.roughness);
-    let pdf = (diffuse_weight * diffuse_pdf) + (specular_weight * specular_pdf);
+    var pdf = diffuse_weight * wi_tangent.z / PI;
+    if specular_weight > 0.0 { pdf += specular_weight * ggx_vndf_pdf(wo_tangent, wi_tangent, material.roughness); }
     let throughput = evaluate_brdf(wo, wi, world_normal, material, F_ab) / pdf;
     return EvaluateAndSampleBrdfResult(wi, throughput, pdf, diffuse_selected);
 }
@@ -105,9 +110,9 @@ fn evaluate_brdf(
 }
 
 fn evaluate_diffuse_brdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>, material: ResolvedMaterial, F_ab: vec2<f32>) -> vec3<f32> {
+    // No gate on NdotV: a normal that leans away from the view takes light like any other.
     let NdotL = dot(world_normal, wi);
-    let NdotV = dot(world_normal, wo);
-    if NdotL < 0.0001 || NdotV < 0.0001 { return vec3(0.0); }
+    if NdotL < 0.0001 { return vec3(0.0); }
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
     let rho = lobe_reflectances(F0_metal, F0_dielectric, material, F_ab);
@@ -120,7 +125,7 @@ fn evaluate_specular_brdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>,
     let NdotH = min(dot(world_normal, H), 1.0);
     let LdotH = dot(wi, H);
     let NdotV = dot(world_normal, wo);
-    if NdotL < 0.0001 || NdotH < 0.0001 || LdotH < 0.0001 || NdotV < 0.0001 { return vec3(0.0); }
+    if NdotL < 0.0001 || NdotH < 0.0001 || LdotH < 0.0001 { return vec3(0.0); }
 
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
@@ -137,7 +142,7 @@ fn evaluate_specular_brdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>,
     }
 
     let D = D_GGX(material.roughness, NdotH);
-    let Vs = V_SmithGGXCorrelated(material.roughness, NdotV, NdotL);
+    let Vs = V_SmithGGXCorrelated(material.roughness, max(NdotV, 0.0001), NdotL);
     let F_metal = fresnel(F0_metal, LdotH);
     let F_dielectric = fresnel(F0_dielectric, LdotH);
     return mix(specular_multiscatter(D, Vs, F_dielectric, F0_dielectric, F_ab, 1.0),
@@ -150,7 +155,7 @@ fn brdf_pdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>, material: Res
     let F0_metal = material.base_color;
     let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
     let rho = lobe_reflectances(F0_metal, F0_dielectric, material, F_ab);
-    let specular_weight = specular_lobe_sampling_probability(rho, material.perceptual_roughness);
+    let specular_weight = specular_sampling_weight(dot(world_normal, wo), rho, material.perceptual_roughness);
     let diffuse_weight = 1.0 - specular_weight;
 
     let TBN = orthonormalize(world_normal);
@@ -161,9 +166,9 @@ fn brdf_pdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>, material: Res
     let wo_tangent = vec3(dot(wo, T), dot(wo, B), dot(wo, N));
     let wi_tangent = vec3(dot(wi, T), dot(wi, B), dot(wi, N));
 
-    let diffuse_pdf = wi_tangent.z / PI;
-    let specular_pdf = ggx_vndf_pdf(wo_tangent, wi_tangent, material.roughness);
-    return (diffuse_weight * diffuse_pdf) + (specular_weight * specular_pdf);
+    let diffuse_pdf = diffuse_weight * wi_tangent.z / PI;
+    if specular_weight == 0.0 { return diffuse_pdf; }
+    return diffuse_pdf + specular_weight * ggx_vndf_pdf(wo_tangent, wi_tangent, material.roughness);
 }
 
 fn fresnel(f0: vec3<f32>, LdotH: f32) -> vec3<f32> {
