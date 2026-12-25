@@ -162,6 +162,7 @@ pub struct MaterialBindlessSlab {
     /// The total number of resources currently allocated in the binding arrays.
     allocated_resource_count: u32,
     bf_bound: bf_diag::Bound,
+    bf_restore: bf_diag::Restore,
 }
 
 /// A GPU-accessible buffer that holds the mapping from binding index to
@@ -2331,6 +2332,7 @@ impl MaterialBindlessSlab {
             live_allocation_count: 0,
             allocated_resource_count: 0,
             bf_bound: default(),
+            bf_restore: None,
         }
     }
 }

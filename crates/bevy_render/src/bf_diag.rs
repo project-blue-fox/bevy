@@ -4,7 +4,11 @@
 //! with, with the current `GpuImage` of its images, and with what the live bind group was made of. A difference
 //! prints a `BFWRONG` line. Once a second the materials of `BF_MODEL` (default `berghaus_klein`) are printed
 //! (`BFHOUSE`), and their index table, data and texture levels are read back from the GPU (`BFGPU`), unless
-//! `BF_GPU=0`. `BF_FAULT=slab|view|table` makes one fault on purpose, to see that the check finds it.
+//! `BF_GPU=0`. `BF_FAULT=slab|view|table|bound` makes one fault on purpose, to see that the check finds it.
+//!
+//! `BF_REBUILD=<file>`: when the file appears, the slabs of the model's materials get a new bind group in the next
+//! frame (the file says `bindgroup`), or new table and data buffers as well (`buffers`), and the file is removed.
+//! Nothing in the bookkeeping changes: a picture that is right afterwards was wrong on the GPU side only.
 
 use super::*;
 use crate::texture::GpuImage;
@@ -112,6 +116,8 @@ pub(super) fn expect<M: 'static>(id: UntypedAssetId, builder: &BindGroupBuilder)
     );
 }
 
+pub(super) type Restore = Option<(usize, MaterialBindlessBinding<TextureView>)>;
+
 /// What a slab's live bind group was made of.
 #[derive(Default)]
 pub(super) struct Bound {
@@ -154,6 +160,12 @@ impl MaterialBindlessSlab {
             samplers: self.samplers.iter().map(|(t, a)| (*t, held(a))).collect(),
             buffers: self.bf_buffers(),
         };
+        // The `bound` fault: the slab has its texture back, the live bind group keeps the fallback.
+        if let Some((at, binding)) = self.bf_restore.take()
+            && let Some(array) = self.textures.get_mut(&BindlessResourceType::Texture2d)
+        {
+            array.bindings[at] = Some(binding);
+        }
     }
 
     /// The resource in the slab, and the one in the live bind group, at an array slot. `None`: the fallback.
@@ -191,10 +203,34 @@ impl MaterialBindlessSlab {
         }
     }
 
+    /// The next `prepare` makes the bind group again, with `buffers` also the table and data buffers.
+    fn bf_rebuild(&mut self, buffers: bool) {
+        self.bind_group = None;
+        if !buffers {
+            return;
+        }
+        for table in &mut self.bindless_index_tables {
+            table.buffer.bf_remake();
+        }
+        for data in self.data_buffers.values_mut() {
+            data.buffer.bf_remake();
+        }
+    }
+
     fn bf_slot(&self, material: MaterialBindGroupSlot, index: u32) -> Option<u32> {
         let index = BindlessIndex(index);
         self.get_bindless_index_table(index)?
             .get_binding(material, index)
+    }
+}
+
+impl<T: Pod> RetainedRawBufferVec<T> {
+    fn bf_remake(&mut self) {
+        // Another label is what makes `RawBufferVec::reserve` create the buffer again at the same size.
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let label = format!("bf_remade_{}", COUNT.fetch_add(1, Relaxed));
+        self.buffer.set_label(Some(&label));
+        self.dirty = BufferDirtyState::NeedsReserve;
     }
 }
 
@@ -508,6 +544,7 @@ pub fn check_bindings(
             watched.len()
         );
     }
+    rebuild(&expected, &watched, &bindings, &mut allocators);
     if !memory.fault_done && memory.seconds >= 45 && !watched.is_empty() {
         memory.fault_done = true;
         make_fault(
@@ -549,6 +586,14 @@ fn find_watched(
     }
 }
 
+fn view_id(resource: Option<BindingResourceId>) -> String {
+    match resource {
+        Some(BindingResourceId::TextureView(_, view)) => format!("{view:?}"),
+        Some(other) => format!("{other:?}"),
+        None => "fallback".into(),
+    }
+}
+
 fn log_material(
     frame: u64,
     id: UntypedAssetId,
@@ -569,6 +614,34 @@ fn log_material(
         want.generation,
         slab.bind_group.as_ref().map(BindGroup::id)
     );
+    if let Some((_, resource)) = want.resources.iter().find(|(index, _)| *index == EMISSIVE)
+        && let Some(at) = slab.bf_slot(binding.slot, EMISSIVE)
+    {
+        let (held, bound) = slab.bf_at(*resource, at);
+        let image = match resource {
+            BindingResourceId::TextureView(_, view) => memory.views.get(view),
+            _ => None,
+        }
+        .and_then(|image| images.get(*image));
+        println!(
+            "BFLINE {time} {frame} group {} slot {} emissive index {at} slab {} bound {} image {} {}",
+            binding.group.0,
+            binding.slot.0,
+            view_id(held),
+            view_id(bound),
+            view_id(image.map(|i| BindingResourceId::TextureView(
+                TextureViewDimension::D2,
+                i.texture_view.id()
+            ))),
+            image.map_or("none".to_string(), |i| format!(
+                "{:?} {}x{} mips {}",
+                i.texture.format(),
+                i.texture.width(),
+                i.texture.height(),
+                i.texture.mip_level_count()
+            ))
+        );
+    }
     for (index, resource) in &want.resources {
         let Some(at) = slab.bf_slot(binding.slot, *index) else {
             continue;
@@ -644,6 +717,46 @@ fn log_material(
     }
 }
 
+/// Does what the file `BF_REBUILD` names asks for.
+fn rebuild(
+    expected: &HashMap<UntypedAssetId, Expected>,
+    watched: &HashSet<UntypedAssetId>,
+    bindings: &RenderMaterialBindings,
+    allocators: &mut MaterialBindGroupAllocators,
+) {
+    static FILE: LazyLock<Option<std::path::PathBuf>> =
+        LazyLock::new(|| std::env::var_os("BF_REBUILD").map(Into::into));
+    let Some(what) = FILE.as_ref().and_then(|file| {
+        let what = std::fs::read_to_string(file).ok()?;
+        std::fs::remove_file(file).ok()?;
+        Some(what)
+    }) else {
+        return;
+    };
+    let buffers = what.trim() == "buffers";
+    let mut slabs = HashSet::<(TypeId, u32)>::default();
+    for id in watched {
+        if let (Some(want), Some(binding)) = (expected.get(id), bindings.get(id))
+            && slabs.insert((want.allocator, binding.group.0))
+            && let Some(MaterialBindGroupAllocator::Bindless(allocator)) =
+                allocators.get_mut(&want.allocator)
+        {
+            allocator.slabs[binding.group.0 as usize].bf_rebuild(buffers);
+            println!(
+                "BFREBUILD {} {} {} of slab {}",
+                now(),
+                FRAME.load(Relaxed),
+                if buffers {
+                    "buffers and bind group"
+                } else {
+                    "bind group"
+                },
+                binding.group.0
+            );
+        }
+    }
+}
+
 /// Makes the fault `BF_FAULT` names in the watched materials' emissive texture.
 fn make_fault(
     expected: &HashMap<UntypedAssetId, Expected>,
@@ -675,6 +788,12 @@ fn make_fault(
             "slab" => {
                 if let Some(array) = slab.textures.get_mut(&BindlessResourceType::Texture2d) {
                     array.bindings[at as usize] = None;
+                }
+                slab.bind_group = None;
+            }
+            "bound" => {
+                if let Some(array) = slab.textures.get_mut(&BindlessResourceType::Texture2d) {
+                    slab.bf_restore = array.bindings[at as usize].take().map(|b| (at as usize, b));
                 }
                 slab.bind_group = None;
             }
