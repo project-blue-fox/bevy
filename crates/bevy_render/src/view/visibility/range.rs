@@ -263,3 +263,93 @@ pub fn write_render_visibility_ranges(
         .write_buffer(&render_device, &render_queue);
     render_visibility_ranges.buffer_dirty = false;
 }
+
+#[cfg(test)]
+mod tests {
+    use bevy_ecs::{schedule::Schedule, world::World};
+    use bevy_platform::time::Instant;
+    use core::time::Duration;
+
+    use super::*;
+    use crate::MainWorld;
+
+    /// A main world and a render world that runs the extraction of the ranges.
+    struct Worlds {
+        main: World,
+        render: World,
+        schedule: Schedule,
+    }
+
+    impl Worlds {
+        fn new() -> Self {
+            let mut render = World::new();
+            render.init_resource::<MainWorld>();
+            render.init_resource::<RenderVisibilityRanges>();
+            let mut schedule = Schedule::default();
+            schedule.add_systems(extract_visibility_ranges);
+            Worlds {
+                main: World::new(),
+                render,
+                schedule,
+            }
+        }
+
+        /// One frame's extraction; returns how long the system took.
+        fn extract(&mut self) -> Duration {
+            core::mem::swap(
+                &mut **self.render.resource_mut::<MainWorld>(),
+                &mut self.main,
+            );
+            let start = Instant::now();
+            self.schedule.run(&mut self.render);
+            let duration = start.elapsed();
+            core::mem::swap(
+                &mut **self.render.resource_mut::<MainWorld>(),
+                &mut self.main,
+            );
+            self.main.clear_trackers();
+            duration
+        }
+    }
+
+    /// The `n`th of a family of distinct crossfading ranges.
+    fn range(n: usize) -> VisibilityRange {
+        let near = n as f32;
+        VisibilityRange {
+            start_margin: near..near + 1.0,
+            end_margin: near + 10.0..near + 11.0,
+            use_aabb: false,
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement: run in a release build with `--ignored --nocapture`"]
+    #[expect(clippy::print_stdout, reason = "a measurement prints its result")]
+    fn measure_extraction_with_few_changes() {
+        const ENTITIES: usize = 100_000;
+        const CHANGES: usize = 10;
+        const FRAMES: usize = 200;
+
+        let mut worlds = Worlds::new();
+        let entities: Vec<Entity> = (0..ENTITIES)
+            .map(|i| worlds.main.spawn(range(i % 100)).id())
+            .collect();
+        worlds.extract();
+
+        let mut total = Duration::ZERO;
+        for frame in 0..FRAMES {
+            for change in 0..CHANGES {
+                let entity = entities[(frame * CHANGES + change) * 97 % ENTITIES];
+                worlds
+                    .main
+                    .entity_mut(entity)
+                    .insert(range((frame + change) % 100));
+            }
+            total += worlds.extract();
+        }
+        println!(
+            "{ENTITIES} ranged entities, {CHANGES} changes per frame: {:.4} ms per extraction",
+            total.as_secs_f64() * 1000.0 / FRAMES as f64
+        );
+    }
+}
