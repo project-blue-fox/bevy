@@ -15,7 +15,9 @@ use self::instances::{ChangedInstanceFilter, InstanceInputs, InstanceQueryData, 
 use self::lights::LightState;
 use self::tlas::TlasState;
 pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};
-use super::{blas::BlasManager, extract::StandardMaterialAssets, RaytracingMesh3d};
+use super::{
+    blas::BlasManager, extract::StandardMaterialAssets, range::ExtractedViewers, RaytracingMesh3d,
+};
 use bevy_ecs::{
     entity::Entity,
     lifecycle::RemovedComponents,
@@ -59,6 +61,16 @@ impl RaytracingSceneBindings {
     /// frame's table translates from this frame's light ids rather than older ones.
     pub fn note_light_translations_consumed(&self) {
         self.lights.note_translations_consumed();
+    }
+
+    /// How often the TLAS has been built. A frame in which nothing traced changed builds none.
+    pub fn tlas_build_count(&self) -> u64 {
+        self.tlas.build_count
+    }
+
+    /// How many instances the TLAS holds.
+    pub fn traced_instance_count(&self) -> u32 {
+        self.instances.traced_count
     }
 }
 
@@ -130,6 +142,7 @@ pub fn prepare_raytracing_scene_resources(
     mut removed_instances: RemovedComponents<RaytracingMesh3d>,
     directional_lights: Query<(Entity, &ExtractedDirectionalLight)>,
     needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
+    viewers: Res<ExtractedViewers>,
     mesh_allocator: Res<MeshAllocator>,
     blas_manager: Res<BlasManager>,
     material_assets: Res<StandardMaterialAssets>,
@@ -162,6 +175,7 @@ pub fn prepare_raytracing_scene_resources(
     bindings
         .instances
         .remove_instances(&mut bindings.lights, removed_instances.read());
+    bindings.instances.update_range(&viewers.0);
     let inputs = InstanceInputs {
         assets: &bindings.assets,
         blas_manager: &blas_manager,

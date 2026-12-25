@@ -2,6 +2,7 @@ use super::{RaytracingMesh3d, RaytracingSceneBindings, RaytracingStandIn};
 use bevy_asset::{AssetEvent, AssetId, Assets, Handle};
 use bevy_camera::Camera;
 use bevy_ecs::{
+    batching::BatchingStrategy,
     lifecycle::RemovedComponents,
     message::MessageReader,
     name::Name,
@@ -123,6 +124,8 @@ pub fn extract_raytracing_scene_transforms(
 ) {
     main_instances
         .par_iter()
+        // Few of them move in most frames, and looking at one costs less than handing it to a thread
+        .batching_strategy(BatchingStrategy::new().min_batch_size(4096))
         .for_each(|(render_entity, transform, previous_frame_transform)| {
             let previous_frame_transform = previous_frame_transform
                 .cloned()

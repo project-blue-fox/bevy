@@ -1,7 +1,7 @@
 use crate::meshlet::asset::{MeshletAabb, MeshletAabbErrorOffset, MeshletCullData};
 
 use super::{
-    asset::{BvhNode, Meshlet, MeshletBoundingSphere, MeshletMesh},
+    asset::{BvhNode, FlatMeshletMesh, Meshlet, MeshletBoundingSphere, MeshletMesh},
     pages::snap_uvs,
 };
 use alloc::borrow::Cow;
@@ -91,8 +91,10 @@ impl MeshletMesh {
     /// Process a [`Mesh`] to generate a [`MeshletMesh`].
     ///
     /// Coarser levels merge vertices at one position whose normals are less than 60 degrees apart. UV
-    /// seams and harder edges stay, and so does the outline of a mesh that is not closed, so that tiles
-    /// that share an edge do not part.
+    /// seams and harder edges stay until keeping them costs more than giving them up: a triangle that
+    /// reaches over one shows the texture of one side and counts as an error of its own size, so it is
+    /// drawn where it covers about a pixel at most. The outline of a mesh that is not closed always stays,
+    /// so that tiles that share an edge do not part.
     ///
     /// This process is very slow, and should be done ahead of time, and not at runtime. It uses no
     /// random numbers: the same build of the program makes the same bytes from the same input.
@@ -208,7 +210,7 @@ impl MeshletMesh {
         };
 
         // Solid meshes may simplify across vertices that share a position, but not across these
-        let protected = (!options.preserve_card_area)
+        let mut protected = (!options.preserve_card_area)
             .then(|| protected_splits(&vertex_buffer, vertex_stride, &position_only_vertex_remap));
 
         let mut vertex_locks = vec![false; position_only_vertex_remap.len()];
@@ -275,6 +277,7 @@ impl MeshletMesh {
                 let _e = s.enter();
 
                 // Simplify the group to ~50% triangle count
+                let mut moved = Vec::new();
                 let simplify = |indices: &[u32]| {
                     simplify_meshlet_group(
                         indices,
@@ -286,7 +289,7 @@ impl MeshletMesh {
                     )
                 };
                 let indices = group_indices(&group, &meshlets, &welded);
-                let simplified = if two_sided {
+                let mut simplified = if two_sided {
                     simplify_one_side(
                         &indices,
                         &position_only_vertex_remap,
@@ -296,6 +299,21 @@ impl MeshletMesh {
                 } else {
                     simplify(&indices)
                 };
+                if !options.preserve_card_area
+                    && let Some(joined) = simplify_across_charts(
+                        &indices,
+                        &vertex_buffer,
+                        vertex_stride,
+                        &position_only_vertex_remap,
+                        &vertex_locks,
+                    )
+                    && simplified
+                        .as_ref()
+                        .is_none_or(|&(_, error)| joined.error < error)
+                {
+                    simplified = Some((joined.indices, joined.error));
+                    moved = joined.vertices;
+                }
                 let Some((simplified_group_indices, mut group_error)) = simplified else {
                     // Couldn't simplify the group enough
                     return Err(group);
@@ -308,32 +326,42 @@ impl MeshletMesh {
                 }
                 group.parent_error = group_error;
 
-                // Build new meshlets using the simplified group (with grown cards: after they grew)
-                let new_meshlets = (!options.preserve_card_area).then(|| {
-                    compute_meshlets(
-                        &simplified_group_indices,
-                        &vertices,
-                        &position_only_vertex_remap,
-                        Some((group.lod_bounds, group.parent_error)),
-                        false,
-                    )
-                });
-
-                Ok((group, simplified_group_indices, new_meshlets))
+                Ok((group, simplified_group_indices, moved))
             });
 
-            let simplified: Vec<_> = if options.preserve_card_area {
-                // Grow the surviving cards of each group (serial: new vertices are appended), then
-                // build the new meshlets from the grown vertices.
-                let mut grown = Vec::with_capacity(simplified.len());
-                for result in simplified {
-                    let (mut group, mut indices, _) = match result {
-                        Ok(ok) => ok,
-                        Err(group) => {
-                            grown.push(Err(group));
-                            continue;
+            // Append the new vertices of each group (serial): of the cards that grow, and of the solid
+            // triangles that reach over a chart's edge.
+            let mut grown = Vec::with_capacity(simplified.len());
+            for result in simplified {
+                let (mut group, mut indices, moved) = match result {
+                    Ok(ok) => ok,
+                    Err(group) => {
+                        grown.push(Err(group));
+                        continue;
+                    }
+                };
+                if let Some(protected) = &mut protected {
+                    let first_new = (vertex_buffer.len() / vertex_stride) as u32;
+                    for vertex in &moved {
+                        let start = vertex.position_of as usize * vertex_stride;
+                        vertex_buffer.extend_from_within(start..start + vertex_stride);
+                        let at = vertex_buffer.len() - vertex_stride;
+                        vertex_buffer[at + 12..at + 24]
+                            .copy_from_slice(bytemuck::bytes_of(&vertex.normal));
+                        vertex_buffer[at + 24..at + 32]
+                            .copy_from_slice(bytemuck::bytes_of(&vertex.uv));
+                        position_only_vertex_remap
+                            .push(position_only_vertex_remap[vertex.position_of as usize]);
+                        vertex_locks.push(false);
+                        position_user_locks.push(false);
+                        protected.push(true);
+                    }
+                    for index in &mut indices {
+                        if let Some(new) = index.checked_sub(NEW_VERTEX) {
+                            *index = first_new + new;
                         }
-                    };
+                    }
+                } else {
                     let original = group_indices(&group, &meshlets, &welded);
                     let Some(growth) = grow_cards(
                         &original,
@@ -374,28 +402,26 @@ impl MeshletMesh {
                         }
                         group.parent_error += growth.extra_error;
                     }
-                    grown.push(Ok((group, indices)));
                 }
-                let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
-                grown.par_chunk_map(AsyncComputeTaskPool::get(), 1, |_, grown| {
-                    let (group, indices) = grown[0].as_ref().map_err(Clone::clone)?;
-                    Ok((
-                        group.clone(),
-                        compute_meshlets(
-                            indices,
-                            &vertices,
-                            &position_only_vertex_remap,
-                            Some((group.lod_bounds, group.parent_error)),
-                            true,
-                        ),
-                    ))
-                })
-            } else {
-                simplified
-                    .into_iter()
-                    .map(|result| result.map(|(group, _, meshlets)| (group, meshlets.unwrap())))
-                    .collect()
-            };
+                grown.push(Ok((group, indices)));
+            }
+            let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
+            let simplified = grown.par_chunk_map(AsyncComputeTaskPool::get(), 1, |_, grown| {
+                let (group, indices) = match &grown[0] {
+                    Ok(ok) => ok,
+                    Err(group) => return Err(group.clone()),
+                };
+                Ok((
+                    group.clone(),
+                    compute_meshlets(
+                        indices,
+                        &vertices,
+                        &position_only_vertex_remap,
+                        Some((group.lod_bounds, group.parent_error)),
+                        options.preserve_card_area,
+                    ),
+                ))
+            });
 
             let first_group = all_groups.len() as u32;
             let mut passed_tris = 0;
@@ -462,7 +488,7 @@ impl MeshletMesh {
         snap_uvs(&mut vertex_uvs);
         vertex_positions.set_uninitialized(false);
 
-        Ok(Self {
+        let flat = FlatMeshletMesh {
             vertex_positions: vertex_positions.into_vec().into(),
             vertex_normals: vertex_normals.into(),
             vertex_uvs: vertex_uvs.into(),
@@ -478,7 +504,8 @@ impl MeshletMesh {
                 .collect(),
             aabb,
             bvh_depth: depth,
-        })
+        };
+        Ok(Self::from_flat(&flat).expect("the builder's output lays out in pages"))
     }
 }
 
@@ -488,7 +515,8 @@ impl MeshletMesh {
     /// [`Self::coarse_mesh`].
     pub fn lod_errors(&self) -> Vec<f32> {
         let mut errors: Vec<f32> = self
-            .meshlet_cull_data
+            .paged
+            .cull_data
             .iter()
             .map(|cull_data| cull_data.aabb.error)
             .collect();
@@ -508,6 +536,13 @@ impl MeshletMesh {
     /// [`MeshletAssembly`](super::MeshletAssembly) from its parts' coarse levels: merge the cuts,
     /// placed, and take the largest error times its placement's scale.
     pub fn coarse_mesh(&self, max_error: f32) -> (Mesh, f32) {
+        self.flat().coarse_mesh(max_error)
+    }
+}
+
+impl FlatMeshletMesh {
+    /// [`MeshletMesh::coarse_mesh`] of the flat arrays.
+    fn coarse_mesh(&self, max_error: f32) -> (Mesh, f32) {
         // `f32::MAX` is the "no coarser level" parent error, which must stay above the threshold.
         let max_error = max_error.clamp(0.0, f32::MAX.next_down());
         let (mut positions, mut normals, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
@@ -1529,8 +1564,9 @@ fn grow_cards(
     Some(growth)
 }
 
-/// For the solid meshes, per vertex, whether its position holds a split that every level keeps: two UVs,
-/// or two normals farther apart than [`HARD_EDGE_COS`].
+/// For the solid meshes, per vertex, whether its position holds a split: two UVs, or two normals farther
+/// apart than [`HARD_EDGE_COS`]. Levels keep them while that has the smaller error (see
+/// [`simplify_across_charts`]).
 ///
 /// Many solids have a normal per face or nearly so, thus several vertices at nearly every position.
 /// meshopt does not move a position with more than two on its own, so such a mesh would get no
@@ -1552,10 +1588,10 @@ fn protected_splits(
     }
     let mut protected = vec![false; position_only_vertex_remap.len()];
     for vertices in &at_position {
-        let split = vertices.iter().tuple_combinations().any(|(&a, &b)| {
-            let ((normal_a, uv_a), (normal_b, uv_b)) = (read(a), read(b));
-            uv_a.distance_squared(uv_b) > 1e-10 || normal_a.dot(normal_b) <= HARD_EDGE_COS
-        });
+        let split = vertices
+            .iter()
+            .tuple_combinations()
+            .any(|(&a, &b)| is_split(read(a), read(b)));
         if split {
             for &vertex in vertices {
                 protected[vertex as usize] = true;
@@ -1643,6 +1679,224 @@ fn simplify_across_splits(
     };
     simplified.truncate(count);
     (simplified, error)
+}
+
+/// Added to an index of [`JoinedCharts::indices`] that counts [`JoinedCharts::vertices`].
+const NEW_VERTEX: u32 = 1 << 31;
+
+/// A vertex for a triangle that reaches over the edge of its chart: at the position of `position_of`, with
+/// the normal and the UV of the triangle's own chart.
+struct ChartVertex {
+    position_of: u32,
+    normal: Vec3,
+    uv: Vec2,
+}
+
+/// A group of a solid mesh, simplified across its UV seams and hard edges.
+struct JoinedCharts {
+    /// The triangles. An index from [`NEW_VERTEX`] on is one of `vertices`.
+    indices: Vec<u32>,
+    vertices: Vec<ChartVertex>,
+    /// In the mesh's units: how far the surface moved, and at least the side of a square as large as the
+    /// largest triangle that reaches over the edge of its chart.
+    error: f32,
+}
+
+/// Whether two vertices at one position are on two sides of a UV seam or of a hard edge.
+fn is_split((normal_a, uv_a): (Vec3, Vec2), (normal_b, uv_b): (Vec3, Vec2)) -> bool {
+    uv_a.distance_squared(uv_b) > 1e-10 || normal_a.dot(normal_b) <= HARD_EDGE_COS
+}
+
+/// The charts of a group: the parts of its surface within which UVs and normals run on.
+struct Charts {
+    /// Per vertex of the group its chart.
+    of: HashMap<u32, u32>,
+    /// Per position and chart a vertex of the group.
+    vertex_at: HashMap<(u32, u32), u32>,
+    /// Per chart the smallest and the largest UV.
+    bounds: Vec<(Vec2, Vec2)>,
+    /// Per vertex its largest triangle.
+    largest: HashMap<u32, (f32, [u32; 3])>,
+}
+
+impl Charts {
+    fn new(
+        indices: &[u32],
+        position: impl Fn(u32) -> Vec3,
+        surface: impl Fn(u32) -> (Vec3, Vec2),
+        remap: &[u32],
+    ) -> Self {
+        fn find(parent: &mut [u32], mut v: u32) -> u32 {
+            while parent[v as usize] != v {
+                parent[v as usize] = parent[parent[v as usize] as usize];
+                v = parent[v as usize];
+            }
+            v
+        }
+        // In the order of their first use, so that nothing hangs on the order of a map.
+        let mut ids = HashMap::<u32, u32>::default();
+        let mut vertices = Vec::new();
+        for &v in indices {
+            ids.entry(v).or_insert_with(|| {
+                vertices.push(v);
+                vertices.len() as u32 - 1
+            });
+        }
+        let mut parent: Vec<u32> = (0..vertices.len() as u32).collect();
+        let mut join = |a: u32, b: u32| {
+            let (a, b) = (find(&mut parent, a), find(&mut parent, b));
+            parent[a.max(b) as usize] = a.min(b);
+        };
+        let mut largest = HashMap::<u32, (f32, [u32; 3])>::default();
+        for &t in indices.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|v| ids[&v]);
+            join(a, b);
+            join(b, c);
+            let [a, b, c] = t.map(&position);
+            let area = (b - a).cross(c - a).length() * 0.5;
+            for v in t {
+                let of_vertex = largest.entry(v).or_insert((area, t));
+                if area > of_vertex.0 {
+                    *of_vertex = (area, t);
+                }
+            }
+        }
+        let mut at_position = HashMap::<u32, SmallVec<[u32; 4]>>::default();
+        for (id, &v) in vertices.iter().enumerate() {
+            let others = at_position.entry(remap[v as usize]).or_default();
+            for &other in others.iter() {
+                if !is_split(surface(v), surface(vertices[other as usize])) {
+                    join(id as u32, other);
+                }
+            }
+            others.push(id as u32);
+        }
+
+        let mut of = HashMap::default();
+        let mut vertex_at = HashMap::default();
+        let mut bounds = vec![(Vec2::MAX, Vec2::MIN); vertices.len()];
+        for (id, &v) in vertices.iter().enumerate() {
+            let chart = find(&mut parent, id as u32);
+            of.insert(v, chart);
+            vertex_at.entry((remap[v as usize], chart)).or_insert(v);
+            let (min, max) = &mut bounds[chart as usize];
+            let uv = surface(v).1;
+            (*min, *max) = (min.min(uv), max.max(uv));
+        }
+        Self {
+            of,
+            vertex_at,
+            bounds,
+            largest,
+        }
+    }
+}
+
+/// Simplifies a group of a solid mesh to about half its triangles, across UV seams and hard edges.
+///
+/// A generated texture atlas can have thousands of charts, some of a few triangles. If every level kept
+/// their edges ([`protected_splits`]), the levels would end when little but edges is left, at a hundred
+/// thousand triangles on a model of a metre: far away, all of them fall into a few pixels.
+///
+/// meshopt gives a vertex that moves onto a seam one of the vertices there, whatever its chart. So every
+/// triangle gets the vertices of one chart, the one most of its corners have a vertex in. For a corner
+/// that has none, the chart's UVs are drawn on from the triangle's first corner in it, within the
+/// chart's bounds. What such a triangle shows is only near to what was there, so it counts as an
+/// error: it is drawn where it covers about a pixel at most.
+///
+/// `None` if too much is left.
+fn simplify_across_charts(
+    indices: &[u32],
+    vertex_buffer: &[u8],
+    vertex_stride: usize,
+    position_only_vertex_remap: &[u32],
+    vertex_locks: &[bool],
+) -> Option<JoinedCharts> {
+    let read = |v: u32| -> [f32; 8] {
+        bytemuck::pod_read_unaligned(&vertex_buffer[v as usize * vertex_stride..][..32])
+    };
+    let position = |v: u32| Vec3::from_slice(&read(v)[0..3]);
+    let surface = |v: u32| {
+        let vertex = read(v);
+        (
+            Vec3::from_slice(&vertex[3..6]),
+            Vec2::from_slice(&vertex[6..8]),
+        )
+    };
+    let at = |v: u32| position_only_vertex_remap[v as usize];
+
+    let flags: Vec<u8> = vertex_locks.iter().map(|&lock| u8::from(lock)).collect();
+    let (mut simplified, error) =
+        simplify_across_splits(indices, vertex_buffer, vertex_stride, &flags);
+    if simplified.len() as f32 / indices.len() as f32 > SIMPLIFICATION_FAILURE_PERCENTAGE {
+        return None;
+    }
+    let before = triangle_area(indices, vertex_buffer, vertex_stride);
+    let after = triangle_area(&simplified, vertex_buffer, vertex_stride);
+    let error = error.max(lost_area_error(before, after));
+
+    let charts = Charts::new(indices, position, surface, position_only_vertex_remap);
+    let mut vertices = Vec::new();
+    let mut new_ids = HashMap::<(u32, u32), u32>::default();
+    let mut largest_over_edge = 0.0f32;
+    for t in simplified.as_chunks_mut::<3>().0 {
+        let corners = *t;
+        let of_corner = corners.map(|v| charts.of[&v]);
+        let in_chart = |chart: u32| corners.map(|v| charts.vertex_at.get(&(at(v), chart)).copied());
+        // The first of the charts with the most corners.
+        let mut chart = of_corner[0];
+        let mut found = in_chart(chart);
+        for other in [of_corner[1], of_corner[2]] {
+            let of_other = in_chart(other);
+            if of_other.iter().flatten().count() > found.iter().flatten().count() {
+                (chart, found) = (other, of_other);
+            }
+        }
+        let base = found.iter().flatten().next().copied().unwrap_or(corners[0]);
+        if found.iter().any(Option::is_none) {
+            let [a, b, c] = corners.map(position);
+            largest_over_edge = largest_over_edge.max((b - a).cross(c - a).length() * 0.5);
+        }
+        for ((corner, vertex), found) in corners.into_iter().zip(t).zip(found) {
+            *vertex = found.unwrap_or_else(|| {
+                *new_ids.entry((at(corner), chart)).or_insert_with(|| {
+                    let (min, max) = charts.bounds[chart as usize];
+                    let uv = drawn_on_uv(
+                        charts.largest[&base].1.map(|v| (position(v), surface(v).1)),
+                        (position(base), surface(base).1),
+                        position(corner),
+                    );
+                    vertices.push(ChartVertex {
+                        position_of: corner,
+                        normal: surface(base).0,
+                        uv: uv.clamp(min, max),
+                    });
+                    NEW_VERTEX + vertices.len() as u32 - 1
+                })
+            });
+        }
+    }
+    Some(JoinedCharts {
+        indices: simplified,
+        vertices,
+        error: error.max(largest_over_edge.sqrt()),
+    })
+}
+
+/// The UV at `to`, from the UV at `from` and the way UVs run over `triangle`.
+fn drawn_on_uv(triangle: [(Vec3, Vec2); 3], from: (Vec3, Vec2), to: Vec3) -> Vec2 {
+    let [(a, uv_a), (b, uv_b), (c, uv_c)] = triangle;
+    let (ab, ac, way) = (b - a, c - a, to - from.0);
+    // `way` in the plane of the triangle, as shares of its two edges.
+    let (bb, bc, cc) = (ab.dot(ab), ab.dot(ac), ac.dot(ac));
+    let determinant = bb * cc - bc * bc;
+    if determinant <= bb * cc * 1e-6 {
+        return from.1;
+    }
+    let (wb, wc) = (way.dot(ab), way.dot(ac));
+    let u = (wb * cc - wc * bc) / determinant;
+    let v = (wc * bb - wb * bc) / determinant;
+    from.1 + (uv_b - uv_a) * u + (uv_c - uv_a) * v
 }
 
 /// The error a loss of surface stands for: a quarter of the side of a square of the lost area.
@@ -2366,7 +2620,7 @@ mod tests {
     /// The longest open edge (used by one triangle) along the grid's outer border, in grid steps, over every
     /// cut: all the mesh draws at one error. Longer than a step, it skips border vertices: a crack against
     /// a neighbour that keeps them.
-    fn longest_border_edge(mesh: &MeshletMesh) -> f32 {
+    fn longest_border_edge(mesh: &FlatMeshletMesh) -> f32 {
         mesh.lod_errors()
             .into_iter()
             .flat_map(|error| open_edges(&mesh.coarse_mesh(error).0))
@@ -2381,7 +2635,7 @@ mod tests {
         let mesh = grid();
         let row = SIDE / 2;
         let locks: Vec<bool> = (0..SIDE * SIDE).map(|k| k / SIDE == row).collect();
-        let kept = |meshlets: &MeshletMesh| {
+        let kept = |meshlets: &FlatMeshletMesh| {
             let z = row as f32 * SPACING;
             let row_at = |error| {
                 let positions =
@@ -2558,7 +2812,7 @@ mod tests {
     /// The summed triangle area of the LOD cut at every error the mesh has (a meshlet is in the cut
     /// at `t` when its own error is at most `t` and its group's parent error above `t`), coarsest
     /// last, with the number of triangles of each cut.
-    fn cut_areas(mesh: &MeshletMesh) -> Vec<(f32, f32, usize)> {
+    fn cut_areas(mesh: &FlatMeshletMesh) -> Vec<(f32, f32, usize)> {
         let parent = parent_errors(mesh);
         let triangles = triangles_by_meshlet(mesh);
         let own: Vec<f32> = mesh
@@ -2589,8 +2843,12 @@ mod tests {
             .collect()
     }
 
-    impl MeshletMesh {
+    impl FlatMeshletMesh {
         /// Every error a meshlet of the mesh has, finest first.
+        fn lod_errors(&self) -> Vec<f32> {
+            self.lod_errors_for_test()
+        }
+
         fn lod_errors_for_test(&self) -> Vec<f32> {
             let mut errors: Vec<f32> = self
                 .meshlet_cull_data
@@ -2604,7 +2862,7 @@ mod tests {
     }
 
     /// The triangles of every meshlet as quantized positions.
-    fn triangles_by_meshlet(mesh: &MeshletMesh) -> Vec<Vec<[IVec3; 3]>> {
+    fn triangles_by_meshlet(mesh: &FlatMeshletMesh) -> Vec<Vec<[IVec3; 3]>> {
         let bits = BitVec::<u32, Lsb0>::from_slice(&mesh.vertex_positions);
         mesh.meshlets
             .iter()
@@ -2696,7 +2954,7 @@ mod tests {
         .with_inserted_indices(Indices::U32(indices))
     }
 
-    fn build_cards(mesh: &Mesh) -> MeshletMesh {
+    fn build_cards(mesh: &Mesh) -> FlatMeshletMesh {
         AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
         MeshletMesh::from_mesh_with_options(
             mesh,
@@ -2706,7 +2964,7 @@ mod tests {
                 preserve_card_area: true,
             },
         )
-        .unwrap()
+        .unwrap().flat()
     }
 
     #[test]
@@ -2817,7 +3075,7 @@ mod tests {
         );
     }
 
-    fn baked_bytes(m: &MeshletMesh) -> [Vec<u8>; 7] {
+    fn baked_bytes(m: &FlatMeshletMesh) -> [Vec<u8>; 7] {
         [
             bytemuck::cast_slice::<u32, u8>(&m.vertex_positions).to_vec(),
             bytemuck::cast_slice::<u32, u8>(&m.vertex_normals).to_vec(),
@@ -2836,7 +3094,7 @@ mod tests {
         let build = || {
             baked_bytes(
                 &MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                    .unwrap(),
+                    .unwrap().flat(),
             )
         };
         let expected = build();
@@ -2922,7 +3180,7 @@ mod tests {
     }
 
     /// The error of the coarser meshlets that replace each meshlet, from the BVH leaves.
-    fn parent_errors(mesh: &MeshletMesh) -> Vec<f32> {
+    fn parent_errors(mesh: &FlatMeshletMesh) -> Vec<f32> {
         let mut parent = vec![-1.0; mesh.meshlets.len()];
         for node in mesh.bvh.iter() {
             for i in 0..8 {
@@ -3116,7 +3374,7 @@ mod tests {
 
     /// The triangles of the cut at error `t`, each in one rotation, and the same turned over;
     /// both sorted. Equal where every face has its back.
-    fn faces_and_backs(mesh: &MeshletMesh, t: f32) -> [Vec<[[i32; 3]; 3]>; 2] {
+    fn faces_and_backs(mesh: &FlatMeshletMesh, t: f32) -> [Vec<[[i32; 3]; 3]>; 2] {
         let parent = parent_errors(mesh);
         let turn = |[a, b, c]: [[i32; 3]; 3]| [a, b, c].min([b, c, a]).min([c, a, b]);
         let mut faces = [Vec::new(), Vec::new()];
@@ -3256,7 +3514,7 @@ mod tests {
                     preserve_card_area: cards,
                 },
             )
-            .unwrap()
+            .unwrap().flat()
         };
         let (plain, cards) = (build(false), build(true));
         let plain_cuts = cut_areas(&plain);
@@ -3358,7 +3616,7 @@ mod tests {
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
             &locks,
         )
-        .unwrap();
+        .unwrap().flat();
         let errors = meshlets.lod_errors();
         assert_eq!(errors[0], 0.0);
         assert!(errors.len() > 3 && errors.is_sorted(), "{errors:?}");
@@ -3441,7 +3699,7 @@ mod tests {
             let mesh = moved(&grid(), 100.0, offset);
             let meshlets =
                 MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                    .unwrap();
+                    .unwrap().flat();
             let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
             assert!(meshlets.meshlets.len() > level_0, "it simplifies");
         }
@@ -3575,7 +3833,7 @@ mod tests {
     fn a_meshlet_of_only_degenerate_triangles_builds() {
         AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
         let mesh = with_degenerate_strip(&moved(&grid(), 1.0, Vec3::new(1000.0, 0.0, 0.0)), 126);
-        MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR).unwrap();
+        MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR).unwrap().flat();
     }
 
     /// `side` x `side` bumpy patches of 8 x 8 quads (one cluster each) with a gap between them: pieces
@@ -3622,7 +3880,7 @@ mod tests {
             &patch_field(8),
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
         )
-        .unwrap();
+        .unwrap().flat();
         // The group of every finest cluster, from the BVH leaves: its parent error and its size.
         let mut groups = 0;
         for node in mesh.bvh.iter() {
@@ -3735,14 +3993,14 @@ mod tests {
         solid(positions, normals, uvs, indices)
     }
 
-    fn build_solid(mesh: &Mesh, locks: &[bool]) -> MeshletMesh {
+    fn build_solid(mesh: &Mesh, locks: &[bool]) -> FlatMeshletMesh {
         AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
         MeshletMesh::from_mesh_with_locks(
             mesh,
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
             locks,
         )
-        .unwrap()
+        .unwrap().flat()
     }
 
     #[test]
@@ -3810,6 +4068,124 @@ mod tests {
             assert!((area / 2.0 / 96.0 - 1.0).abs() < 0.001, "area {area}");
             assert!(turned < area * 1e-3, "{turned} of {area}");
         }
+    }
+
+    /// The grid with a texture atlas of charts of `cell` x `cell` quads: chart `k` has the UVs around
+    /// `chart_center(k)`, 0.0002 per step.
+    fn atlas_grid(cell: usize) -> Mesh {
+        let source = grid();
+        let positions = attribute3(&source, Mesh::ATTRIBUTE_POSITION);
+        let normals = attribute3(&source, Mesh::ATTRIBUTE_NORMAL);
+        let side = (SIDE - 1).div_ceil(cell);
+        let mut ids = HashMap::<(usize, usize), u32>::default();
+        let (mut at, mut normal, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
+        let indices = source.indices().unwrap().iter().collect::<Vec<_>>();
+        let indices = indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|t| {
+                let i = t.iter().map(|v| v % SIDE).min().unwrap() / cell;
+                let j = t.iter().map(|v| v / SIDE).min().unwrap() / cell;
+                let chart = j * side + i;
+                t.map(|v| {
+                    *ids.entry((v, chart)).or_insert_with(|| {
+                        let middle = cell as f32 / 2.0;
+                        let step = |k: usize, first: usize| (k as f32 - middle) - (first * cell) as f32;
+                        at.push(positions[v].to_array());
+                        normal.push(normals[v].to_array());
+                        let uv = chart_center(chart)
+                            + Vec2::new(step(v % SIDE, i), step(v / SIDE, j)) * 0.0002;
+                        uvs.push(uv.to_array());
+                        at.len() as u32 - 1
+                    })
+                })
+            })
+            .collect();
+        solid(at, normal, uvs, indices)
+    }
+
+    /// Scattered over a texture, 0.02 apart.
+    fn chart_center(chart: usize) -> Vec2 {
+        let cell = chart * 1009 % 2401;
+        Vec2::new((cell % 49) as f32, (cell / 49) as f32) * 0.02 + 0.01
+    }
+
+    #[test]
+    fn a_texture_of_small_charts_does_not_end_the_levels() {
+        let source = atlas_grid(2);
+        let meshlets = build_solid(&source, &[]);
+        let coarsest = meshlets.coarse_mesh(1e9).0;
+        let plain = build_solid(&grid(), &[]).coarse_mesh(1e9).0;
+        assert!(
+            triangle_count(&coarsest) <= triangle_count(&plain) * 2,
+            "{} triangles, without charts {}",
+            triangle_count(&coarsest),
+            triangle_count(&plain)
+        );
+        for error in meshlets.lod_errors() {
+            assert_eq!(
+                inner_open_edges(&meshlets.coarse_mesh(error).0),
+                0,
+                "a crack at error {error}"
+            );
+        }
+        assert_eq!(longest_border_edge(&meshlets), 1.0);
+    }
+
+    #[test]
+    fn every_triangle_shows_one_chart_of_the_texture() {
+        let meshlets = build_solid(&atlas_grid(2), &[]);
+        for error in meshlets.lod_errors() {
+            let mesh = meshlets.coarse_mesh(error).0;
+            let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+            else {
+                unreachable!()
+            };
+            let indices: Vec<usize> = mesh.indices().unwrap().iter().collect();
+            for t in indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|v| Vec2::from(uvs[v]));
+                // A chart is 0.0004 wide, the next one 0.02 away.
+                let widest = a.distance(b).max(b.distance(c)).max(c.distance(a));
+                assert!(widest < 0.001, "{a} {b} {c} at error {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_triangle_over_the_edge_of_its_chart_counts_with_its_size() {
+        let (buffer, stride, remap, indices) = builder_input(&atlas_grid(2));
+        let locks = vec![false; remap.len()];
+        let joined = simplify_across_charts(&indices, &buffer, stride, &remap, &locks).unwrap();
+        assert!(joined.indices.len() * 10 <= indices.len() * 6);
+        assert!(!joined.vertices.is_empty());
+        let position = |v: u32| -> Vec3 {
+            let v = match v.checked_sub(NEW_VERTEX) {
+                Some(new) => joined.vertices[new as usize].position_of,
+                None => v,
+            };
+            bytemuck::pod_read_unaligned(&buffer[v as usize * stride..][..12])
+        };
+        for t in joined.indices.as_chunks::<3>().0 {
+            if t.iter().any(|&v| v >= NEW_VERTEX) {
+                let [a, b, c] = t.map(position);
+                let area = (b - a).cross(c - a).length() * 0.5;
+                assert!(joined.error >= area.sqrt(), "{} for {area} m2", joined.error);
+            }
+        }
+    }
+
+    #[test]
+    fn a_chart_is_drawn_on_the_way_its_triangle_runs() {
+        let triangle = [
+            (Vec3::ZERO, Vec2::new(0.5, 0.5)),
+            (Vec3::X, Vec2::new(0.6, 0.5)),
+            (Vec3::Z, Vec2::new(0.5, 0.7)),
+        ];
+        let uv = drawn_on_uv(triangle, triangle[1], Vec3::new(2.0, 5.0, 1.0));
+        assert!(uv.distance(Vec2::new(0.7, 0.7)) < 1e-6, "{uv}");
+        let flat = [triangle[0], triangle[1], (Vec3::X * 2.0, Vec2::ZERO)];
+        assert_eq!(drawn_on_uv(flat, triangle[1], Vec3::Z), triangle[1].1);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 
 use super::{
     instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager,
+    page_state::MeshletPages,
     raster_bins::MeshletRasterBins, resource_manager::ResourceManager,
 };
 use bevy_asset::{load_embedded_asset, AssetServer};
@@ -118,6 +119,7 @@ impl VirtualShadowBinResources {
         resource_manager: &ResourceManager,
         instance_manager: &InstanceManager,
         mesh_manager: &MeshletMeshManager,
+        mesh_pages: &MeshletPages,
         inputs: VirtualShadowBinInputs,
     ) -> Self {
         let bin_count = bins.bin_count();
@@ -194,8 +196,7 @@ impl VirtualShadowBinResources {
                     &BindGroupEntries::sequential((
                         inputs.raster_clusters.as_entire_binding(),
                         mesh_manager.meshlets.binding(),
-                        mesh_manager.indices.binding(),
-                        mesh_manager.vertex_positions.binding(),
+                        mesh_pages.buffer().as_entire_binding(),
                         instance_manager.instance_uniforms.binding().unwrap(),
                         resource_manager
                             .visibility_buffer_raster_cluster_prev_counts
@@ -203,7 +204,6 @@ impl VirtualShadowBinResources {
                         inputs.software_count.as_entire_binding(),
                         inputs.pool_view,
                         inputs.view,
-                        mesh_manager.vertex_uvs.binding(),
                         masked_bins.as_entire_binding(),
                     )),
                 ),

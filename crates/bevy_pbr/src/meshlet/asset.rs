@@ -2,7 +2,7 @@ use alloc::{sync::Arc, vec::Vec};
 use bevy_asset::{
     io::{Reader, Writer},
     saver::{AssetSaver, SavedAsset},
-    Asset, AssetLoader, AssetPath, AsyncWriteExt, LoadContext,
+    Asset, AssetLoader, AssetPath, AsyncReadExt, AsyncWriteExt, LoadContext,
 };
 use bevy_math::{Vec2, Vec3};
 use bevy_reflect::TypePath;
@@ -12,13 +12,13 @@ use lz4_flex::frame::FrameDecoder;
 use std::io::{Read, Write};
 use thiserror::Error;
 
-use super::pages::PagedMeshletMesh;
+use super::pages::{length_before_pages, PagedMeshletMesh};
 
 /// Unique identifier for the [`MeshletMesh`] asset format.
 const MESHLET_MESH_ASSET_MAGIC: u64 = 1717551717668;
 
 /// The current version of the [`MeshletMesh`] asset format: the payload in pages (`pages.rs`).
-pub const MESHLET_MESH_ASSET_VERSION: u64 = 4;
+pub const MESHLET_MESH_ASSET_VERSION: u64 = 5;
 
 /// The format before pages, which is still read: the flat arrays as one LZ4 frame.
 const MESHLET_MESH_FLAT_VERSION: u64 = 3;
@@ -50,25 +50,33 @@ pub fn meshlet_mesh_file_version(start: &[u8]) -> Option<u64> {
 /// See also [`MeshletMesh3d`](`super::MeshletMesh3d`) and [`MeshletPlugin`](`super::MeshletPlugin`).
 #[derive(Asset, TypePath, Clone)]
 pub struct MeshletMesh {
+    /// The tables and the payload in pages, as the renderer takes them.
+    pub(crate) paged: Arc<PagedMeshletMesh>,
+}
+
+/// The flat arrays of a mesh: what the builder makes, what format 3 held and what
+/// [`MeshletMesh::coarse_mesh`] reads. The renderer takes the paged form.
+#[derive(Clone)]
+pub(crate) struct FlatMeshletMesh {
     /// Quantized and bitstream-packed vertex positions for meshlet vertices.
-    pub(crate) vertex_positions: Arc<[u32]>,
+    pub vertex_positions: Arc<[u32]>,
     /// Octahedral-encoded and 2x16snorm packed normals for meshlet vertices.
-    pub(crate) vertex_normals: Arc<[u32]>,
-    /// Uncompressed vertex texture coordinates for meshlet vertices.
-    pub(crate) vertex_uvs: Arc<[Vec2]>,
+    pub vertex_normals: Arc<[u32]>,
+    /// Vertex texture coordinates for meshlet vertices, on the grid the pages store them on.
+    pub vertex_uvs: Arc<[Vec2]>,
     /// Triangle indices for meshlets.
-    pub(crate) indices: Arc<[u8]>,
+    pub indices: Arc<[u8]>,
     /// The BVH8 used for culling and LOD selection of the meshlets. The root is at index 0.
-    pub(crate) bvh: Arc<[BvhNode]>,
+    pub bvh: Arc<[BvhNode]>,
     /// The list of meshlets making up this mesh.
-    pub(crate) meshlets: Arc<[Meshlet]>,
+    pub meshlets: Arc<[Meshlet]>,
     /// Spherical bounding volumes.
-    pub(crate) meshlet_cull_data: Arc<[MeshletCullData]>,
+    pub meshlet_cull_data: Arc<[MeshletCullData]>,
     /// The tight AABB of the meshlet mesh, used for frustum and occlusion culling at the instance
     /// level.
-    pub(crate) aabb: MeshletAabb,
+    pub aabb: MeshletAabb,
     /// The depth of the culling BVH, used to determine the number of dispatches at runtime.
-    pub(crate) bvh_depth: u32,
+    pub bvh_depth: u32,
 }
 
 /// A single BVH8 node in the BVH used for culling and LOD selection of a [`MeshletMesh`].
@@ -156,12 +164,26 @@ pub struct MeshletBoundingSphere {
 }
 
 impl MeshletMesh {
+    /// Lays out the pages of a mesh: the one way there is from the flat arrays to the asset.
+    pub(crate) fn from_flat(flat: &FlatMeshletMesh) -> Result<Self, MeshletMeshSaveOrLoadError> {
+        Ok(Self {
+            paged: Arc::new(PagedMeshletMesh::lay_out(flat)?),
+        })
+    }
+
+    /// The pages unpacked into flat arrays.
+    pub(crate) fn flat(&self) -> FlatMeshletMesh {
+        self.paged
+            .to_flat()
+            .expect("checked when the mesh was made")
+    }
+
     /// The bytes of this mesh's file, in format [`MESHLET_MESH_ASSET_VERSION`].
     pub fn to_file_bytes(&self) -> Result<Vec<u8>, MeshletMeshSaveOrLoadError> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MESHLET_MESH_ASSET_MAGIC.to_le_bytes());
         bytes.extend_from_slice(&MESHLET_MESH_ASSET_VERSION.to_le_bytes());
-        PagedMeshletMesh::lay_out(self)?.write(&mut bytes)?;
+        self.paged.write(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -169,16 +191,61 @@ impl MeshletMesh {
     /// pages. A damaged file is an error.
     pub fn from_file_bytes(bytes: &[u8]) -> Result<Self, MeshletMeshSaveOrLoadError> {
         match meshlet_mesh_file_version(bytes) {
-            Some(MESHLET_MESH_ASSET_VERSION) => PagedMeshletMesh::read(&bytes[16..])?.to_flat(),
-            Some(MESHLET_MESH_FLAT_VERSION) => read_flat(&bytes[16..]),
+            Some(MESHLET_MESH_ASSET_VERSION) => {
+                let paged = PagedMeshletMesh::read(&bytes[16..])?;
+                paged.validate()?;
+                Ok(Self {
+                    paged: Arc::new(paged),
+                })
+            }
+            Some(MESHLET_MESH_FLAT_VERSION) => {
+                let mesh = Self::from_flat(&read_flat(&bytes[16..])?)?;
+                mesh.paged.validate()?;
+                Ok(mesh)
+            }
             Some(found) => Err(MeshletMeshSaveOrLoadError::WrongVersion { found }),
             None => Err(MeshletMeshSaveOrLoadError::WrongFileType),
         }
     }
 }
 
+impl MeshletMesh {
+    /// The mesh of a file of format [`MESHLET_MESH_ASSET_VERSION`] without its pages, which stay in the
+    /// file: `start` is the file up to [`meshlet_mesh_pages_offset`]. For geometry streaming, where pages
+    /// are read one by one under [`MeshletPagePolicy::Manual`](super::MeshletPagePolicy::Manual); what
+    /// needs the whole payload ([`Self::coarse_mesh`], [`Self::to_file_bytes`]) does not work on it.
+    pub fn from_file_start(start: &[u8]) -> Result<Self, MeshletMeshSaveOrLoadError> {
+        match meshlet_mesh_file_version(start) {
+            Some(MESHLET_MESH_ASSET_VERSION) => {
+                let paged = PagedMeshletMesh::read_without_pages(&start[16..])?;
+                paged.validate()?;
+                Ok(Self {
+                    paged: Arc::new(paged),
+                })
+            }
+            Some(found) => Err(MeshletMeshSaveOrLoadError::WrongVersion { found }),
+            None => Err(MeshletMeshSaveOrLoadError::WrongFileType),
+        }
+    }
+
+    /// Whether the mesh holds its pages. Without them only its root block is in memory.
+    pub fn has_pages(&self) -> bool {
+        !self.paged.without_pages
+    }
+}
+
+/// The byte of a file of format [`MESHLET_MESH_ASSET_VERSION`] at which its pages begin, read from the
+/// first bytes of the file (64 are enough). `None` for any other file and for fewer bytes. A page lies
+/// `4 * first_word` bytes after it, see [`super::page_state::MeshletPagedMesh::first_word`].
+pub fn meshlet_mesh_pages_offset(start: &[u8]) -> Option<u64> {
+    (meshlet_mesh_file_version(start)? == MESHLET_MESH_ASSET_VERSION)
+        .then(|| length_before_pages(start.get(16..)?))
+        .flatten()
+        .map(|length| 16 + length)
+}
+
 /// What follows the magic number and the version in a file of format 3.
-fn read_flat(bytes: &[u8]) -> Result<MeshletMesh, MeshletMeshSaveOrLoadError> {
+fn read_flat(bytes: &[u8]) -> Result<FlatMeshletMesh, MeshletMeshSaveOrLoadError> {
     let short = MeshletMeshSaveOrLoadError::Damaged("the file is cut short");
     let (aabb, rest) = bytes
         .split_at_checked(size_of::<MeshletAabb>())
@@ -187,7 +254,7 @@ fn read_flat(bytes: &[u8]) -> Result<MeshletMesh, MeshletMeshSaveOrLoadError> {
         .split_first_chunk::<4>()
         .ok_or(MeshletMeshSaveOrLoadError::Damaged("the file is cut short"))?;
     let reader = &mut FrameDecoder::new(rest);
-    Ok(MeshletMesh {
+    Ok(FlatMeshletMesh {
         aabb: bytemuck::pod_read_unaligned(aabb),
         bvh_depth: u32::from_le_bytes(*bvh_depth),
         vertex_positions: read_slice(reader)?.into(),
@@ -216,9 +283,10 @@ impl AssetSaver for MeshletMeshSaver {
         asset: SavedAsset<'_, '_, MeshletMesh>,
         _settings: &(),
         _asset_path: AssetPath<'_>,
-    ) -> Result<(), MeshletMeshSaveOrLoadError> {
+    ) -> Result<bool, MeshletMeshSaveOrLoadError> {
         writer.write_all(&asset.to_file_bytes()?).await?;
-        Ok(())
+        // What is saved is read whole.
+        Ok(false)
     }
 }
 
@@ -228,16 +296,37 @@ pub struct MeshletMeshLoader;
 
 impl AssetLoader for MeshletMeshLoader {
     type Asset = MeshletMesh;
-    type Settings = ();
+    /// `true` leaves the pages in the file ([`MeshletMesh::from_file_start`]). A file of the format
+    /// before pages is read whole either way.
+    type Settings = bool;
     type Error = MeshletMeshSaveOrLoadError;
 
     async fn load(
         &self,
         reader: &mut dyn Reader,
-        _settings: &(),
+        without_pages: &bool,
         _load_context: &mut LoadContext<'_>,
     ) -> Result<MeshletMesh, MeshletMeshSaveOrLoadError> {
         let mut bytes = Vec::new();
+        if *without_pages {
+            // Enough for the header of a file of format 5.
+            bytes.resize(64, 0);
+            reader.read_exact(&mut bytes).await?;
+            if let Some(length) = meshlet_mesh_pages_offset(&bytes) {
+                // Read in pieces: a damaged header must not ask for memory the file does not have.
+                let mut piece = [0; 64 << 10];
+                while (bytes.len() as u64) < length {
+                    let wanted = (length - bytes.len() as u64).min(piece.len() as u64) as usize;
+                    let read = reader.read(&mut piece[..wanted]).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&piece[..read]);
+                }
+                bytes.truncate(length as usize);
+                return MeshletMesh::from_file_start(&bytes);
+            }
+        }
         reader.read_to_end(&mut bytes).await?;
         MeshletMesh::from_file_bytes(&bytes)
     }
@@ -253,6 +342,8 @@ pub enum MeshletMeshSaveOrLoadError {
     WrongFileType,
     #[error("expected asset version {MESHLET_MESH_ASSET_VERSION} or {MESHLET_MESH_FLAT_VERSION} but found version {found}")]
     WrongVersion { found: u64 },
+    #[error("the pages of the mesh were left in its file")]
+    PagesLeftOut,
     #[error("the MeshletMesh file is damaged: {0}")]
     Damaged(&'static str),
     #[error("failed to compress or decompress asset data")]

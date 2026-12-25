@@ -1,8 +1,9 @@
 use super::*;
-use crate::{collect_shadow_caster_changes, update_point_light_frusta};
+use crate::{collect_shadow_caster_changes, update_point_light_frusta, update_spot_light_frusta};
 use bevy_app::{App, Update};
 use bevy_camera::visibility::{SetViewVisibility, ViewVisibility, VisibleEntities};
 use bevy_math::Vec3;
+use bevy_transform::components::Transform;
 
 struct Scene {
     app: App,
@@ -19,17 +20,24 @@ impl Scene {
             .init_resource::<KeptShadowStats>()
             .init_resource::<PointShadowSlots>()
             .init_resource::<PointShadowRedraws>()
+            .init_resource::<PointShadowFaceBudget>()
             .init_resource::<PointLightShadowMap>()
+            .init_resource::<DirectionalLightShadowMap>()
             .add_systems(
                 Update,
                 (
                     update_point_light_frusta,
+                    update_spot_light_frusta,
                     collect_shadow_caster_changes,
                     update_kept_point_shadows,
                 )
                     .chain(),
             );
-        let view = app.world_mut().spawn(VisibleEntities::default()).id();
+        // The camera at the origin.
+        let view = app
+            .world_mut()
+            .spawn((VisibleEntities::default(), GlobalTransform::default()))
+            .id();
         let mut scene = Self {
             app,
             view,
@@ -282,4 +290,176 @@ fn the_render_world_can_ask_for_faces_again() {
         .push(light, mask(&[NEG_X]));
     assert_eq!(scene.frame(), [mask(&[NEG_X])]);
     assert_eq!(scene.frame(), [0]);
+}
+
+impl Scene {
+    fn budget(&mut self, faces: u32) {
+        self.app
+            .world_mut()
+            .resource_mut::<PointShadowFaceBudget>()
+            .0 = faces;
+    }
+}
+
+fn faces_in(drawn: &[u8]) -> u32 {
+    drawn.iter().map(|faces| faces.count_ones()).sum()
+}
+
+#[test]
+fn no_frame_draws_more_faces_than_the_budget() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0, Vec3::X * 80.0]);
+    scene.budget(4);
+    let mut drawn = [0u8; 3];
+    // 18 faces at 4 a frame.
+    for _ in 0..5 {
+        let frame = scene.frame();
+        assert!(faces_in(&frame) <= 4, "{frame:?}");
+        assert_eq!(scene.stats().faces_drawn, faces_in(&frame));
+        for (all, now) in drawn.iter_mut().zip(frame) {
+            assert_eq!(*all & now, 0, "no face twice while others wait");
+            *all |= now;
+        }
+    }
+    assert_eq!(drawn, [ALL_FACES; 3]);
+    assert_eq!(scene.frame(), [0, 0, 0]);
+    assert_eq!(scene.stats().faces_waiting, 0);
+}
+
+#[test]
+fn the_nearest_and_largest_light_is_drawn_first() {
+    // Spawned farthest first: the order comes from the camera, not from the entities.
+    let mut scene = Scene::new(&[Vec3::X * 60.0, Vec3::X * 30.0, Vec3::X * 20.0]);
+    let large = scene.lights[1];
+    scene
+        .app
+        .world_mut()
+        .get_mut::<PointLight>(large)
+        .unwrap()
+        .range = 25.0;
+    scene.budget(6);
+    assert_eq!(scene.frame(), [0, ALL_FACES, 0]);
+    assert_eq!(scene.stats().faces_waiting, 12);
+    assert_eq!(scene.frame(), [0, 0, ALL_FACES]);
+    assert_eq!(scene.frame(), [ALL_FACES, 0, 0]);
+    assert_eq!(scene.frame(), [0, 0, 0]);
+}
+
+#[test]
+fn a_face_that_waits_is_drawn_within_a_bound_beside_a_moving_caster() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0]);
+    // It reaches all six faces of the near light and deforms: they are stale again after every draw.
+    let hero = scene.add_crate(Vec3::X * 5.0);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(hero)
+        .insert(DynamicShadowCaster);
+    scene.budget(6);
+    let mut far = 0u8;
+    // What a face waits before it goes first, plus the frames for all faces.
+    for _ in 0..=PointShadowFaceBudget::PATIENCE + 2 {
+        let frame = scene.frame();
+        assert!(faces_in(&frame) <= 6, "{frame:?}");
+        far |= frame[1];
+    }
+    assert_eq!(far, ALL_FACES);
+}
+
+#[test]
+fn faces_out_of_view_take_nothing_of_the_budget_and_none_draws_none() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0]);
+    scene.budget(6);
+    scene.look_at(alloc::vec![scene.lights[1]]);
+    assert_eq!(scene.frame(), [0, ALL_FACES]);
+    scene.budget(0);
+    scene.look_at(alloc::vec![scene.lights[0]]);
+    for _ in 0..3 {
+        assert_eq!(scene.frame(), [0, 0]);
+    }
+    assert_eq!(scene.stats().faces_waiting, 6);
+    scene.budget(6);
+    assert_eq!(scene.frame(), [ALL_FACES, 0]);
+}
+
+impl Scene {
+    /// A spot light at `position` with a range of 10, looking along -Z, in view.
+    fn add_spot(&mut self, position: Vec3) -> Entity {
+        let light = self
+            .app
+            .world_mut()
+            .spawn((
+                SpotLight {
+                    range: 10.0,
+                    outer_angle: 0.6,
+                    inner_angle: 0.4,
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                KeptShadowMap,
+                GlobalTransform::from_translation(position),
+                Frustum::default(),
+                ViewVisibility::default(),
+            ))
+            .id();
+        self.app
+            .world_mut()
+            .get_mut::<ViewVisibility>(light)
+            .unwrap()
+            .set_visible();
+        self.lights.push(light);
+        self.look_at(self.lights.clone());
+        light
+    }
+}
+
+#[test]
+fn a_spot_light_keeps_its_one_map() {
+    let mut scene = Scene::new(&[]);
+    let light = scene.add_spot(Vec3::ZERO);
+    let caster = scene.add_crate(Vec3::new(0.0, 0.0, -5.0));
+    assert_eq!(scene.frame(), [1]);
+    assert_eq!(scene.frame(), [0]);
+    assert_eq!(
+        scene.stats(),
+        KeptShadowStats {
+            faces_drawn: 0,
+            faces_kept: 1,
+            faces_waiting: 0
+        }
+    );
+    // Out of the cone: at its old place it still counts, after that nothing does.
+    scene
+        .app
+        .world_mut()
+        .entity_mut(caster)
+        .insert(GlobalTransform::from_xyz(0.0, 0.0, 5.0));
+    assert_eq!(scene.frame(), [1]);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(caster)
+        .insert(GlobalTransform::from_xyz(0.0, 0.0, 6.0));
+    assert_eq!(scene.frame(), [0]);
+    // Turned to look at it.
+    let turned = Transform::from_rotation(bevy_math::Quat::from_rotation_y(core::f32::consts::PI));
+    scene
+        .app
+        .world_mut()
+        .entity_mut(light)
+        .insert(GlobalTransform::from(turned));
+    assert_eq!(scene.frame(), [1]);
+    assert_eq!(scene.frame(), [0]);
+}
+
+#[test]
+fn spot_and_point_lights_have_slots_of_their_own_and_share_the_budget() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0]);
+    scene.add_spot(Vec3::X * 40.0);
+    scene.budget(6);
+    assert_eq!(
+        (scene.frame(), scene.stats().faces_waiting),
+        (alloc::vec![ALL_FACES, 0], 1)
+    );
+    assert_eq!(scene.frame(), [0, 1]);
+    assert_eq!((scene.slot(0), scene.slot(1)), (0, 0));
 }

@@ -16,6 +16,7 @@ import package::{
             view,
             get_meshlet_triangle_count,
             get_meshlet_vertex_id,
+            get_meshlet_start_index_id,
             get_meshlet_vertex_position,
         },
         hardware_raster_io::{VertexOutput, keeps_face, write_visibility},
@@ -57,7 +58,7 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     let triangle_id = vertex_index / 3u;
     if triangle_id >= get_meshlet_triangle_count(&meshlet) { return dummy_vertex(); }
     let index_id = vertex_index;
-    let vertex_id = get_meshlet_vertex_id(meshlet.start_index_id + index_id);
+    let vertex_id = get_meshlet_vertex_id(get_meshlet_start_index_id(&meshlet) + index_id);
 
     @if(MESHLET_VIRTUAL_SHADOW_RASTER)
     let instance_id = instanced_offset.instance_id & INSTANCE_MASK;

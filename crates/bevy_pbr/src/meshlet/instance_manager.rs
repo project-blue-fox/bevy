@@ -2,6 +2,7 @@ use super::{
     capacity::{MeshletCapacityReport, MeshletInstanceStats},
     instance_slots::{DepthCounts, SlotBuffer, SlotCapacity, SlotChanges, SlotTable},
     meshlet_mesh_manager::MeshletMeshManager,
+    page_state::{MeshletPageBudget, MeshletPages},
     raster_bins::MeshletRasterBins,
     resource_manager::{
         follow_instance_visibility_words, instance_visibility_words, InstanceView, ShadowCasting,
@@ -950,7 +951,10 @@ fn is_loading(asset_server: &AssetServer, mesh: AssetId<MeshletMesh>) -> bool {
 /// Extracts the meshlet instances that changed (all of them in the first frame and after a
 /// [`MeshletMesh`] was modified), the removed ones, and those whose mesh finished loading.
 pub fn extract_meshlet_mesh_entities(
-    mut meshlet_mesh_manager: ResMut<MeshletMeshManager>,
+    (mut meshlet_mesh_manager, mut meshlet_pages): (
+        ResMut<MeshletMeshManager>,
+        ResMut<MeshletPages>,
+    ),
     mut instance_manager: ResMut<InstanceManager>,
     // TODO: Replace main_world and system_state when Extract<ResMut<Assets<MeshletMesh>>> is possible
     mut main_world: ResMut<MainWorld>,
@@ -966,6 +970,10 @@ pub fn extract_meshlet_mesh_entities(
     instance_manager
         .view_instance_visibility
         .retain(|view_entity, _| render_entities.contains(*view_entity));
+
+    if let Some(budget) = main_world.get_resource::<MeshletPageBudget>() {
+        meshlet_pages.set_budget(budget.0);
+    }
 
     let first_run = system_state.is_none();
     if first_run {
@@ -991,7 +999,7 @@ pub fn extract_meshlet_mesh_entities(
     let mut full_rescan = first_run;
     for asset_event in asset_events.read() {
         if let AssetEvent::Unused { id } | AssetEvent::Modified { id } = asset_event {
-            meshlet_mesh_manager.remove(id);
+            meshlet_mesh_manager.remove(id, &mut meshlet_pages);
             full_rescan = true;
         }
     }
@@ -1061,6 +1069,7 @@ pub fn extract_meshlet_mesh_entities(
             })
             .map(|(_, meshlet_mesh, ..)| meshlet_mesh.id()),
         &mut assets,
+        &mut meshlet_pages,
         &render_device,
         &render_queue,
     );

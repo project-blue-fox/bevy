@@ -9,12 +9,12 @@
 import package::meshlet::bindings::{
     BvhNode, MeshletCullData, MeshletAabb, MeshletAabbErrorOffset, InstancedOffset, get_aabb,
     get_aabb_error, get_aabb_child_offset, MeshletInstanceAabb, INSTANCE_NOT_DRAWN, MeshletRasterBins,
-    MASKED_SOFTWARE_RASTER_BIT,
+    MASKED_SOFTWARE_RASTER_BIT, CLOSED_LEAF, request_priority,
 };
 import package::meshlet::virtual_shadow_pages::{RestTransforms, casts_at_rest, is_dynamic_caster};
 import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
+    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_STATIC_RENDER, ENTRY_COARSE, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
     VirtualShadowUniform, entry_index, mask_level_size, mask_mip_offset, page_slot,
 };
 import bevy_render::maths::affine3_to_square;
@@ -66,6 +66,10 @@ struct Constants {
     dispatch_width: u32,
     /// `cull_instances`: 0 for the entities' slots, the start of the GPU range for assemblies' parts.
     first_instance: u32,
+    /// The word of `page_requests` the shadow map's request array begins at.
+    requests_first: u32,
+    /// The priority of a leaf whose parent error is exactly at the threshold.
+    priority_one: u32,
 }
 var<immediate> constants: Constants;
 
@@ -90,6 +94,8 @@ var<immediate> constants: Constants;
 /// unclipped.
 @group(0) @binding(15) var<storage, read_write> raster_rects: array<vec2<u32>>;
 @group(0) @binding(16) var<storage, read> rest_transforms: RestTransforms;
+/// The capacity statistics of the main chain and the page request arrays behind them (`requests.rs`).
+@group(0) @binding(17) var<storage, read_write> page_requests: array<atomic<u32>>;
 
 // `cull_clusters` only: the raster bin of each instance (0: opaque), the map's bins and the masked clusters
 // waiting for their bin (`virtual_shadow_bins.wesl`).
@@ -378,8 +384,23 @@ fn box_needs_render(aabb: MeshletAabb, world_from_local: mat4x4<f32>, level_inde
 
 /// Whether a simplification error is below the LOD threshold in texels of `level_index`.
 fn error_is_imperceptible(simplification_error: f32, world_from_local: mat4x4<f32>, level_index: u32) -> bool {
-    let world_scale = max(length(world_from_local[0]), max(length(world_from_local[1]), length(world_from_local[2])));
-    return simplification_error * world_scale < constants.lod_threshold_texels * vsm.levels[level_index].texel_size;
+    return simplification_error * max_scale(world_from_local) < constants.lod_threshold_texels * vsm.levels[level_index].texel_size;
+}
+
+fn max_scale(world_from_local: mat4x4<f32>) -> f32 {
+    return max(length(world_from_local[0]), max(length(world_from_local[1]), length(world_from_local[2])));
+}
+
+/// Raises the request of a leaf slot to the priority of its parent error on `level_index`.
+fn request_page(slot: u32, parent_error: f32, world_from_local: mat4x4<f32>, level_index: u32) {
+    let word = constants.requests_first + slot;
+    if word >= arrayLength(&page_requests) { return; }
+    let threshold = constants.lod_threshold_texels * vsm.levels[level_index].texel_size;
+    let ratio = parent_error * max_scale(world_from_local) / max(threshold, 1.0e-20);
+    let priority = request_priority(ratio, constants.priority_one);
+    if atomicLoad(&page_requests[word]) < priority {
+        atomicMax(&page_requests[word], priority);
+    }
 }
 
 // The indirect dispatches of the chain go 2D past the device's workgroup limit per dimension, as
@@ -416,6 +437,22 @@ fn mark_dynamic(level_index: u32, pages: vec4<u32>) {
             let e = entry_index(level_index, page_slot(origin + vec2<i32>(vec2(x, y)), n), n);
             if (atomicLoad(&page_table[e]) & (ENTRY_MAPPED | ENTRY_DYNAMIC_NEXT)) == ENTRY_MAPPED {
                 atomicOr(&page_table[e], ENTRY_DYNAMIC_NEXT);
+            }
+        }
+    }
+}
+
+/// Marks the pages of `level_index` in the region-relative rectangle `pages` that draw their static
+/// casters this frame as drawn coarser than asked for (`ENTRY_COARSE`). Cached pages are left alone:
+/// what they hold was drawn before. Nothing for an empty rectangle.
+fn mark_coarse(level_index: u32, pages: vec4<u32>) {
+    let n = vsm.pages_per_side;
+    let origin = vsm.levels[level_index].origin_page;
+    for (var y = pages.y; y <= pages.w; y += 1u) {
+        for (var x = pages.x; x <= pages.z; x += 1u) {
+            let e = entry_index(level_index, page_slot(origin + vec2<i32>(vec2(x, y)), n), n);
+            if (atomicLoad(&page_table[e]) & (ENTRY_STATIC_RENDER | ENTRY_COARSE)) == ENTRY_STATIC_RENDER {
+                atomicOr(&page_table[e], ENTRY_COARSE);
             }
         }
     }
@@ -505,11 +542,28 @@ fn cull_bvh(
     let child_offset = get_aabb_child_offset(&aabb_error_offset);
     let child_count = extractBits((*bvh_node).child_counts[subnode >> 2u], (subnode & 3u) * 8u, 8u);
     if child_count == 0u { return; }
-
     let transform = world_from_local(instance_id);
     // A coarser LOD in an ancestor is enough when the parent error is below a texel.
     if error_is_imperceptible(parent_error, transform, level) || !box_needs_render(aabb, transform, level, page_class(instance_id)) {
         return;
+    }
+
+    // A leaf: its group is wanted, resident or not.
+    if child_count != 255u {
+        request_page(entry.offset * 8u + subnode, parent_error, transform, level);
+        // A group whose page is not resident: the coarser clusters made from it are drawn instead.
+        if (child_offset & CLOSED_LEAF) != 0u {
+            // Static casters are cached, so their pages are drawn again once the group is there;
+            // dynamic ones are drawn every frame anyway. The coarser surface lies within the parent
+            // error of the group's box.
+            if page_class(instance_id) == MASK_STATIC_RENDER {
+                let around = MeshletAabb(aabb.center, aabb.half_extent + vec3(parent_error));
+                let pages = render_rects(level, light_bounds(around, transform), MASK_STATIC_RENDER);
+                mark_coarse(level, pages.a);
+                mark_coarse(level, pages.b);
+            }
+            return;
+        }
     }
 
     atomicAdd(&state.bvh_nodes, 1u);

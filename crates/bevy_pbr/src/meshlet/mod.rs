@@ -15,11 +15,16 @@ mod lod_error;
 mod material_pipeline_prepare;
 mod material_shade_nodes;
 mod meshlet_mesh_manager;
+mod page_flush;
+mod page_pool;
+mod page_state;
 mod pages;
 mod persistent_buffer;
 mod persistent_buffer_impls;
 mod pipelines;
+mod random_pages;
 mod raster_bins;
+mod requests;
 mod resource_manager;
 mod shadow_changes;
 #[cfg(test)]
@@ -44,8 +49,8 @@ pub use self::assembly::{
 };
 pub use self::assembly_wind::MeshletAssemblyWind;
 pub use self::asset::{
-    meshlet_mesh_file_version, MeshletMesh, MeshletMeshLoader, MeshletMeshSaveOrLoadError,
-    MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
+    meshlet_mesh_file_version, meshlet_mesh_pages_offset, MeshletMesh, MeshletMeshLoader,
+    MeshletMeshSaveOrLoadError, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
 pub use self::capacity::{
     MeshletBufferStats, MeshletBufferUse, MeshletCapacity, MeshletCapacityReport,
@@ -62,6 +67,12 @@ pub use self::instance_producers::{
     MeshletProducerSystems, MeshletProducerTemplate,
 };
 pub use self::lod_error::MeshletLodError;
+pub use self::page_state::{
+    MeshletPageBudget, MeshletPageError, MeshletPageId, MeshletPagePolicy, MeshletPageRequests,
+    MeshletPageSystems, MeshletPagedMesh, MeshletPages, MeshletPoolUse, MESHLET_PAGE_PRIORITY_ONE,
+};
+pub use self::pages::meshlet_page_checksum;
+pub use self::random_pages::{MeshletPageDebug, MeshletRandomPages};
 pub use self::raster_bins::MeshletRasterBins;
 use self::{
     assembly_manager::{
@@ -81,6 +92,7 @@ use self::{
         meshlet_deferred_gbuffer_prepass, meshlet_main_opaque_pass, meshlet_prepass,
     },
     meshlet_mesh_manager::perform_pending_meshlet_mesh_writes,
+    page_flush::{check_meshlet_patch_pipeline, flush_meshlet_pages, init_meshlet_patch_pipeline},
     pipelines::*,
     resource_manager::{
         prepare_meshlet_per_frame_resources, prepare_meshlet_view_bind_groups,
@@ -216,6 +228,7 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "fill_counts.wesl");
         embedded_asset!(app, "raster_bins.wesl");
         embedded_asset!(app, "material_tiles.wesl");
+        embedded_asset!(app, "patch_tables.wesl");
 
         let capacity_report = MeshletCapacityReport::default();
         let assembly_bounds = MeshletAssemblyBounds::default();
@@ -284,7 +297,20 @@ impl Plugin for MeshletPlugin {
             .init_resource::<AssemblyWinds>()
             .init_resource::<MeshletRasterBins>()
             .init_resource::<MeshletLodError>()
+            .init_resource::<MeshletPageRequests>()
+            .init_resource::<random_pages::MeshletPageDebugState>()
+            .init_resource::<requests::MeshletRequestReadback>()
             .insert_resource(capacity_report)
+            .configure_sets(
+                Render,
+                (
+                    MeshletPageSystems::Requests,
+                    MeshletPageSystems::Plan,
+                    MeshletPageSystems::Flush,
+                )
+                    .chain()
+                    .in_set(RenderSystems::PrepareResources),
+            )
             .configure_sets(
                 Render,
                 MeshletProducerSystems::Reserve
@@ -308,6 +334,10 @@ impl Plugin for MeshletPlugin {
                         .after(RenderGraphSystems::Render)
                         .before(RenderGraphSystems::Submit),
                     capacity::map_meshlet_capacity_stats.in_set(RenderGraphSystems::Finish),
+                    requests::copy_meshlet_page_requests
+                        .after(RenderGraphSystems::Render)
+                        .before(RenderGraphSystems::Submit),
+                    requests::map_meshlet_page_requests.in_set(RenderGraphSystems::Finish),
                 ),
             )
             .add_systems(
@@ -322,6 +352,7 @@ impl Plugin for MeshletPlugin {
                         )
                             .chain(),
                         init_meshlet_mesh_manager,
+                        init_meshlet_patch_pipeline,
                     ),
                 )
                     .chain(),
@@ -333,18 +364,34 @@ impl Plugin for MeshletPlugin {
                     extract_meshlet_lod_error,
                     extract_meshlet_gpu_instance_budget,
                     extract_meshlet_assembly_wind,
+                    random_pages::extract_meshlet_page_debug,
                 ),
             )
             .add_systems(
                 Render,
                 (
                     perform_pending_meshlet_mesh_writes.in_set(RenderSystems::PrepareAssets),
+                    requests::prepare_meshlet_page_requests
+                        .in_set(MeshletPageSystems::Requests)
+                        .run_if(resource_exists::<ResourceManager>)
+                        .run_if(resource_exists::<MeshletPages>),
+                    check_meshlet_patch_pipeline
+                        .in_set(MeshletPageSystems::Requests)
+                        .run_if(resource_exists::<MeshletPages>),
+                    random_pages::hold_random_meshlet_pages
+                        .in_set(MeshletPageSystems::Plan)
+                        .run_if(resource_exists::<MeshletPages>),
+                    flush_meshlet_pages
+                        .in_set(MeshletPageSystems::Flush)
+                        .run_if(resource_exists::<MeshletPages>),
                     configure_meshlet_views
                         .after(prepare_view_targets)
                         .in_set(RenderSystems::PrepareViews),
                     prepare_meshlet_per_frame_resources.in_set(RenderSystems::PrepareResources),
                     capacity::prepare_meshlet_capacity_stats
                         .in_set(RenderSystems::PrepareResources)
+                        // Which may replace the buffer (`requests.rs`).
+                        .after(MeshletPageSystems::Requests)
                         .run_if(resource_exists::<ResourceManager>),
                     prepare_meshlet_view_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     prepare_meshlet_assembly_bind_groups.in_set(RenderSystems::PrepareBindGroups),
@@ -354,6 +401,7 @@ impl Plugin for MeshletPlugin {
                         .after(prepare_meshlet_assembly_bind_groups),
                     virtual_shadow::collect_meshlet_virtual_shadow_changes
                         .in_set(RenderSystems::PrepareResources)
+                        .after(MeshletPageSystems::Flush)
                         .before(crate::virtual_shadows::VirtualShadowSystems::Prepare),
                     queue_material_meshlet_meshes.in_set(RenderSystems::QueueMeshes),
                     crate::redraw_for_late_meshlets

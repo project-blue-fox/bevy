@@ -26,6 +26,15 @@
 //! (`raster.wesl`'s `selected_is_dynamic`). Without static separation there is one layer and every
 //! caster draws into every page rendered.
 //!
+//! # Coarse pages
+//!
+//! With meshlet geometry streaming a page can be drawn while a wanted geometry page is not resident
+//! yet. The meshlet cull marks such a page (`ENTRY_COARSE`, only pages that draw their static
+//! casters that frame: a dynamic caster is drawn every frame anyway). Once geometry pages have
+//! landed, the marked pages become `ENTRY_STALE` in batches and are drawn again when requested, at
+//! most `COARSE_REDRAWS_PER_FRAME` a frame; what is still missing marks them again. Without a
+//! landed page nothing is redrawn.
+//!
 //! The camera needs a [`DepthPrepass`]; [`VirtualShadowMapPlugin`] adds one to 3D cameras while a light
 //! has a virtual shadow map, and a [`NormalPrepass`] while it traces (the ray-traced filter): the
 //! screen-space projection (`projection`) then traces once per pixel into a mask that the lighting
@@ -235,6 +244,11 @@ pub struct VirtualShadowMapFrameStats {
     pub static_rendered: u32,
     /// Rendered pages that rendered only their dynamic casters (static separation).
     pub dynamic_rendered: u32,
+    /// Requested pages drawn from coarser meshlet geometry than asked for, whose geometry pages had
+    /// not landed or whose redraw is still waiting.
+    pub coarse: u32,
+    /// Coarse pages drawn again because meshlet pages had landed, since the map was made (wraps).
+    pub coarse_redrawn: u32,
     /// Dynamic standard-mesh casters seen by the preprocessing (static separation).
     pub standard_dynamic_instances: u32,
     /// Standard-mesh draws of static casters.
@@ -364,13 +378,16 @@ pub(crate) fn mask_level_size(pages_per_side: u32) -> u32 {
 const FLAG_INVALIDATE_ALL: u32 = 1;
 const FLAG_STATIC_SEPARATION: u32 = 2;
 const FLAG_COUNT_FRAGMENTS: u32 = 4;
+const FLAG_REDRAW_COARSE: u32 = 8;
 const LEVEL_FLAG_RESET: u32 = 1;
 /// Physical pages per row of the pool texture (8192 texels).
 const POOL_COLUMNS: u32 = 64;
 /// More changed casters than this in a frame invalidate every page.
 const MAX_INVALIDATIONS: usize = 4096;
 /// Size of `AllocState` in `management.wesl`, and the offsets of its fields read here.
-const ALLOC_STATE_SIZE: u64 = 116;
+const ALLOC_STATE_SIZE: u64 = 128;
+/// The bytes of `AllocState` cleared every frame: all but its last word, `coarse_redrawn`.
+const ALLOC_CLEARED_SIZE: u64 = ALLOC_STATE_SIZE - 4;
 const ALLOC_DISPATCH_OFFSET: u64 = 76;
 const CLEAR_DISPATCH_OFFSET: u64 = 88;
 /// Bytes of raster counters read back after the page statistics.
@@ -397,6 +414,8 @@ pub struct VirtualShadowCasterBoxes {
     /// Of dynamic casters: the pages under them draw their dynamic casters again.
     dynamic: Vec<bevy_light::WorldBox>,
     invalidate_all: bool,
+    /// Meshlet pages have landed: cached pages drawn without them are drawn again.
+    redraw_coarse: bool,
 }
 
 impl VirtualShadowCasterBoxes {
@@ -415,6 +434,12 @@ impl VirtualShadowCasterBoxes {
     /// all casters rasterize (their LOD threshold), so that cached and fresh pages do not mix.
     pub fn invalidate_all(&mut self) {
         self.invalidate_all = true;
+    }
+
+    /// Renders the pages marked coarse (`ENTRY_COARSE`) again, a few a frame: geometry that was
+    /// missing when they were drawn may be there now.
+    pub(crate) fn redraw_coarse(&mut self) {
+        self.redraw_coarse = true;
     }
 }
 
@@ -479,6 +504,7 @@ fn extract_virtual_shadow_views(
     boxes.stale.clear();
     boxes.dynamic.clear();
     boxes.invalidate_all = false;
+    boxes.redraw_coarse = false;
     boxes.stale.extend(&changes.boxes);
     boxes.dynamic.extend(&changes.dynamic_boxes);
     let supported = pipelines.is_some();
@@ -958,13 +984,13 @@ fn prepare_virtual_shadow_maps(
                 let standard = &r[RASTER_STATS_SIZE as usize / 4..];
                 bevy_log::debug!(
                     "virtual shadow pages: requested {} cached {} rendered {} (static {} dynamic-only {}) \
-                     allocated {} overflow {}; \
+                     allocated {} overflow {} coarse {} (redrawn so far {}); \
                      meshlets: instance entries {} bvh nodes {} clusters {} (sw {} hw {} masked sw {}) \
                      dropped {}; \
                      standard: instances tested {} drawn {} dropped {} dynamic instances {} \
                      static draws {} dynamic draws {} split draws {}; \
                      fragments written/discarded: standard {}/{} meshlet hw {}/{}",
-                    w[25], w[26], w[1], w[27], w[28], w[0], w[2], r[20], r[21], r[22], r[13], r[17],
+                    w[25], w[26], w[1], w[27], w[28], w[0], w[2], w[29], w[31], r[20], r[21], r[22], r[13], r[17],
                     r[26], r[3], standard[0], standard[1], standard[2], standard[3], standard[4], standard[5],
                     standard[6], standard[8], standard[9], standard[10], standard[11]
                 );
@@ -985,6 +1011,8 @@ fn prepare_virtual_shadow_maps(
                     standard_draws_dropped: standard[2],
                     static_rendered: w[27],
                     dynamic_rendered: w[28],
+                    coarse: w[29],
+                    coarse_redrawn: w[31],
                     standard_dynamic_instances: standard[3],
                     standard_static_draws: standard[4],
                     standard_dynamic_draws: standard[5],
@@ -1032,6 +1060,9 @@ fn prepare_virtual_shadow_maps(
             || state.incomplete.swap(false, Ordering::Relaxed)
         {
             flags |= FLAG_INVALIDATE_ALL;
+        }
+        if boxes.redraw_coarse {
+            flags |= FLAG_REDRAW_COARSE;
         }
         let mut levels = [GpuVirtualShadowLevel::default(); VSM_MAX_LEVELS as usize];
         for (index, level) in clipmap.levels.iter().enumerate() {
@@ -1272,7 +1303,7 @@ pub fn virtual_shadow_page_management(
 
     let encoder = ctx.command_encoder();
     encoder.push_debug_group("virtual_shadow_page_management");
-    encoder.clear_buffer(&gpu.alloc, 0, None);
+    encoder.clear_buffer(&gpu.alloc, 0, Some(ALLOC_CLEARED_SIZE));
     encoder.clear_buffer(&gpu.standard_stats, 0, None);
     // The page management's dispatches, in order: one compute pass; with GPU timers one pass per
     // label, so that their times show apart. The entry update (and invalidation, both a few
@@ -1469,8 +1500,8 @@ mod tests {
 
     #[test]
     fn alloc_state_offsets_match_the_shader() {
-        // u32 fields: new_request_count .. dynamic_render_count (29 words).
-        assert_eq!(ALLOC_STATE_SIZE, 29 * 4);
+        // u32 fields: new_request_count .. coarse_redrawn (32 words).
+        assert_eq!(ALLOC_STATE_SIZE, 32 * 4);
         assert_eq!(ALLOC_DISPATCH_OFFSET, 19 * 4);
         assert_eq!(CLEAR_DISPATCH_OFFSET, 22 * 4);
     }
@@ -1484,6 +1515,8 @@ mod tests {
     const DYNAMIC: u32 = 0x0400_0000;
     const DYNAMIC_NEXT: u32 = 0x0200_0000;
     const STATIC_VALID: u32 = 0x0100_0000;
+    const COARSE: u32 = 0x0001_0000;
+    const STALE: u32 = 0x0002_0000;
 
     /// `types.wesl`'s `roll_entry_flags`.
     fn roll(entry: u32) -> u32 {
@@ -1496,8 +1529,21 @@ mod tests {
             }
     }
 
-    /// `management.wesl`'s `collect_requests` for a mapped page.
-    fn collect(mut entry: u32, separation: bool) -> u32 {
+    /// `management.wesl`'s `update_entries` in a frame that redraws the coarse pages.
+    fn queue_redraw(entry: u32) -> u32 {
+        if entry & COARSE == 0 {
+            return entry;
+        }
+        (entry & !COARSE) | STALE
+    }
+
+    /// `management.wesl`'s `collect_requests` for a mapped page, with the frame's budget of stale
+    /// pages.
+    fn collect(entry: u32, separation: bool) -> u32 {
+        collect_stale(entry, separation, &mut 1)
+    }
+
+    fn collect_stale(mut entry: u32, separation: bool, budget: &mut u32) -> u32 {
         if entry & REQUESTED == 0 {
             if entry & DYNAMIC != 0 {
                 entry |= DIRTY;
@@ -1505,8 +1551,13 @@ mod tests {
             return entry;
         }
         let dynamic = entry & DYNAMIC != 0 && separation;
-        if entry & DIRTY != 0 || (dynamic && entry & STATIC_VALID == 0) {
-            (entry & !(DIRTY | STATIC_VALID))
+        let mut full = entry & DIRTY != 0 || (dynamic && entry & STATIC_VALID == 0);
+        if !full && entry & STALE != 0 && *budget > 0 {
+            *budget -= 1;
+            full = true;
+        }
+        if full {
+            (entry & !(DIRTY | STATIC_VALID | COARSE | STALE))
                 | RENDER
                 | STATIC_RENDER
                 | if dynamic { STATIC_VALID } else { 0 }
@@ -1582,6 +1633,118 @@ mod tests {
         assert_ne!(entry & DIRTY, 0);
         let later = collect(roll(entry) | REQUESTED, true);
         assert_ne!(later & STATIC_RENDER, 0);
+    }
+
+    #[test]
+    fn a_coarse_page_is_drawn_again_when_its_batch_comes() {
+        let coarse = MAPPED | COARSE | 7;
+        // Cached until the batch, over frames without and with a request.
+        let cached = collect(roll(coarse) | REQUESTED, true);
+        assert_eq!(cached & (RENDER | COARSE), COARSE);
+        assert_eq!(roll(collect(roll(cached), true)), coarse);
+        // The batch: stale until it is requested, then drawn in full, without the marks.
+        let stale = queue_redraw(roll(cached));
+        assert_eq!(stale & (COARSE | STALE), STALE);
+        assert_eq!(roll(collect(stale, true)), stale);
+        let drawn = collect(stale | REQUESTED, true);
+        assert_eq!(
+            drawn & (RENDER | STATIC_RENDER | COARSE | STALE),
+            RENDER | STATIC_RENDER
+        );
+        assert_eq!(drawn & 0xFFFF, 7, "the physical page is kept");
+        // A page that never was coarse is left alone by a batch.
+        assert_eq!(queue_redraw(MAPPED | 7), MAPPED | 7);
+    }
+
+    #[test]
+    fn stale_pages_beyond_the_budget_wait_for_later_frames() {
+        let stale = MAPPED | REQUESTED | STALE;
+        let mut budget = 2;
+        let frame = [(); 3].map(|()| collect_stale(stale, true, &mut budget) & RENDER != 0);
+        assert_eq!(frame, [true, true, false]);
+        assert_eq!(collect_stale(stale, true, &mut budget), stale);
+        // A page that renders anyway takes nothing from the budget.
+        let mut budget = 1;
+        let dirty = collect_stale(stale | DIRTY, true, &mut budget);
+        assert_eq!((dirty & (STALE | DIRTY), budget), (0, 1));
+        // Its dynamic casters alone keep the coarse static layer, and the mark with it.
+        let mut budget = 0;
+        let moving = collect_stale(stale | DYNAMIC | STATIC_VALID, true, &mut budget);
+        assert_eq!(moving & (RENDER | STATIC_RENDER | STALE), RENDER | STALE);
+        // Without a static layer to draw them over it renders in full at once: a mark holds no
+        // moving caster's shadow back.
+        let entering = collect_stale(stale | DYNAMIC, true, &mut budget);
+        assert_eq!(
+            entering & (RENDER | STATIC_RENDER | STALE),
+            RENDER | STATIC_RENDER
+        );
+    }
+
+    #[test]
+    fn a_stale_page_nobody_requests_is_drawn_when_it_is_requested_again() {
+        let stale = queue_redraw(MAPPED | COARSE | 7);
+        let mut budget = 1;
+        let mut entry = stale;
+        for _ in 0..100 {
+            entry = roll(collect_stale(entry, true, &mut budget));
+        }
+        assert_eq!((entry, budget), (stale, 1), "kept, and nothing taken");
+        let drawn = collect_stale(entry | REQUESTED, true, &mut budget);
+        assert_eq!(
+            drawn & (RENDER | STATIC_RENDER | COARSE | STALE),
+            RENDER | STATIC_RENDER
+        );
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn a_page_that_turns_stale_while_everything_renders_again_is_drawn_once() {
+        // `update_entries` sets both in one frame: a batch of landed pages while the sun has turned.
+        let entry = queue_redraw(MAPPED | COARSE | 7) | DIRTY;
+        let mut budget = 1;
+        let drawn = collect_stale(entry | REQUESTED, true, &mut budget);
+        assert_eq!(
+            drawn & (RENDER | STATIC_RENDER | DIRTY | COARSE | STALE),
+            RENDER | STATIC_RENDER
+        );
+        assert_eq!(budget, 1, "the full redraw takes nothing from the budget");
+        // Cached from the next frame on.
+        let next = collect_stale(roll(drawn) | REQUESTED, true, &mut budget);
+        assert_eq!(next & RENDER, 0);
+    }
+
+    /// The page-table bits of `types.wesl`: the ones mirrored here, and none over another or over the
+    /// physical page.
+    #[test]
+    fn the_page_table_flags_do_not_overlap() {
+        let types = include_str!("types.wesl");
+        let value = |name: &str| {
+            let line = types
+                .lines()
+                .find(|line| line.starts_with(&alloc::format!("const {name}: u32 = 0x")))
+                .unwrap_or_else(|| panic!("no {name} in types.wesl"));
+            let hex = line.split("0x").nth(1).unwrap().trim_end_matches("u;");
+            u32::from_str_radix(hex, 16).unwrap()
+        };
+        let flags = [
+            ("ENTRY_MAPPED", MAPPED),
+            ("ENTRY_DIRTY", DIRTY),
+            ("ENTRY_RENDER", RENDER),
+            ("ENTRY_REQUESTED", REQUESTED),
+            ("ENTRY_STATIC_RENDER", STATIC_RENDER),
+            ("ENTRY_DYNAMIC", DYNAMIC),
+            ("ENTRY_DYNAMIC_NEXT", DYNAMIC_NEXT),
+            ("ENTRY_STATIC_VALID", STATIC_VALID),
+            ("ENTRY_COARSE", COARSE),
+            ("ENTRY_STALE", STALE),
+        ];
+        let mut taken = value("ENTRY_PHYS_MASK");
+        for (name, mirrored) in flags {
+            assert_eq!(value(name), mirrored, "{name}");
+            assert_eq!(mirrored.count_ones(), 1, "{name}");
+            assert_eq!(taken & mirrored, 0, "{name}");
+            taken |= mirrored;
+        }
     }
 
     #[test]

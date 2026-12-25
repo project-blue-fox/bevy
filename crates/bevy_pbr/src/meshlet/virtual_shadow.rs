@@ -6,7 +6,10 @@ use super::{
     instance_manager::{InstanceManager, InstanceVisibilityBits},
     instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
     meshlet_mesh_manager::MeshletMeshManager,
+    page_state::MeshletPages,
+    random_pages::MeshletPageDebugState,
     raster_bins::MeshletRasterBins,
+    requests::RequestClass,
     resource_manager::{InstanceView, ResourceManager},
     virtual_shadow_bins::{
         VirtualShadowBinInputs, VirtualShadowBinPipelines, VirtualShadowBinResources,
@@ -25,9 +28,19 @@ use bevy_render::{
     view::{ViewUniformOffset, ViewUniforms},
 };
 use bevy_utils::default;
+use tracing::error;
+
+/// The most frames a landed page waits for the redraw of the coarse shadow pages while others keep
+/// landing: a batch for all of them.
+const COARSE_REDRAW_FRAMES: u32 = 30;
+/// Frames without a landed page after which the loader is taken to be done.
+const COARSE_QUIET_FRAMES: u32 = 4;
 
 /// Byte offsets into `CullState` (`virtual_shadow_cull.wesl`).
 const STATE_SIZE: u64 = 108;
+/// The storage buffers of `cull_clusters` in `virtual_shadow_cull.wesl`: 17 of the chain and 3 of the
+/// raster bins.
+const CULL_STORAGE_BUFFERS: u32 = 20;
 /// `window_dropped` and `window_needed` of the state: the numbers since the last readback.
 const STATS_WINDOW: u64 = 96;
 const BVH_COUNT: [u64; 2] = [0, 4];
@@ -61,6 +74,13 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
 ) {
+    // `cull_clusters` of the shadow map binds the most storage buffers of the meshlet passes.
+    let storage_buffers = render_device.limits().max_storage_buffers_per_shader_stage;
+    if storage_buffers < CULL_STORAGE_BUFFERS {
+        error!(
+            "The meshlet virtual shadow map needs {CULL_STORAGE_BUFFERS} storage buffers per shader stage, the device has {storage_buffers}: meshlets cast no shadow."
+        );
+    }
     let cull = load_embedded_asset!(asset_server.as_ref(), "virtual_shadow_cull.wesl");
     let raster = load_embedded_asset!(asset_server.as_ref(), "virtual_shadow_raster.wesl");
     let read = || storage_buffer_read_only_sized(false, None);
@@ -87,6 +107,8 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
                 write(),
                 write(),
                 read(),
+                // The capacity statistics and page requests (`requests.rs`).
+                write(),
             ),
         ),
     );
@@ -117,8 +139,8 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
             label: Some(format!("meshlet_virtual_shadow_{entry}").into()),
             layout,
             // [instance_count, rightmost_slot, read_from_a, lod_threshold_texels, dispatch_width,
-            // first_instance]
-            immediate_size: 24,
+            // first_instance, requests_first, priority_one]
+            immediate_size: 32,
             shader: cull.clone(),
             entry_point: Some(entry.into()),
             ..default()
@@ -187,17 +209,28 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
 /// Render world: invalidates virtual shadow map pages under meshlet instances that entered or left the
 /// GPU scene, or changed their box, since the last frame. The main world reports a meshlet caster when
 /// its asset is loaded, but the instance reaches the GPU scene frames later; pages rendered in between
-/// would stay cached without it.
+/// would stay cached without it. And has the pages drawn from too coarse geometry drawn again once
+/// finer pages have landed ([`CoarseRedrawClock`]).
 pub(crate) fn collect_meshlet_virtual_shadow_changes(
     instance_manager: Res<InstanceManager>,
     mut boxes: ResMut<crate::virtual_shadows::VirtualShadowCasterBoxes>,
     mut had_views: Local<bool>,
     mut last_texels: Local<Option<f32>>,
+    mut clock: Local<CoarseRedrawClock>,
+    pages: Option<Res<MeshletPages>>,
     lod_error: Res<MeshletLodError>,
+    mut page_debug: ResMut<MeshletPageDebugState>,
     views: Query<(), With<ViewVirtualShadowMap>>,
 ) {
-    if shadow_threshold_changed(&mut last_texels, lod_error.shadow_texels) {
+    // A measurement of the pages the shadows ask for starts with every page rendered.
+    if page_debug.redraw_shadows()
+        | shadow_threshold_changed(&mut last_texels, lod_error.shadow_texels)
+    {
         boxes.invalidate_all();
+    }
+    // After the frame's pages have landed and been patched in: the culls of this frame see them.
+    if pages.is_some_and(|pages| clock.tick(pages.landed())) {
+        boxes.redraw_coarse();
     }
     if views.is_empty() {
         *had_views = false;
@@ -218,6 +251,39 @@ pub(crate) fn collect_meshlet_virtual_shadow_changes(
         }
     }
     *had_views = true;
+}
+
+/// When the cached shadow pages drawn from too coarse meshlet geometry (`ENTRY_COARSE`) are drawn
+/// again: after pages have landed, in batches while they keep landing and once after the last. Without
+/// a landed page there is no redraw, so a page whose geometry never comes (a full pool, a damaged
+/// file) costs nothing.
+#[derive(Default)]
+pub(crate) struct CoarseRedrawClock {
+    /// `MeshletPages::landed` of the last frame.
+    landed: u64,
+    /// While landed pages wait for their redraw: the frames since the first of them, and since the
+    /// last one.
+    waiting: Option<(u32, u32)>,
+}
+
+impl CoarseRedrawClock {
+    /// Called once a frame with the pages that have landed so far: whether to redraw in this frame.
+    fn tick(&mut self, landed: u64) -> bool {
+        let new = core::mem::replace(&mut self.landed, landed) != landed;
+        if new && self.waiting.is_none() {
+            self.waiting = Some((0, 0));
+        }
+        let Some((since_first, quiet)) = &mut self.waiting else {
+            return false;
+        };
+        *since_first += 1;
+        *quiet = if new { 0 } else { *quiet + 1 };
+        let due = *quiet >= COARSE_QUIET_FRAMES || *since_first >= COARSE_REDRAW_FRAMES;
+        if due {
+            self.waiting = None;
+        }
+        due
+    }
 }
 
 /// Whether the shadow map's LOD threshold differs from the last frame's: the pages cached so far hold
@@ -278,7 +344,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
     (producers, assembly_manager): (Res<MeshletInstanceProducers>, Res<AssemblyManager>),
-    mesh_manager: Res<MeshletMeshManager>,
+    (mesh_manager, mesh_pages): (Res<MeshletMeshManager>, Res<MeshletPages>),
     raster_bins: Res<MeshletRasterBins>,
     view_uniforms: Res<ViewUniforms>,
     mut texture_cache: ResMut<TextureCache>,
@@ -390,6 +456,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 sw_count.as_entire_binding(),
                 raster_rects.as_entire_binding(),
                 rest_transforms.as_entire_binding(),
+                resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
         let raster_bind_group = device.create_bind_group(
@@ -398,8 +465,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             &BindGroupEntries::sequential((
                 raster_clusters.as_entire_binding(),
                 mesh_manager.meshlets.binding(),
-                mesh_manager.indices.binding(),
-                mesh_manager.vertex_positions.binding(),
+                mesh_pages.buffer().as_entire_binding(),
                 instance_uniforms.clone(),
                 prev_counts.as_entire_binding(),
                 sw_count.as_entire_binding(),
@@ -426,6 +492,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             &resource_manager,
             &instance_manager,
             &mesh_manager,
+            &mesh_pages,
             VirtualShadowBinInputs {
                 state: &state_buffer,
                 software_count: &sw_count,
@@ -532,13 +599,18 @@ pub fn meshlet_virtual_shadow_raster(
         vsm_state.mark_incomplete();
         return;
     };
+    let [requests_first, priority_one] = resource_manager
+        .capacity
+        .request_immediates(RequestClass::Sun);
     let constants = |read_from_a: bool| {
-        let mut bytes = [0u8; 24];
+        let mut bytes = [0u8; 32];
         bytes[0..4].copy_from_slice(&instance_manager.scene_instance_count.to_le_bytes());
         bytes[4..8].copy_from_slice(&rightmost_slot.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::from(read_from_a).to_le_bytes());
         bytes[12..16].copy_from_slice(&lod_error.shadow_texels.to_le_bytes());
         bytes[16..20].copy_from_slice(&dispatch_width.to_le_bytes());
+        bytes[24..28].copy_from_slice(&requests_first.to_le_bytes());
+        bytes[28..32].copy_from_slice(&priority_one.to_le_bytes());
         bytes
     };
 
@@ -672,6 +744,43 @@ pub fn meshlet_virtual_shadow_raster(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frames of `landed` (the pages landed so far, per frame) in which the clock redraws.
+    fn redraws(landed: impl IntoIterator<Item = u64>) -> Vec<usize> {
+        let mut clock = CoarseRedrawClock::default();
+        landed
+            .into_iter()
+            .enumerate()
+            .filter_map(|(frame, landed)| clock.tick(landed).then_some(frame))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_redrawn_while_no_page_lands() {
+        assert!(redraws(core::iter::repeat_n(0, 100)).is_empty());
+    }
+
+    #[test]
+    fn a_page_that_lands_redraws_once_after_the_quiet_frames() {
+        let landed = (0..100).map(|frame| u64::from(frame >= 10));
+        assert_eq!(redraws(landed), [10 + COARSE_QUIET_FRAMES as usize]);
+    }
+
+    #[test]
+    fn pages_that_keep_landing_redraw_in_batches_and_once_at_the_end() {
+        // A page every second frame, up to frame 70.
+        let landed = (0..200u64).map(|frame| frame.min(70) / 2);
+        let frames = redraws(landed);
+        let first = 2 + COARSE_REDRAW_FRAMES as usize - 1;
+        assert_eq!(
+            frames,
+            [
+                first,
+                first + COARSE_REDRAW_FRAMES as usize,
+                70 + COARSE_QUIET_FRAMES as usize
+            ]
+        );
+    }
 
     #[test]
     fn cached_pages_are_rendered_again_only_when_the_threshold_changes() {

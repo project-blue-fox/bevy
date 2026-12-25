@@ -8,6 +8,7 @@ import package::{
         meshlets,
         meshlet_instance_uniforms,
         get_meshlet_vertex_id,
+        get_meshlet_start_index_id,
         get_meshlet_vertex_position,
         get_meshlet_vertex_normal,
         get_meshlet_vertex_uv,
@@ -128,7 +129,7 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     var meshlet = meshlets[meshlet_id];
 
     let triangle_id = extractBits(packed_ids, 0u, 7u);
-    let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
+    let index_ids = get_meshlet_start_index_id(&meshlet) + (triangle_id * 3u) + vec3(0u, 1u, 2u);
     let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[0]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[2]));
     let vertex_0 = load_vertex(&meshlet, vertex_ids[0]);
     let vertex_1 = load_vertex(&meshlet, vertex_ids[1]);

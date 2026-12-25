@@ -523,6 +523,16 @@ where
         self.data_buffer.as_ref()
     }
 
+    /// Returns true if values written before the last upload have not reached the GPU, because the
+    /// sparse update could not be recorded.
+    ///
+    /// They follow with the next [`Self::write_buffers`]. Ask after
+    /// [`Self::prepare_to_populate_buffers`]: work that copies the buffer's contents elsewhere has to
+    /// be done again then.
+    pub fn is_upload_pending(&self) -> bool {
+        self.needs_full_reupload
+    }
+
     /// Removes all elements from the buffer.
     pub fn clear(&mut self) {
         self.values.clear();
