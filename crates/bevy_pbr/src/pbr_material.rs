@@ -1657,7 +1657,8 @@ mod tests {
     use super::*;
 
     fn flags(material: &StandardMaterial) -> u32 {
-        let uniform: StandardMaterialUniform = material.as_bind_group_shader_type(&RenderAssets::default());
+        let uniform: StandardMaterialUniform =
+            material.as_bind_group_shader_type(&RenderAssets::default());
         uniform.flags
     }
 
