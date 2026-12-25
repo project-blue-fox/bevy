@@ -25,8 +25,8 @@ use bevy_light::SunDisk;
 use bevy_light::{
     spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
     Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
-    PointLightShadowMap, PointShadowRedraws, PointShadowSlots, RectLight, ShadowFilteringMethod,
-    SpotLight, VolumetricLight, ALL_FACES,
+    PointLightShadowMap, PointShadowFaces, PointShadowRedraws, PointShadowSlots, RectLight,
+    ShadowFilteringMethod, SpotLight, VolumetricLight, ALL_FACES,
 };
 use bevy_log::warn_once;
 use bevy_material::{
@@ -1294,7 +1294,7 @@ pub fn prepare_lights(
     // Lights that keep their maps (`KeptShadowMap`) hold the first cubes of the array, a fixed
     // one each, whether or not they are in view; the others follow in the order of this frame's
     // lights.
-    let kept_offset = if kept_lights.is_empty() {
+    let kept_offset = if kept_lights.iter().all(|(_, kept)| kept.spot) {
         0
     } else {
         (point_shadow_slots.0 as usize).min(max_texture_cubes)
@@ -1309,17 +1309,18 @@ pub fn prepare_lights(
         .count()
         .min(max_texture_cubes - kept_offset);
     // With kept maps the array must keep its size, or their content is lost.
-    kept_layers.reserved_unkept = if kept_offset == 0 {
+    kept_layers.cubes.reserved_unkept = if kept_offset == 0 {
         0
     } else {
         kept_layers
+            .cubes
             .reserved_unkept
             .max(point_light_shadow_maps_count as u32)
     };
     let point_light_cubes =
-        kept_offset + point_light_shadow_maps_count.max(kept_layers.reserved_unkept as usize);
-    let kept_offset_moved = kept_layers.offset != kept_offset as u32;
-    kept_layers.offset = kept_offset as u32;
+        kept_offset + point_light_shadow_maps_count.max(kept_layers.cubes.reserved_unkept as usize);
+    let kept_offset_moved = kept_layers.cubes.offset != kept_offset as u32;
+    kept_layers.cubes.offset = kept_offset as u32;
 
     let point_light_depth_texture = texture_cache.get(
         &render_device,
@@ -1338,7 +1339,9 @@ pub fn prepare_lights(
             view_formats: &[],
         },
     );
-    kept_layers.begin_frame(point_light_depth_texture.texture.id());
+    kept_layers
+        .cubes
+        .begin_frame(point_light_depth_texture.texture.id());
 
     let directional_volumetric_enabled_count = directional_lights
         .iter()
@@ -1366,18 +1369,10 @@ pub fn prepare_lights(
         .count()
         .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
 
-    let spot_light_shadow_maps_count = point_lights
-        .iter()
-        .filter(|(_, _, light, _, _, _)| {
-            light.shadow_maps_enabled && light.spot_light_angles.is_some()
-        })
-        .count()
-        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
-
     // Sort lights by
     // - point-light vs spot-light, so that we can iterate point lights and spot lights in contiguous blocks in the fragment shader,
     // - then those with shadows enabled first, so that the index can be used to render at most `point_light_shadow_maps_count`
-    //   point light shadows and `spot_light_shadow_maps_count` spot light shadow maps,
+    //   point light shadows and `unkept_spot_maps` spot light shadow maps,
     // - then by entity as a stable key to ensure that a consistent set of lights are chosen if the light count limit is exceeded.
     point_light_entities.sort_by_cached_key(|entity| {
         (
@@ -1399,6 +1394,110 @@ pub fn prepare_lights(
         (light.volumetric, light.shadow_maps_enabled, *entity)
     });
 
+    // Kept spot lights hold fixed layers behind the cascades, a place each among the spot maps,
+    // whether or not they are in view; the others follow in the order of this frame's lights.
+    let kept_spot_maps = kept_lights
+        .iter()
+        .filter(|(_, kept)| kept.spot && kept.slot != PointShadowFaces::NO_SLOT)
+        .map(|(_, kept)| kept.slot as usize + 1)
+        .max()
+        .unwrap_or(0)
+        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
+    let unkept_spot_maps = point_lights
+        .iter()
+        .filter(|light| {
+            light.2.shadow_maps_enabled
+                && light.2.spot_light_angles.is_some()
+                && !kept_lights.contains(light.0)
+        })
+        .count()
+        .min(
+            max_texture_array_layers
+                - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT
+                - kept_spot_maps,
+        );
+    // With kept maps the array must keep its size, or their content is lost.
+    kept_layers.spots.reserved_unkept = if kept_spot_maps == 0 {
+        0
+    } else {
+        kept_layers
+            .spots
+            .reserved_unkept
+            .max(unkept_spot_maps as u32)
+    };
+    let spot_layers =
+        kept_spot_maps + unkept_spot_maps.max(kept_layers.spots.reserved_unkept as usize);
+    let kept_spot_maps_moved = kept_layers.spots.offset != kept_spot_maps as u32;
+    kept_layers.spots.offset = kept_spot_maps as u32;
+
+    // iterate the views once to find the maximum number of cascade shadowmaps we will need
+    let mut num_directional_cascades_enabled = 0usize;
+    for (
+        _entity,
+        _camera_main_entity,
+        _extracted_view,
+        _clusters,
+        maybe_layers,
+        _no_indirect_drawing,
+        _maybe_ambient_override,
+        virtual_shadow_map,
+    ) in sorted_cameras
+        .0
+        .iter()
+        .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
+    {
+        let mut num_directional_cascades_for_this_view = 0usize;
+        let render_layers = maybe_layers.unwrap_or_default();
+
+        for light_entity in directional_light_entities.iter() {
+            let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
+            // A light with a virtual shadow map in this view needs no cascades.
+            if virtual_shadow_map.is_some_and(|vsm| vsm.light == *light_entity) {
+                continue;
+            }
+            if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
+                num_directional_cascades_for_this_view += light
+                    .cascade_shadow_config
+                    .bounds
+                    .len()
+                    .min(MAX_CASCADES_PER_LIGHT);
+            }
+        }
+
+        num_directional_cascades_enabled = num_directional_cascades_enabled
+            .max(num_directional_cascades_for_this_view)
+            .min(max_texture_array_layers);
+    }
+
+    let directional_light_depth_texture = texture_cache.get(
+        &render_device,
+        TextureDescriptor {
+            size: Extent3d {
+                width: (directional_light_shadow_map.size as u32)
+                    .min(render_device.limits().max_texture_dimension_2d),
+                height: (directional_light_shadow_map.size as u32)
+                    .min(render_device.limits().max_texture_dimension_2d),
+                depth_or_array_layers: (num_directional_cascades_enabled + spot_layers).max(1)
+                    as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: CORE_3D_SHADOW_MAP_FORMAT,
+            label: Some("directional_light_shadow_map_texture"),
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+    );
+
+    kept_layers
+        .spots
+        .begin_frame(directional_light_depth_texture.texture.id());
+    // The layers behind the cascades move with their number: what was drawn into them is gone.
+    kept_layers
+        .spots
+        .set_base(num_directional_cascades_enabled as u32);
+
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
         global_clusterable_object_meta
             .entity_to_index
@@ -1409,8 +1508,10 @@ pub fn prepare_lights(
 
     // The cube of every point light that casts, and the number of casters without kept maps
     // seen so far.
+    // A spot light's place is among the spot maps behind the cascades.
     let mut point_shadow_cubes = EntityHashMap::<usize>::default();
     let mut unkept_casters = 0usize;
+    let mut unkept_spot_casters = 0usize;
 
     for (index, entity) in point_light_entities.iter().enumerate() {
         let (_, main_entity, light, ..) = point_lights.get(*entity).unwrap();
@@ -1422,13 +1523,13 @@ pub fn prepare_lights(
         if light.spot_light_angles.is_none() && light.shadow_maps_enabled {
             if let Ok((_, kept)) = kept_lights.get(*entity) {
                 if (kept.slot as usize) < kept_offset {
-                    let missing = kept_layers.draw(*main_entity, kept.slot, kept.draw);
+                    let missing = kept_layers.cubes.draw(*main_entity, kept.slot, kept.draw);
                     if missing != 0 {
                         redraws.push(main_entity.id(), missing);
                     }
                     point_shadow_cubes.insert(*entity, kept.slot as usize);
                     // A light counts as unshadowed until all six faces hold a map.
-                    if kept_layers.complete(*main_entity) {
+                    if kept_layers.cubes.complete(*main_entity) {
                         shadow_cube = kept.slot as usize;
                         kept_shadow = Some(true);
                     }
@@ -1442,11 +1543,28 @@ pub fn prepare_lights(
                 }
                 unkept_casters += 1;
             }
+        } else if light.shadow_maps_enabled {
+            if let Ok((_, kept)) = kept_lights.get(*entity) {
+                if (kept.slot as usize) < kept_spot_maps {
+                    if kept_layers.spots.draw(*main_entity, kept.slot, kept.draw) != 0 {
+                        redraws.push(main_entity.id(), 1);
+                    }
+                    point_shadow_cubes.insert(*entity, kept.slot as usize);
+                    if kept_layers.spots.complete(*main_entity) {
+                        shadow_cube = kept.slot as usize;
+                        kept_shadow = Some(true);
+                    }
+                }
+            } else {
+                if unkept_spot_casters < unkept_spot_maps {
+                    shadow_cube = kept_spot_maps + unkept_spot_casters;
+                    point_shadow_cubes.insert(*entity, shadow_cube);
+                    kept_shadow = Some(false);
+                }
+                unkept_spot_casters += 1;
+            }
         }
-        let shadowed = kept_shadow.is_some()
-            || (light.shadow_maps_enabled
-                && light.spot_light_angles.is_some()
-                && index - point_light_count < spot_light_shadow_maps_count);
+        let shadowed = kept_shadow.is_some();
         if shadowed {
             flags |= PointLightFlags::SHADOW_MAPS_ENABLED;
         }
@@ -1466,6 +1584,7 @@ pub fn prepare_lights(
                 && shadowed
                 && index < point_light_volumetric_enabled_count)
                 || (light.spot_light_angles.is_some()
+                    && shadowed
                     && index - point_light_count < spot_light_volumetric_enabled_count))
         {
             flags |= PointLightFlags::VOLUMETRIC;
@@ -1577,45 +1696,6 @@ pub fn prepare_lights(
         }
     }
 
-    // iterate the views once to find the maximum number of cascade shadowmaps we will need
-    let mut num_directional_cascades_enabled = 0usize;
-    for (
-        _entity,
-        _camera_main_entity,
-        _extracted_view,
-        _clusters,
-        maybe_layers,
-        _no_indirect_drawing,
-        _maybe_ambient_override,
-        virtual_shadow_map,
-    ) in sorted_cameras
-        .0
-        .iter()
-        .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
-    {
-        let mut num_directional_cascades_for_this_view = 0usize;
-        let render_layers = maybe_layers.unwrap_or_default();
-
-        for light_entity in directional_light_entities.iter() {
-            let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
-            // A light with a virtual shadow map in this view needs no cascades.
-            if virtual_shadow_map.is_some_and(|vsm| vsm.light == *light_entity) {
-                continue;
-            }
-            if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
-                num_directional_cascades_for_this_view += light
-                    .cascade_shadow_config
-                    .bounds
-                    .len()
-                    .min(MAX_CASCADES_PER_LIGHT);
-            }
-        }
-
-        num_directional_cascades_enabled = num_directional_cascades_enabled
-            .max(num_directional_cascades_for_this_view)
-            .min(max_texture_array_layers);
-    }
-
     global_clusterable_object_meta
         .gpu_clustered_lights
         .write_buffer(&render_device, &render_queue);
@@ -1655,28 +1735,6 @@ pub fn prepare_lights(
                 base_array_layer: 0,
                 array_layer_count: None,
             });
-
-    let directional_light_depth_texture = texture_cache.get(
-        &render_device,
-        TextureDescriptor {
-            size: Extent3d {
-                width: (directional_light_shadow_map.size as u32)
-                    .min(render_device.limits().max_texture_dimension_2d),
-                height: (directional_light_shadow_map.size as u32)
-                    .min(render_device.limits().max_texture_dimension_2d),
-                depth_or_array_layers: (num_directional_cascades_enabled
-                    + spot_light_shadow_maps_count)
-                    .max(1) as u32,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: CORE_3D_SHADOW_MAP_FORMAT,
-            label: Some("directional_light_shadow_map_texture"),
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-    );
 
     let directional_light_depth_texture_view =
         directional_light_depth_texture
@@ -1732,7 +1790,7 @@ pub fn prepare_lights(
             continue;
         }
         // A light that lost its marker gets new views: its old ones may be asleep.
-        if kept.is_none() && kept_layers.lights.remove(light_main_entity).is_some() {
+        if kept.is_none() && kept_layers.cubes.lights.remove(light_main_entity).is_some() {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
@@ -1779,7 +1837,11 @@ pub fn prepare_lights(
 
         if kept.is_some() {
             // Faces that are not drawn get no schedule, no phase and no meshlet view.
-            let record = kept_layers.lights.entry(*light_main_entity).or_default();
+            let record = kept_layers
+                .cubes
+                .lights
+                .entry(*light_main_entity)
+                .or_default();
             for (face_index, &view) in point_and_spot_light_view_entities.0.iter().enumerate() {
                 let face = 1u8 << face_index;
                 if drawn & face != 0 {
@@ -1814,11 +1876,10 @@ pub fn prepare_lights(
     }
 
     // spot lights
-    for (light_index, light_entity) in point_light_entities
+    for light_entity in point_light_entities
         .iter()
         .skip(point_light_count)
         .take(spot_light_count)
-        .enumerate()
     {
         let (
             _,
@@ -1829,25 +1890,46 @@ pub fn prepare_lights(
             (_, spot_light_frustum),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
+        let kept = kept_lights.get(*light_entity).ok().map(|(_, kept)| kept);
+        if !light.shadow_maps_enabled
+            || kept.is_some_and(|kept| kept.slot as usize >= kept_spot_maps)
+        {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
             );
             continue;
         }
-
-        // Spot light shadow maps are shared across all cameras,
-        // so the retained view entity must not include the camera.
-        let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
-
-        if point_and_spot_light_view_entities.0.is_empty() {
-            let view_light_entity = commands.spawn_empty().id();
-
+        // A light that lost its marker gets a new view: its old one may be asleep.
+        if kept.is_none() && kept_layers.spots.lights.remove(light_main_entity).is_some() {
+            despawn_entities(
+                &mut commands,
+                mem::take(&mut point_and_spot_light_view_entities.0),
+            );
+        }
+        let Some(&spot_map) = point_shadow_cubes.get(light_entity) else {
+            continue;
+        };
+        let drawn = kept.is_none_or(|kept| kept.draw != 0);
+        let new_view = point_and_spot_light_view_entities.0.is_empty();
+        if new_view && !drawn {
+            continue;
+        }
+        if new_view {
+            // There is one view light entity for spot lights.
+            point_and_spot_light_view_entities.0 = vec![commands.spawn_empty().id()];
+        }
+        let view_light_entity = point_and_spot_light_view_entities.0[0];
+        let update = new_view
+            || match kept {
+                Some(_) => drawn,
+                None => kept_spot_maps_moved || changed_point_lights.get(*light_entity).is_ok(),
+            };
+        if update {
             create_spot_shadow_map(
                 &mut commands,
                 &mut directional_light_depth_attachments,
-                (num_directional_cascades_enabled, light_index),
+                (num_directional_cascades_enabled, spot_map),
                 &directional_light_depth_texture,
                 view_light_entity,
                 (light_entity, light_main_entity, light, light_render_layers),
@@ -1855,23 +1937,34 @@ pub fn prepare_lights(
                 directional_light_shadow_map.size as u32,
                 gpu_preprocessing_support.max_supported_mode,
             );
-
-            point_and_spot_light_view_entities.0 = vec![view_light_entity];
-        } else if changed_point_lights.get(*light_entity).is_ok() {
-            create_spot_shadow_map(
-                &mut commands,
-                &mut directional_light_depth_attachments,
-                (num_directional_cascades_enabled, light_index),
-                &directional_light_depth_texture,
-                // There should only be one view light entity for spotlights
-                point_and_spot_light_view_entities.0[0],
-                (light_entity, light_main_entity, light, light_render_layers),
-                spot_light_frustum,
-                directional_light_shadow_map.size as u32,
-                gpu_preprocessing_support.max_supported_mode,
-            );
         }
 
+        if kept.is_some() {
+            let record = kept_layers
+                .spots
+                .lights
+                .entry(*light_main_entity)
+                .or_default();
+            if drawn {
+                commands
+                    .entity(view_light_entity)
+                    .remove::<CachedShadowView>()
+                    .insert(KeptShadowView);
+            } else if update || record.rooted != 0 {
+                commands
+                    .entity(view_light_entity)
+                    .remove::<RootNonCameraView>()
+                    .insert((CachedShadowView, KeptShadowView));
+            }
+            record.rooted = u8::from(drawn);
+        }
+        if !drawn {
+            continue;
+        }
+
+        // Spot light shadow maps are shared across all cameras,
+        // so the retained view entity must not include the camera.
+        let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
         shadow_render_phases.prepare_for_new_frame(
             retained_view_entity,
             gpu_preprocessing_support.max_supported_mode,
@@ -2024,11 +2117,9 @@ pub fn prepare_lights(
             ),
             cluster_dimensions: clusters.dimensions.extend(n_clusters),
             n_directional_lights: num_directional_lights_for_this_view as u32,
-            // spotlight shadow maps are stored in the directional light array, starting at num_directional_cascades_enabled.
-            // the spot lights themselves start in the light array at point_light_count. so to go from light
-            // index to shadow map index, we need to subtract point light count and add directional shadowmap count.
-            spot_light_shadowmap_offset: num_directional_cascades_enabled as i32
-                - point_light_count as i32,
+            // Spot light shadow maps are stored in the directional light array, behind the cascades.
+            // A spot light's flags hold its place among them.
+            spot_light_shadowmap_offset: num_directional_cascades_enabled as i32,
             ambient_light_flags: ambient_light_flags.bits(),
             n_rect_lights: 0,
             rect_lights: [GpuRectLight::default(); MAX_RECT_LIGHTS],
@@ -2406,9 +2497,10 @@ pub fn prepare_lights(
     specialized_shadow_material_pipeline_cache
         .retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     // A light out of view keeps its record: its layers still hold its maps.
-    kept_layers
-        .lights
-        .retain(|light, _| kept_lights.iter().any(|(main, _)| main == light));
+    let KeptShadowLayers { cubes, spots } = &mut *kept_layers;
+    for records in [&mut cubes.lights, &mut spots.lights] {
+        records.retain(|light, _| kept_lights.iter().any(|(main, _)| main == light));
+    }
 }
 
 /// Creates six point shadow maps for a `RetainedViewEntity` identified by the `light_main_entity`

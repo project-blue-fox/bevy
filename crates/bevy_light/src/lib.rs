@@ -54,8 +54,9 @@ pub use caster_changes::{
     collect_shadow_caster_changes, shades_slice, ShadowCasterChanges, WorldBox,
 };
 pub use kept_shadows::{
-    faces_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap, KeptShadowStats,
-    PointShadowFaces, PointShadowRedraws, PointShadowSlots, ALL_FACES,
+    faces_touched, map_touched, update_kept_point_shadows, KeptPointShadows, KeptShadowMap,
+    KeptShadowStats, PointShadowFaceBudget, PointShadowFaces, PointShadowRedraws, PointShadowSlots,
+    ALL_FACES,
 };
 pub use virtual_shadow::{
     classify_animated_shadow_casters, classify_moving_shadow_casters, AnimatedShadowCaster,
@@ -184,6 +185,7 @@ impl Plugin for LightPlugin {
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
             .init_resource::<PointShadowSlots>()
+            .init_resource::<PointShadowFaceBudget>()
             .init_resource::<KeptPointShadows>()
             .init_resource::<KeptShadowStats>()
             .init_resource::<PointShadowRedraws>()
@@ -589,6 +591,7 @@ pub fn check_point_light_mesh_visibility(
         &Frustum,
         &mut VisibleMeshEntities,
         Option<&RenderLayers>,
+        Option<&PointShadowFaces>,
     )>,
     mut visible_entity_query: Query<
         (
@@ -745,11 +748,21 @@ pub fn check_point_light_mesh_visibility(
             }
 
             // Spot lights
-            if let Ok((point_light, transform, frustum, mut visible_entities, maybe_view_mask)) =
-                spot_lights.get_mut(light_entity)
+            if let Ok((
+                point_light,
+                transform,
+                frustum,
+                mut visible_entities,
+                maybe_view_mask,
+                kept_faces,
+            )) = spot_lights.get_mut(light_entity)
             {
                 // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
                 if !point_light.shadow_maps_enabled {
+                    continue;
+                }
+                // A spot light that keeps its map needs no casters while it is not drawn.
+                if kept_faces.is_some_and(|faces| faces.draw == 0) {
                     continue;
                 }
 
