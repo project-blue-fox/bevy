@@ -2227,14 +2227,11 @@ pub fn extract_meshes_for_gpu_building(
 
     // Also record info about each mesh that became invisible.
     for entity in removed_meshes_query.read() {
-        // Only queue a mesh for removal if we didn't pick it up above.
-        // It's possible that a necessary component was removed and re-added in
-        // the same frame.
-        let entity = MainEntity::from(entity);
-        if !changed_meshes_query.contains(*entity)
-            && !meshes_to_reextract_next_frame.contains(&entity)
-        {
-            queue.remove(entity, any_gpu_culling);
+        // A mesh that was removed and added again in the same frame was picked
+        // up above. One that waits for its material is only picked up above
+        // while it still exists.
+        if !all_meshes_query.contains(entity) {
+            queue.remove(entity.into(), any_gpu_culling);
         }
     }
 }
@@ -5008,7 +5005,121 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{AtomicU64ZeroBitIter, MeshPipelineKey};
+    use bevy_camera::visibility::ViewVisibility;
+    use bevy_ecs::{entity::Entity, schedule::Schedule, world::World};
+    use bevy_mesh::Mesh3d;
+    use bevy_render::{sync_world::MainEntity, view::RenderVisibilityRanges, MainWorld};
+    use bevy_tasks::{ComputeTaskPool, TaskPool};
+    use bevy_transform::components::GlobalTransform;
+
+    use super::{
+        extract_meshes_for_gpu_building, AtomicU64ZeroBitIter, MeshPipelineKey,
+        MeshesToReextractNextFrame, RenderMeshInstanceGpuQueue, RenderMeshInstanceGpuQueues,
+        RenderMeshInstances,
+    };
+
+    /// A main world and a render world that extracts its meshes for GPU building.
+    struct Worlds {
+        main: World,
+        render: World,
+        schedule: Schedule,
+    }
+
+    impl Worlds {
+        fn new() -> Self {
+            ComputeTaskPool::get_or_init(TaskPool::default);
+            let mut render = World::new();
+            render.init_resource::<MainWorld>();
+            render.init_resource::<RenderVisibilityRanges>();
+            render.init_resource::<RenderMeshInstanceGpuQueues>();
+            render.init_resource::<MeshesToReextractNextFrame>();
+            render.insert_resource(RenderMeshInstances::new(true));
+            let mut schedule = Schedule::default();
+            schedule.add_systems(extract_meshes_for_gpu_building);
+            Worlds {
+                main: World::new(),
+                render,
+                schedule,
+            }
+        }
+
+        fn spawn_mesh(&mut self) -> Entity {
+            self.main
+                .spawn((
+                    Mesh3d::default(),
+                    GlobalTransform::IDENTITY,
+                    ViewVisibility::VISIBLE,
+                ))
+                .id()
+        }
+
+        /// Marks the mesh as `collect_meshes_for_gpu_building` does while its material is not prepared.
+        fn wait_for_material(&mut self, entity: Entity) {
+            self.render
+                .resource_mut::<MeshesToReextractNextFrame>()
+                .insert(entity.into());
+        }
+
+        /// One frame's extraction; returns the meshes queued as changed and as removed.
+        fn extract(&mut self) -> (Vec<MainEntity>, Vec<MainEntity>) {
+            core::mem::swap(
+                &mut **self.render.resource_mut::<MainWorld>(),
+                &mut self.main,
+            );
+            self.schedule.run(&mut self.render);
+            core::mem::swap(
+                &mut **self.render.resource_mut::<MainWorld>(),
+                &mut self.main,
+            );
+            self.main.clear_trackers();
+
+            let (mut all_changed, mut all_removed) = (vec![], vec![]);
+            let mut queues = self.render.resource_mut::<RenderMeshInstanceGpuQueues>();
+            for queue in queues.iter_mut() {
+                match queue {
+                    RenderMeshInstanceGpuQueue::None => {}
+                    RenderMeshInstanceGpuQueue::CpuCulling { changed, removed } => {
+                        all_changed.extend(changed.iter().map(|(entity, _)| *entity));
+                        all_removed.append(removed);
+                    }
+                    RenderMeshInstanceGpuQueue::GpuCulling { .. } => {
+                        panic!("no camera culls on the GPU here")
+                    }
+                }
+            }
+            (all_changed, all_removed)
+        }
+    }
+
+    #[test]
+    fn a_mesh_despawned_while_it_waits_for_its_material_is_removed() {
+        let mut worlds = Worlds::new();
+        let entity = worlds.spawn_mesh();
+        assert_eq!(worlds.extract(), (vec![entity.into()], vec![]));
+
+        worlds.wait_for_material(entity);
+        assert_eq!(worlds.extract(), (vec![entity.into()], vec![]));
+
+        worlds.main.despawn(entity);
+        assert_eq!(worlds.extract(), (vec![], vec![entity.into()]));
+    }
+
+    #[test]
+    fn a_mesh_removed_and_added_again_in_one_frame_stays() {
+        let mut worlds = Worlds::new();
+        let entity = worlds.spawn_mesh();
+        worlds.extract();
+
+        worlds
+            .main
+            .entity_mut(entity)
+            .remove::<Mesh3d>()
+            .insert(Mesh3d::default());
+        assert_eq!(worlds.extract(), (vec![entity.into()], vec![]));
+
+        worlds.main.entity_mut(entity).remove::<Mesh3d>();
+        assert_eq!(worlds.extract(), (vec![], vec![entity.into()]));
+    }
 
     /// The shaders write the normal prepass alpha from this bit, so it has to be the one `mesh_types.wesl` reads.
     #[test]
