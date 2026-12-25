@@ -48,6 +48,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     render_material_instances: Res<RenderMaterialInstances>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
+    sun_transmittance: Option<Res<SunTransmittance>>,
     mut views: Query<
         (
             &mut MeshletViewMaterialsMainOpaquePass,
@@ -167,6 +168,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         }
         if diffuse_indirect {
             view_key |= MeshPipelineKey::DIFFUSE_INDIRECT;
+        }
+        if sun_transmittance.is_some() {
+            view_key |= MeshPipelineKey::SUN_TRANSMITTANCE;
         }
 
         view_key |= MeshPipelineKey::from_primitive_topology_and_strip_index(

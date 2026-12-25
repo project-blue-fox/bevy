@@ -1,5 +1,6 @@
 use crate::contact_shadows::ContactShadows;
 use crate::decal::NotDecalReceiver;
+use crate::sun_transmittance::SunTransmittance;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
@@ -362,6 +363,7 @@ pub struct ViewKeyCache(HashMap<RetainedViewEntity, MeshPipelineKey>);
 
 pub fn check_views_need_specialization(
     mut view_key_cache: ResMut<ViewKeyCache>,
+    sun_transmittance: Option<Res<SunTransmittance>>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
     mut views: Query<(
         &ExtractedView,
@@ -479,6 +481,9 @@ pub fn check_views_need_specialization(
         }
         if has_diffuse_indirect {
             view_key |= MeshPipelineKey::DIFFUSE_INDIRECT;
+        }
+        if sun_transmittance.is_some() {
+            view_key |= MeshPipelineKey::SUN_TRANSMITTANCE;
         }
 
         if view.invert_culling {
@@ -3236,7 +3241,8 @@ bitflags::bitflags! {
         const VIRTUAL_SHADOW_MAP_PASS           = 1 << 26; // The view renders a clipmap level of a virtual shadow map
         const VIRTUAL_SHADOW_MASK               = 1 << 27; // The view's virtual shadow map is projected into a screen-space mask
         const DIFFUSE_INDIRECT                  = 1 << 28; // The view has a texture of diffuse indirect light (`ViewDiffuseIndirect`)
-        const LAST_FLAG                         = Self::DIFFUSE_INDIRECT.bits();
+        const SUN_TRANSMITTANCE                 = 1 << 29; // A map takes from the light of one directional light (`SunTransmittance`)
+        const LAST_FLAG                         = Self::SUN_TRANSMITTANCE.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3637,6 +3643,10 @@ impl SpecializedMeshPipeline for MeshPipeline {
         }
         if reads_diffuse_indirect(key) {
             shader_defs.push("DIFFUSE_INDIRECT".into());
+        }
+
+        if key.contains(MeshPipelineKey::SUN_TRANSMITTANCE) {
+            shader_defs.push("SUN_TRANSMITTANCE".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {

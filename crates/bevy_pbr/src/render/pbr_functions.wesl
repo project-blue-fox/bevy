@@ -35,6 +35,7 @@ import bevy_render::maths::{E, powsafe};
 
 @if(ENVIRONMENT_MAP) import package::light_probe::environment_map;
 @if(DIFFUSE_INDIRECT) import package::render::diffuse_indirect::{diffuse_indirect_covers, diffuse_indirect_light};
+@if(SUN_TRANSMITTANCE) import package::render::sun_transmittance::{sun_transmittance, is_transmittance_light};
 
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::{tone_mapping, screen_space_dither};
 
@@ -595,6 +596,9 @@ fn apply_pbr_lighting(
 
     // directional lights (direct)
     let n_directional_lights = view_bindings::lights.n_directional_lights;
+    // What `SunTransmittance` lets through here, for the one light it is for.
+    @if(SUN_TRANSMITTANCE)
+    let transmittance = sun_transmittance(in.world_position.xyz);
     for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {
         // check if this light should be skipped, which occurs if this light does not intersect with the view
         // note point and spot lights aren't skippable, as the relevant lights are filtered in `assign_lights_to_clusters`
@@ -635,6 +639,11 @@ fn apply_pbr_lighting(
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
+        @if(SUN_TRANSMITTANCE)
+        let through = select(1.0, transmittance, is_transmittance_light(i));
+        @if(SUN_TRANSMITTANCE)
+        shadow *= through;
+
         var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
 
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
@@ -667,6 +676,9 @@ fn apply_pbr_lighting(
                 && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
             transmitted_shadow = shadows::fetch_directional_shadow(i, diffuse_transmissive_lobe_world_position, -in.world_normal, view_z, in.frag_coord.xy);
         }
+        // The back of a leaf lies under the same cloud as its front.
+        @if(SUN_TRANSMITTANCE)
+        transmitted_shadow *= through;
 
         let transmitted_light_contrib =
             lighting::directional_light(i, &transmissive_lighting_input, enable_diffuse);

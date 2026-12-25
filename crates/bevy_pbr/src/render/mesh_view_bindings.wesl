@@ -124,6 +124,11 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 // Diffuse irradiance over pi, RGB9E5 (`ViewDiffuseIndirect`).
 @if(DIFFUSE_INDIRECT)
 @group(0) @binding(43) var diffuse_indirect_texture: texture_2d<u32>;
+// How much of the sun's light arrives, tiled over the world (`SunTransmittance`).
+@if(SUN_TRANSMITTANCE) {
+@group(0) @binding(44) var sun_transmittance_texture: texture_2d<f32>;
+@group(0) @binding(45) var<uniform> sun_transmittance: types::SunTransmittance;
+}
 
 @if(ENVIRONMENT_MAP && MULTIPLE_LIGHT_PROBES_IN_ARRAY) {
 @group(1) @binding(0) var diffuse_environment_maps: binding_array<texture_cube<f32>, 8u>;

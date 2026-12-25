@@ -211,6 +211,15 @@ struct ContactShadowsSettings {
     _padding: f32,
 };
 
+// Where the map of `SunTransmittance` lies and how strong it is.
+struct SunTransmittance {
+    // `dot(uv_u, vec4(p, 1.0))` is the map's u at the world position `p`; `uv_v` the same for v.
+    uv_u: vec4<f32>,
+    uv_v: vec4<f32>,
+    // xyz towards the light the map is for, w the strength.
+    direction_strength: vec4<f32>,
+};
+
 struct EnvironmentMapUniform {
     /// Transformation matrix for the environment cubemaps in world space.
     transform: mat4x4<f32>,
