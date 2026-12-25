@@ -2743,8 +2743,8 @@ mod test {
     /// A handler that has the image of every texture ready, and notes what it was asked and shown.
     #[derive(Clone, Default)]
     struct ReadyImages {
-        asked: std::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<u8>, bool)>>>,
-        decoded: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+        asked: alloc::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<u8>, bool)>>>,
+        decoded: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
     }
 
     impl crate::extensions::GltfExtensionHandler for ReadyImages {
