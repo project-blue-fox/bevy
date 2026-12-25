@@ -70,80 +70,9 @@ fn sample_level_hard(level_index: u32, level: VirtualShadowLevel, position: vec2
     return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);
 }
 
-/// Whether the shadow map holds an occluder above light-space position `p` (nearer the light than
-/// `p.z`), read from the finest level at or above `level_index` whose page there is mapped. `true`
-/// when no level has the page (unknown: lit).
-fn occluded_at(level_index: u32, p: vec3<f32>) -> bool {
-    let vsm = &view_bindings::virtual_shadow;
-    for (var i = level_index; i < (*vsm).level_count; i += 1u) {
-        let level = (*vsm).levels[i];
-        let texel = vec2<i32>(floor((p.xy - level.origin) / level.texel_size));
-        let entry = texel_entry(i, level, texel);
-        if (entry & ENTRY_MAPPED) == 0u { continue; }
-        return texel_depth(entry, texel) > level_depth(level.depth_anchor, level.depth_half_range, p.z);
-    }
-    return false;
-}
-
-/// Shadow map ray tracing (Unreal's SMRT) from light-space receiver position `receiver`, read at
-/// `level_index` and coarser: `rays` rays towards random points of the light's disk, each probing the
-/// depth heightfield at `samples` heights up to the ray length, denser near the receiver (contact
-/// hardening). A probe whose xy moved off the receiver's texels reads the level whose texels match
-/// its offset. Noise per pixel and frame; the temporal anti-aliasing resolves it.
-fn ray_traced_visibility(
-    level_index: u32,
-    receiver: vec3<f32>,
-    light_normal: vec3<f32>,
-    frag_coord_xy: vec2<f32>,
-) -> f32 {
-    let vsm = &view_bindings::virtual_shadow;
-    let rays = (*vsm).filter_rays;
-    let samples = max((*vsm).filter_samples, 1u);
-    let tan_radius = (*vsm).tan_source_radius;
-    let base_texel = (*vsm).levels[level_index].texel_size;
-    // Start above the receiver's own texel slope.
-    let start = 2.0 * base_texel;
-    let noise = interleaved_gradient_noise(frag_coord_xy, (*vsm).frame);
-    // How fast the receiver's surface rises towards the light per unit of light-space xy, capped for
-    // surfaces nearly parallel to the light: a probe off the receiver's xy is lowered by it. The
-    // receiver's own texel is covered by the normal offset, as in the hard filter (a slope bias per
-    // texel would swallow short occluders such as grass under a low sun).
-    let slope = min(length(light_normal.xy) / max(abs(light_normal.z), 1e-3), 8.0);
-    var lit = 0u;
-    for (var r = 0u; r < rays; r += 1u) {
-        // A point of the disk (golden-ratio sequence, rotated per pixel and frame).
-        let u = fract(noise + f32(r) * 0.618034);
-        let angle = PI_2 * fract(noise * 7.0 + f32(r) * 0.754878);
-        let offset = sqrt(u) * tan_radius * vec2(cos(angle), sin(angle));
-        var hit = false;
-        // The ray's height at the previous probe: a probe's occluder counts when it rises above the
-        // ray anywhere between the two probes (conservative, so a short occluder next to the
-        // receiver is never stepped over).
-        var below = start;
-        for (var k = 0u; k < samples && !hit; k += 1u) {
-            let t = (f32(k) + fract(noise * 13.0 + f32(r) * 0.5698)) / f32(samples);
-            let height = start + t * t * (*vsm).ray_length;
-            let reach = height * length(offset);
-            // The finest level whose texel covers an eighth of the probe's offset.
-            var level = level_index;
-            while level + 1u < (*vsm).level_count && (*vsm).levels[level].texel_size * 8.0 < reach {
-                level += 1u;
-            }
-            // The surface under the probe may rise by the slope over the probe's offset.
-            let probe = receiver + vec3(offset * height, below - slope * reach);
-            hit = occluded_at(level, probe);
-            below = height;
-        }
-        lit += select(1u, 0u, hit);
-        // Adaptive ray count (Unreal's): when the first two rays agree, the pixel is taken to be
-        // fully lit or fully shadowed; only penumbra pixels trace every ray. The temporal
-        // anti-aliasing hides the rare penumbra pixel this misses.
-        if r == 1u && rays > 2u && (lit == 0u || lit == 2u) {
-            return f32(lit) * 0.5;
-        }
-    }
-    return f32(lit) / f32(max(rays, 1u));
-}
+/// How wide the filters are at the receiver itself, in texels to each side: a border whose penumbra is
+/// narrower than the shadow texels (a caster close to the receiver) would show them as steps.
+const BASE_TEXELS: f32 = 2.0;
 
 /// The light-space height of the occluder above light-space position `xy`: the stored depth of the
 /// finest level at or above `level_index` whose page there is mapped, back in light space. A cleared
@@ -172,6 +101,96 @@ fn level_for_reach(level_index: u32, reach: f32) -> u32 {
     return level;
 }
 
+/// What a ray finds at one height over the receiver.
+struct RayProbe {
+    /// The surface nearest the light under the ray, above the receiver.
+    above: f32,
+    /// How high the receiver's own surface may reach there.
+    rise: f32,
+}
+
+/// The radius of the cone of rays at `height` above the receiver: the light's disk seen from there, over the
+/// disk of `BASE_TEXELS` the rays leave from.
+fn cone_radius(level_index: u32, height: f32) -> f32 {
+    let vsm = &view_bindings::virtual_shadow;
+    return BASE_TEXELS * (*vsm).levels[level_index].texel_size + (*vsm).tan_source_radius * height;
+}
+
+/// Probes the ray towards the point `direction` of the light's disk (radius 1) at `height` above the
+/// receiver, in the level whose texels match the ray's offset there.
+fn probe_ray(level_index: u32, receiver: vec3<f32>, slope: f32, direction: vec2<f32>, height: f32) -> RayProbe {
+    let vsm = &view_bindings::virtual_shadow;
+    let texel = (*vsm).levels[level_index].texel_size;
+    let offset = direction * cone_radius(level_index, height);
+    let reach = length(offset);
+    let level = level_for_reach(level_index, reach);
+    // A coarser texel holds the surface's highest point up to its own size away.
+    let rise = slope * (reach + (*vsm).levels[level].texel_size - texel);
+    return RayProbe(occluder_height(level, receiver.xy + offset) - receiver.z, rise);
+}
+
+/// Shadow map ray tracing (SMRT) from light-space receiver position `receiver`, read at `level_index`
+/// and coarser: `rays` rays towards points of the light's disk, each probing the depth heightfield at the
+/// receiver and at `samples` heights up to the ray length, denser near the receiver (contact hardening).
+/// The rays leave from a disk of `BASE_TEXELS`, so that a border close to its caster is smooth too.
+///
+/// An occluder counts as solid down to the receiver: a ray below its top is blocked, so thin casters far
+/// above keep their full shadow. A probe above an occluder's top looks again at the height of that top,
+/// where the ray really passes it.
+///
+/// Noise per pixel and frame; the mask filter and the temporal anti-aliasing resolve it. `filter_model.rs`
+/// mirrors these rules for tests.
+fn ray_traced_visibility(
+    level_index: u32,
+    receiver: vec3<f32>,
+    light_normal: vec3<f32>,
+    frag_coord_xy: vec2<f32>,
+) -> f32 {
+    let vsm = &view_bindings::virtual_shadow;
+    let rays = (*vsm).filter_rays;
+    let samples = max((*vsm).filter_samples, 1u);
+    let noise = interleaved_gradient_noise(frag_coord_xy, (*vsm).frame);
+    // How fast the receiver's surface may rise towards the light per unit of light-space xy, capped for
+    // surfaces nearly parallel to the light. The receiver's own texel is covered by the normal offset, as in
+    // the hard filter (a slope bias per texel would swallow short occluders such as grass under a low sun).
+    let slope = min(length(light_normal.xy) / max(abs(light_normal.z), 1e-3), 8.0);
+    let covered = occluder_height(level_index, receiver.xy) > receiver.z;
+    // Whether a probe met an occluder that reaches into the cone or stands close to it, even if its ray
+    // passes by.
+    var seen = covered;
+    var lit = 0u;
+    // Pairs of opposite rays, each pair in a ring of its own of equal area, the outermost first.
+    let pairs = (rays + 1u) / 2u;
+    for (var r = 0u; r < rays; r += 1u) {
+        let pair = r / 2u;
+        let ring = fract(noise * 7.0 + f32(pair) * 0.618034);
+        let radius = sqrt(1.0 - (f32(pair) + ring) / f32(pairs));
+        let angle = PI_2 * (noise + 0.5 * f32(r % 2u) + 0.5 * f32(pair) / f32(pairs));
+        let direction = radius * vec2(cos(angle), sin(angle));
+        let shift = fract(noise * 13.0 + f32(r) * 0.5698);
+        var hit = false;
+        for (var k = 0u; k <= samples && !hit; k += 1u) {
+            let t = (f32(k) - 1.0 + shift) / f32(samples);
+            let height = select(t * t * (*vsm).ray_length, 0.0, k == 0u);
+            let probe = probe_ray(level_index, receiver, slope, direction, height);
+            if probe.above <= probe.rise { continue; }
+            seen = seen || radius * cone_radius(level_index, height) < 2.0 * cone_radius(level_index, probe.above);
+            hit = probe.above >= height;
+            if !hit {
+                let top = probe_ray(level_index, receiver, slope, direction, probe.above);
+                hit = top.above > max(top.rise, 0.5 * probe.above);
+            }
+        }
+        lit += select(1u, 0u, hit);
+        // Two opposite rays at the rim of the disk that agree with the receiver's own texel decide the
+        // pixel: only penumbra pixels, and those near a thin caster or gap, trace every ray.
+        if r == 1u && rays > 2u && ((lit == 0u && covered) || (lit == 2u && !seen)) {
+            return f32(lit) * 0.5;
+        }
+    }
+    return f32(lit) / f32(max(rays, 1u));
+}
+
 /// Point `k` of `n` of a Vogel disk of radius 1, rotated by `angle`.
 fn vogel_disk(k: u32, n: u32, angle: f32) -> vec2<f32> {
     let r = sqrt((f32(k) + 0.5) / f32(n));
@@ -179,12 +198,12 @@ fn vogel_disk(k: u32, n: u32, angle: f32) -> vec2<f32> {
     return r * vec2(cos(a), sin(a));
 }
 
-/// Stochastic percentage-closer soft shadows (Unreal's SPCSS) from light-space receiver position
+/// Stochastic percentage-closer soft shadows (SPCSS) from light-space receiver position
 /// `receiver`, read at `level_index` and coarser: a blocker search over the largest penumbra (the
 /// light's disk seen over the ray length) finds the occluders' mean height above the receiver; the
-/// penumbra is the disk seen over that height (at least a texel); `filter_samples` depth comparisons
+/// penumbra is the disk seen over that height (at least `BASE_TEXELS`); `filter_samples` depth comparisons
 /// over it give the visibility. The receiver's plane rises by its slope over each offset. Noise per
-/// pixel and frame; the temporal anti-aliasing resolves it.
+/// pixel and frame; the mask filter and the temporal anti-aliasing resolve it.
 fn soft_visibility(
     level_index: u32,
     receiver: vec3<f32>,
@@ -194,7 +213,8 @@ fn soft_visibility(
     let vsm = &view_bindings::virtual_shadow;
     let samples = max((*vsm).filter_samples, 1u);
     let tan_radius = (*vsm).tan_source_radius;
-    let search = tan_radius * (*vsm).ray_length;
+    let base = BASE_TEXELS * (*vsm).levels[level_index].texel_size;
+    let search = max(tan_radius * (*vsm).ray_length, base);
     let slope = min(length(light_normal.xy) / max(abs(light_normal.z), 1e-3), 8.0);
     let noise = interleaved_gradient_noise(frag_coord_xy, (*vsm).frame);
     let angle = PI_2 * noise;
@@ -203,9 +223,13 @@ fn soft_visibility(
     var blockers = 0u;
     var height = 0.0;
     for (var k = 0u; k < search_samples; k += 1u) {
-        // The first sample is the receiver's own texel: a small occluder right above it (grass)
-        // casts a small shadow that sparse samples over the whole disk would miss.
-        let offset = select(vogel_disk(max(k, 1u) - 1u, search_samples - 1u, angle) * search, vec2(0.0), k == 0u);
+        // The first sample is next to the receiver: a small occluder right above it (grass) casts a
+        // small shadow that sparse samples over the whole disk would miss.
+        let offset = select(
+            vogel_disk(max(k, 1u) - 1u, search_samples - 1u, angle) * search,
+            vogel_disk(0u, 1u, angle) * base,
+            k == 0u,
+        );
         let reach = length(offset);
         let above = occluder_height(level_for_reach(level_index, reach), receiver.xy + offset)
             - (receiver.z + slope * reach);
@@ -218,8 +242,7 @@ fn soft_visibility(
     // under every search sample. Only the others filter.
     if blockers == 0u { return 1.0; }
     if blockers == search_samples { return 0.0; }
-    let texel = (*vsm).levels[level_index].texel_size;
-    let penumbra = clamp(height / f32(blockers) * tan_radius, texel, search);
+    let penumbra = clamp(height / f32(blockers) * tan_radius, base, search);
     // Percentage-closer filtering over the penumbra, with another rotation of the disk.
     var lit = 0u;
     let filter_angle = PI_2 * fract(noise * 7.0 + 0.5);
