@@ -42,13 +42,14 @@ use bevy_utils::default;
 #[reflect(Component, Default, Clone, Debug)]
 pub struct MeshletMaterialAhead;
 
-/// The entities whose materials get meshlet pipelines beyond those of the instances in the scene:
-/// meshlet meshes that are hidden or still loading, and meshes marked [`MeshletMaterialAhead`].
+/// The meshes marked [`MeshletMaterialAhead`] that are not meshlet meshes yet: their materials get
+/// meshlet pipelines, as do those of the instances in the scene and of the meshlet meshes still
+/// loading. Only these, not every meshlet entity: a scene has a hundred thousand of them.
 #[derive(Resource, Default)]
 pub struct MeshletMaterialEntities(pub(super) Vec<MainEntity>);
 
-/// Entities that are or are about to be meshlet meshes.
-type OnTheWay = Or<(With<MeshletMesh3d>, With<MeshletMaterialAhead>)>;
+/// Entities about to be meshlet meshes.
+type OnTheWay = (With<MeshletMaterialAhead>, Without<MeshletMesh3d>);
 
 pub fn extract_meshlet_material_entities(
     mut entities: ResMut<MeshletMaterialEntities>,
@@ -58,15 +59,25 @@ pub fn extract_meshlet_material_entities(
     entities.0.extend(meshes.iter().map(MainEntity::from));
 }
 
+impl MeshletMaterialEntities {
+    /// The entities without an instance yet: these, and the meshlet meshes still loading.
+    pub(super) fn and_loading<'a>(
+        &'a self,
+        instance_manager: &'a InstanceManager,
+    ) -> impl Iterator<Item = MainEntity> + 'a {
+        self.0.iter().copied().chain(instance_manager.loading())
+    }
+}
+
 /// The materials that meshlet pipelines are built for. A standard mesh's material is none of them:
 /// its pipelines would be compiled for nobody.
 pub(super) fn meshlet_materials(
     in_scene: impl Iterator<Item = UntypedAssetId>,
-    on_their_way: &MeshletMaterialEntities,
+    on_their_way: impl Iterator<Item = MainEntity>,
     material_instances: &RenderMaterialInstances,
 ) -> HashSet<UntypedAssetId> {
-    let on_their_way = on_their_way.0.iter().filter_map(|entity| {
-        let instance = material_instances.instances.get(entity)?;
+    let on_their_way = on_their_way.filter_map(|entity| {
+        let instance = material_instances.instances.get(&entity)?;
         Some(instance.asset_id)
     });
     in_scene.chain(on_their_way).collect()
@@ -251,7 +262,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
 
         for material_id in meshlet_materials(
             instance_manager.materials(),
-            &on_their_way,
+            on_their_way.and_loading(&instance_manager),
             &render_material_instances,
         ) {
             let Some(material) = render_materials.get(material_id) else {
@@ -438,7 +449,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
 
         for material_id in meshlet_materials(
             instance_manager.materials(),
-            &on_their_way,
+            on_their_way.and_loading(&instance_manager),
             &render_material_instances,
         ) {
             let Some(material) = render_materials.get(material_id) else {
@@ -658,10 +669,11 @@ mod tests {
             );
         }
         let in_scene = [material(1)];
-        let on_their_way = MeshletMaterialEntities(vec![entity(2), entity(9)]);
-        let mut built: Vec<_> = meshlet_materials(in_scene.into_iter(), &on_their_way, &instances)
-            .into_iter()
-            .collect();
+        let on_their_way = [entity(2), entity(9)];
+        let mut built: Vec<_> =
+            meshlet_materials(in_scene.into_iter(), on_their_way.into_iter(), &instances)
+                .into_iter()
+                .collect();
         built.sort();
         assert_eq!(built, [material(1), material(2)]);
     }
