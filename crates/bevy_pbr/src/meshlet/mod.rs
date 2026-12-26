@@ -42,7 +42,8 @@ pub(crate) use self::{
         queue_material_meshlet_meshes, track_meshlet_instance_materials, InstanceManager,
     },
     material_pipeline_prepare::{
-        prepare_material_meshlet_meshes_main_opaque_pass, prepare_material_meshlet_meshes_prepass,
+        extract_meshlet_material_entities, prepare_material_meshlet_meshes_main_opaque_pass,
+        prepare_material_meshlet_meshes_prepass, MeshletMaterialEntities,
     },
     visibility_buffer_raster_node::shadow_views_ready,
 };
@@ -71,6 +72,7 @@ pub use self::instance_producers::{
     MeshletProducerSystems, MeshletProducerTemplate,
 };
 pub use self::lod_error::MeshletLodError;
+pub use self::material_pipeline_prepare::MeshletMaterialAhead;
 pub use self::page_state::{
     MeshletPageBudget, MeshletPageError, MeshletPageId, MeshletPagePolicy, MeshletPageRequests,
     MeshletPageSystems, MeshletPagedMesh, MeshletPages, MeshletPoolUse, MESHLET_PAGE_PRIORITY_ONE,
@@ -300,6 +302,7 @@ impl Plugin for MeshletPlugin {
             .init_resource::<MeshletGpuInstanceBudget>()
             .init_resource::<AssemblyWinds>()
             .init_resource::<MeshletRasterBins>()
+            .init_resource::<MeshletMaterialEntities>()
             .init_resource::<MeshletLodError>()
             .init_resource::<MeshletPageRequests>()
             .init_resource::<random_pages::MeshletPageDebugState>()
@@ -365,6 +368,7 @@ impl Plugin for MeshletPlugin {
                 ExtractSchedule,
                 (
                     (extract_meshlet_mesh_entities, extract_meshlet_assemblies).chain(),
+                    extract_meshlet_material_entities,
                     extract_meshlet_lod_error,
                     extract_meshlet_gpu_instance_budget,
                     extract_meshlet_assembly_wind,
@@ -419,6 +423,7 @@ impl Plugin for MeshletPlugin {
                         .before(queue_material_meshlet_meshes),
                     prepare_material_meshlet_meshes_main_opaque_pass
                         .in_set(RenderSystems::QueueMeshes)
+                        .after(track_meshlet_instance_materials)
                         .before(queue_material_meshlet_meshes),
                 ),
             )
