@@ -435,6 +435,20 @@ fn what_changes_a_shadow_draws_its_face_again() {
     scene
         .app
         .world_mut()
+        .get_mut::<PointLight>(light)
+        .unwrap()
+        .range += 1.0;
+    assert_eq!(scene.frame(), [ALL_FACES]);
+    // The size of the maps.
+    scene
+        .app
+        .world_mut()
+        .resource_mut::<PointLightShadowMap>()
+        .size /= 2;
+    assert_eq!(scene.frame(), [ALL_FACES]);
+    scene
+        .app
+        .world_mut()
         .entity_mut(light)
         .insert(RenderLayers::from_layers(&[0, 1]));
     assert_eq!(scene.frame(), [ALL_FACES]);
