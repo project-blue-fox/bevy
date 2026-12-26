@@ -464,6 +464,16 @@ impl AssetInfos {
         )
     }
 
+    /// How many label requests wait for this file.
+    #[cfg(test)]
+    pub(crate) fn file_waiter_count(&self, path: &AssetPath<'_>, type_id: TypeId) -> usize {
+        self.path_to_index
+            .get(path)
+            .and_then(|types| types.get(&type_id))
+            .and_then(|index| self.infos.get(&ErasedAssetIndex::new(*index, type_id)))
+            .map_or(0, |info| info.file_waiters.len())
+    }
+
     /// The load state of the asset of this type at this path, if there is one.
     pub(crate) fn path_load_state(
         &self,

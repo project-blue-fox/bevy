@@ -665,7 +665,8 @@ impl AssetServer {
         // arrive together cannot both claim it.
         let (base_asset_id, base_claim, base_path) = if path.label().is_some() {
             let base_path = path.without_label().into_owned();
-            let mut waited = false;
+            // Set once a load this request waited for has ended with a result.
+            let mut file_done = false;
             // The file waited for: it holds its labels, which a request without a label handle of
             // its own still has to find.
             let mut _awaited_file = None;
@@ -692,11 +693,11 @@ impl AssetServer {
                         }
                     }
                     let state = infos.path_load_state(&base_path, loader.asset_type_id());
-                    let join = !force && !waited && state.is_some_and(LoadState::is_loading);
+                    let join = !force && !file_done && state.is_some_and(LoadState::is_loading);
                     // A file that is loaded keeps its state while it is read again for a label, and so
                     // does one that this request has waited for in vain.
                     let claim =
-                        force || !(join || waited || state.is_some_and(LoadState::is_loaded));
+                        force || !(join || file_done || state.is_some_and(LoadState::is_loaded));
                     let base_handle = infos
                         .get_or_create_path_handle_erased(
                             base_path.clone(),
@@ -715,9 +716,9 @@ impl AssetServer {
                 if !join {
                     break (base_handle, claim);
                 }
-                // Without a result (see `FileClaim`), join or claim anew. Otherwise the file is done
-                // and the label is there, or it is not and loading it for itself reports why.
-                waited = self.wait_for_file((&base_handle).try_into().unwrap()).await;
+                // With a result, the label is there now, or it is not and reading the file for itself
+                // reports why. Without one (see `FileClaim`), this request joins or claims anew.
+                file_done = self.wait_for_file((&base_handle).try_into().unwrap()).await;
                 _awaited_file = Some(base_handle);
             };
             (
@@ -851,7 +852,7 @@ impl AssetServer {
     }
 
     /// Resolves when the load of a file itself has ended, whatever its dependencies do. Returns
-    /// `true` if it ended without a result.
+    /// `true` if it ended with a result, `false` if it was abandoned (see `FileClaim`).
     async fn wait_for_file(&self, index: ErasedAssetIndex) -> bool {
         let alive = Arc::new(());
         core::future::poll_fn(|cx| {
@@ -862,7 +863,7 @@ impl AssetServer {
                     Poll::Pending
                 }
                 info => Poll::Ready(
-                    info.is_none_or(|info| matches!(info.load_state, LoadState::NotLoaded)),
+                    info.is_some_and(|info| !matches!(info.load_state, LoadState::NotLoaded)),
                 ),
             }
         })
@@ -1994,6 +1995,9 @@ struct FileClaim {
 }
 
 impl Drop for FileClaim {
+    // Takes the write lock, which no thread can hold here: dropping a `Task` only schedules the
+    // cancelled future, and the executor drops it when it runs, for the single-threaded one on a
+    // tick or a spawn, which the asset server only does with the lock released.
     fn drop(&mut self) {
         if !self.claimed {
             return;
