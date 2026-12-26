@@ -1742,6 +1742,9 @@ mod tests {
 
     /// `redraw_interval` and `redraw_turn` of `types.wesl`.
     fn interval(travel: f32, texel_size: f32, tolerance: f32) -> u32 {
+        if travel == 0.0 && tolerance > 0.0 {
+            return 32;
+        }
         let mut interval = 1;
         while interval < 4 && travel * ((interval * 2) as f32) < tolerance * texel_size {
             interval *= 2;
@@ -1759,6 +1762,7 @@ mod tests {
     fn a_swaying_caster_moves_less_than_the_tolerance_between_two_redraws() {
         let types = include_str!("types.wesl");
         assert!(types.contains("const MAX_REDRAW_INTERVAL: u32 = 4u;"));
+        assert!(types.contains("const RESTING_REDRAW_INTERVAL: u32 = 32u;"));
         assert!(types.contains("travel * f32(interval * 2u) < tolerance * texel_size"));
         for travel in [0.0, 1e-4, 0.0004, 0.001, 0.003, 0.02, 1.0] {
             for level in 0..13 {
@@ -1771,6 +1775,7 @@ mod tests {
         }
         assert_eq!(interval(0.0004, 0.004, 0.5), 4);
         assert_eq!(interval(0.02, 0.004, 0.5), 1);
+        assert_eq!(interval(0.0, 0.004, 0.5), 32, "at rest");
         assert_eq!(interval(0.0, 0.004, 0.0), 1, "no tolerance: every frame");
     }
 
@@ -1780,7 +1785,7 @@ mod tests {
         assert!(types.contains("bitcast<vec2<u32>>(page >> vec2(2u))"));
         assert!(types
             .contains("((block.x + 2u * block.y + level_index + frame) & (interval - 1u)) == 0u"));
-        for interval in [1, 2, 4] {
+        for interval in [1, 2, 4, 32] {
             // Each page once in `interval` frames, on both sides of the origin and over the frame's wrap.
             for page in [[-9, 3], [-1, -1], [0, 0], [130, -70]] {
                 let turns = |first: u32| {
@@ -1792,9 +1797,9 @@ mod tests {
             }
             // And as many in every frame.
             for frame in 0..interval {
-                let pages = (-16..16).flat_map(|y| (-16..16).map(move |x| [x, y]));
+                let pages = (-64..64).flat_map(|y| (-64..64).map(move |x| [x, y]));
                 let drawn = pages.filter(|&page| turn(page, 5, frame, interval)).count();
-                assert_eq!(drawn as u32, 32 * 32 / interval);
+                assert_eq!(drawn as u32, 128 * 128 / interval);
             }
         }
         // What has its turn every 4th frame has it with those of every 2nd: a page under both waits for one.

@@ -192,10 +192,16 @@ fn roll_entry_flags(entry: u32) -> u32 {
 
 /// The most frames a page under swaying casters waits before it renders again, a power of two.
 const MAX_REDRAW_INTERVAL: u32 = 4u;
+/// As `MAX_REDRAW_INTERVAL`, under dynamic casters that all stand still: what the page shows is right, but
+/// one may have changed its shape or have loaded since.
+const RESTING_REDRAW_INTERVAL: u32 = 32u;
 
 /// Every how many frames (a power of two) a page with texels `texel_size` wide renders again under a caster
 /// that moves by `travel` in a frame, so that it moves by less than `tolerance` texels in between.
 fn redraw_interval(travel: f32, texel_size: f32, tolerance: f32) -> u32 {
+    if travel == 0.0 && tolerance > 0.0 {
+        return RESTING_REDRAW_INTERVAL;
+    }
     var interval = 1u;
     while interval < MAX_REDRAW_INTERVAL && travel * f32(interval * 2u) < tolerance * texel_size {
         interval *= 2u;

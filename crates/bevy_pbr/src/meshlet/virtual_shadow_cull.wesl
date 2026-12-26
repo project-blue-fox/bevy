@@ -12,7 +12,7 @@ import package::meshlet::bindings::{
     MASKED_SOFTWARE_RASTER_BIT, CLOSED_LEAF, request_priority,
 };
 import package::meshlet::virtual_shadow_pages::{RestTransforms, casts_at_rest, is_dynamic_caster};
-import package::render::mesh_types::{Mesh, MESH_FLAGS_MESHLET_SWAYS_BIT};
+import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_REDRAW_NEXT, ENTRY_STATIC_RENDER, ENTRY_COARSE, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
     VirtualShadowUniform, entry_index, mask_level_size, mask_mip_offset, page_slot, redraw_interval, redraw_turn,
@@ -521,9 +521,9 @@ fn cull_instances(
     let class_bits = page_class(instance_id);
     let dynamic = class_bits == MASK_RENDER;
     let bounds = light_bounds(aabb, transform);
-    // What sways moves little from frame to frame: its pages wait until that shows. Any other dynamic
-    // caster has its pages drawn every frame.
-    let sways = dynamic && (instance_uniforms[instance_id].flags & MESH_FLAGS_MESHLET_SWAYS_BIT) != 0u;
+    // The parts of assemblies move with the wind, little from frame to frame, or stand still (those drawn
+    // far): their pages wait until a movement shows. Any other dynamic caster has its pages drawn every frame.
+    let sways = dynamic && constants.first_instance != 0u;
     var travel = 0.0;
     if sways { travel = box_travel(aabb, instance_id); }
     for (var level = 0u; level < vsm.level_count; level += 1u) {
