@@ -10,10 +10,15 @@ import package::meshlet::bindings::InstancedOffset;
 @if(MESHLET_STAND_IN_GROUPS)
 @group(0) @binding(3) var<storage, read> meshlet_instance_stand_in_groups: array<u32>; // Per entity instance
 
+/// The visibility buffer covers the pass's viewport, which may start anywhere in the target.
+fn visibility_pixel(in: FullscreenVertexOutput) -> vec2<u32> {
+    return vec2<u32>(in.uv * vec2<f32>(textureDimensions(meshlet_visibility_buffer)));
+}
+
 /// This pass writes out the depth texture.
 @fragment
 fn resolve_depth(in: FullscreenVertexOutput) -> @builtin(frag_depth) f32 {
-    let visibility = textureLoad(meshlet_visibility_buffer, vec2<u32>(in.position.xy)).r;
+    let visibility = textureLoad(meshlet_visibility_buffer, visibility_pixel(in)).r;
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
     let depth = u32(visibility >> 32u);
     @else
@@ -28,7 +33,7 @@ fn resolve_depth(in: FullscreenVertexOutput) -> @builtin(frag_depth) f32 {
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
 @fragment
 fn resolve_material_depth(in: FullscreenVertexOutput) -> @builtin(frag_depth) f32 {
-    let visibility = textureLoad(meshlet_visibility_buffer, vec2<u32>(in.position.xy)).r;
+    let visibility = textureLoad(meshlet_visibility_buffer, visibility_pixel(in)).r;
 
     let depth = visibility >> 32u;
     if depth == 0lu { discard; }
@@ -49,7 +54,7 @@ struct MaterialDepthAndStandInGroup {
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT && MESHLET_STAND_IN_GROUPS)
 @fragment
 fn resolve_material_depth_and_stand_in_groups(in: FullscreenVertexOutput) -> MaterialDepthAndStandInGroup {
-    let visibility = textureLoad(meshlet_visibility_buffer, vec2<u32>(in.position.xy)).r;
+    let visibility = textureLoad(meshlet_visibility_buffer, visibility_pixel(in)).r;
 
     let depth = visibility >> 32u;
     if depth == 0lu { discard; }
