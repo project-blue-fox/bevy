@@ -592,6 +592,9 @@ struct MeshPipelineViewLayoutParams {
 #[derive(Resource, Clone)]
 pub struct MeshPipelineViewLayouts {
     params: Arc<MeshPipelineViewLayoutParams>,
+    /// The device's `max_sampled_textures_per_shader_stage`.
+    #[cfg(debug_assertions)]
+    max_sampled_textures: u32,
 }
 
 pub fn init_mesh_pipeline_view_layouts(
@@ -605,6 +608,8 @@ pub fn init_mesh_pipeline_view_layouts(
         render_device.get_supported_read_only_binding_type(VISIBILITY_RANGES_STORAGE_BUFFER_COUNT);
 
     let res = MeshPipelineViewLayouts {
+        #[cfg(debug_assertions)]
+        max_sampled_textures: render_device.limits().max_sampled_textures_per_shader_stage,
         params: Arc::new(MeshPipelineViewLayoutParams {
             clustered_forward_buffer_binding_type,
             visibility_ranges_buffer_binding_type,
@@ -631,6 +636,15 @@ pub fn init_mesh_pipeline_view_layouts(
     commands.insert_resource(res);
 }
 
+/// Whether a view layout with `textures` sampled textures leaves too few of the device's `limit` per shader
+/// stage for the other bind groups.
+#[cfg(debug_assertions)]
+fn crowds_texture_limit(textures: usize, limit: u32) -> bool {
+    // What the safe number leaves of the guaranteed minimum of 16.
+    let for_other_groups = 16 - MESH_PIPELINE_VIEW_LAYOUT_SAFE_MAX_TEXTURES;
+    textures + for_other_groups > limit as usize
+}
+
 impl MeshPipelineViewLayouts {
     /// Get view bind group layout for the given key.
     pub fn get_view_layout(&self, layout_key: MeshPipelineViewLayoutKey) -> MeshPipelineViewLayout {
@@ -646,11 +660,12 @@ impl MeshPipelineViewLayouts {
             .count();
 
         #[cfg(debug_assertions)]
-        if texture_count > MESH_PIPELINE_VIEW_LAYOUT_SAFE_MAX_TEXTURES {
+        if crowds_texture_limit(texture_count, self.max_sampled_textures) {
             // Issue our own warning here because Naga's error message is a bit cryptic in this situation
             once!(warn!(
-                "Too many textures in mesh pipeline view layout, this might cause us \
-            to hit `wgpu::Limits::max_sampled_textures_per_shader_stage` in some environments."
+                "Too many textures in mesh pipeline view layout: {texture_count} of the {} that \
+            `wgpu::Limits::max_sampled_textures_per_shader_stage` allows here, which leaves too few for the material.",
+                self.max_sampled_textures
             ));
         }
 
@@ -1149,6 +1164,17 @@ pub fn prepare_mesh_view_bind_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_view_textures_are_measured_against_the_device_limit() {
+        // The guaranteed minimum of 16 keeps six for the other bind groups.
+        assert!(!crowds_texture_limit(10, 16));
+        assert!(crowds_texture_limit(11, 16));
+        // A device with room says nothing.
+        assert!(!crowds_texture_limit(40, 96));
+        assert!(crowds_texture_limit(91, 96));
+    }
 
     /// The layout entries of a desktop device, without its binding arrays.
     fn entries(key: MeshPipelineKey) -> [Vec<BindGroupLayoutEntry>; 2] {
