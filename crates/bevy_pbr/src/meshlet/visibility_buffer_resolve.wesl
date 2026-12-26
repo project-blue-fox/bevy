@@ -122,7 +122,9 @@ struct VertexOutput {
 /// Load the visibility buffer texture and resolve it into a VertexOutput.
 @if(MESHLET_MESH_MATERIAL_PASS)
 fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
-    let packed_ids = u32(textureLoad(meshlet_visibility_buffer, vec2<u32>(frag_coord.xy)).r);
+    // The visibility buffer covers the viewport, which may start anywhere in the target.
+    let pixel = vec2<u32>(frag_coord.xy - view.main_pass_viewport.xy);
+    let packed_ids = u32(textureLoad(meshlet_visibility_buffer, pixel).r);
     let cluster_id = packed_ids >> 7u;
     let instanced_offset = meshlet_raster_clusters[cluster_id];
     let meshlet_id = instanced_offset.offset;

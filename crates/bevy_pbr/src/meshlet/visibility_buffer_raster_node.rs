@@ -75,14 +75,9 @@ pub fn meshlet_visibility_buffer_raster(
         view_light_entities,
         resolution_override,
     ) = view.into_inner();
-    // The visibility buffer (and the raster's dummy target) is sized to the main pass, so it takes the
-    // camera's viewport only without an override; the view's depth and the material depth are full
-    // size and take the main pass's part of them.
-    let sized_viewport = if resolution_override.is_some() {
-        None
-    } else {
-        camera.viewport.clone()
-    };
+    // The visibility buffer (and the raster's dummy target) is as large as the main pass's viewport,
+    // so nothing draws into it with a viewport; the view's depth and the material depth are as large
+    // as the render target and take the main pass's part of it.
     let depth_viewport =
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
 
@@ -173,7 +168,6 @@ pub fn meshlet_visibility_buffer_raster(
         meshlet_view_resources,
         view_offset,
         previous_view_offset,
-        sized_viewport.as_ref(),
         max_compute_workgroups_per_dimension,
         lod_error,
         resource_manager
@@ -310,7 +304,6 @@ pub fn meshlet_visibility_buffer_raster(
             meshlet_view_resources,
             view_offset,
             previous_view_offset,
-            None,
             max_compute_workgroups_per_dimension,
             lod_error,
             resource_manager.capacity.request_immediates(
@@ -329,7 +322,7 @@ pub fn meshlet_visibility_buffer_raster(
             shadow_view.depth_attachment.get_attachment(StoreOp::Store),
             meshlet_view_bind_groups,
             resolve_depth_shadow_view_pipeline,
-            camera.viewport.as_ref(),
+            None,
             timers.and_then(|t| t.span_end_render(cascade_span)),
         );
         ctx.command_encoder().pop_debug_group();
@@ -483,7 +476,6 @@ fn cull_and_raster_view(
     meshlet_view_resources: &MeshletViewResources,
     view_offset: &ViewUniformOffset,
     previous_view_offset: &PreviousViewUniformOffset,
-    viewport: Option<&Viewport>,
     max_compute_workgroups_per_dimension: u32,
     lod_error: u32,
     requests: [u32; 2],
@@ -546,7 +538,6 @@ fn cull_and_raster_view(
         meshlet_view_bind_groups,
         meshlet_view_resources,
         view_offset,
-        viewport,
     );
     ctx.command_encoder().pop_debug_group();
 
@@ -618,7 +609,6 @@ fn cull_and_raster_view(
         meshlet_view_bind_groups,
         meshlet_view_resources,
         view_offset,
-        viewport,
     );
     ctx.command_encoder().pop_debug_group();
 
@@ -955,7 +945,6 @@ fn hardware_raster(
     meshlet_view_bind_groups: &MeshletViewBindGroups,
     meshlet_view_resources: &MeshletViewResources,
     view_offset: &ViewUniformOffset,
-    viewport: Option<&Viewport>,
 ) {
     let mut hardware_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(label),
@@ -973,9 +962,6 @@ fn hardware_raster(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    if let Some(viewport) = viewport {
-        hardware_pass.set_camera_viewport(viewport);
-    }
     hardware_pass.set_render_pipeline(pipeline);
     hardware_pass.set_immediates(0, &meshlet_view_resources.rightmost_slot.to_le_bytes());
     hardware_pass.set_bind_group(
