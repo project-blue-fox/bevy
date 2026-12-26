@@ -142,3 +142,53 @@ fn masked_shadow_draws_are_clipped_to_their_pages() {
     assert_eq!(raster.matches(cluster).count(), 2);
     assert!(raster.contains("page_clip_distances(cluster_in_draw, v.position.xy)"));
 }
+
+/// `mark_dynamic` (`virtual_shadow_cull.wesl`): the pages it marks of a level of `n` pages per side.
+fn marked_pages(requested: &[bool], n: usize, lo: [usize; 2], hi: [usize; 2]) -> Vec<bool> {
+    let mip = 3.min(n.trailing_zeros());
+    let size = 1 << mip;
+    let block_requested = |bx: usize, by: usize| {
+        (0..size * size).any(|i| requested[(by * size + i / size) * n + bx * size + i % size])
+    };
+    let mut marked = vec![false; n * n];
+    for by in lo[1] >> mip..=hi[1] >> mip {
+        for bx in lo[0] >> mip..=hi[0] >> mip {
+            if !block_requested(bx, by) {
+                continue;
+            }
+            for y in (by * size).max(lo[1])..=(by * size + size - 1).min(hi[1]) {
+                for x in (bx * size).max(lo[0])..=(bx * size + size - 1).min(hi[0]) {
+                    assert!(!marked[y * n + x], "a page is looked at once");
+                    marked[y * n + x] = requested[y * n + x];
+                }
+            }
+        }
+    }
+    marked
+}
+
+#[test]
+fn a_dynamic_caster_marks_every_requested_page_under_it() {
+    let body = function(include_str!("virtual_shadow_cull.wesl"), "mark_dynamic");
+    assert!(body.contains("let mip = min(MARK_BLOCK_MIP, firstTrailingBit(n));"));
+    assert!(body.contains("let a = max(vec2(bx, by) * size, lo);"));
+    assert!(body.contains("let b = min(vec2(bx, by) * size + size - 1u, hi);"));
+    let mut state = 7_u32;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as usize % below
+    };
+    for n in [1, 4, 8, 32, 128] {
+        for _ in 0..50 {
+            let requested: Vec<bool> = (0..n * n).map(|_| random(9) == 0).collect();
+            let (a, b) = ([random(n), random(n)], [random(n), random(n)]);
+            let lo = [a[0].min(b[0]), a[1].min(b[1])];
+            let hi = [a[0].max(b[0]), a[1].max(b[1])];
+            for (i, marked) in marked_pages(&requested, n, lo, hi).into_iter().enumerate() {
+                let (x, y) = (i % n, i / n);
+                let under = (lo[0]..=hi[0]).contains(&x) && (lo[1]..=hi[1]).contains(&y);
+                assert_eq!(marked, under && requested[i], "{n}: {x} {y}");
+            }
+        }
+    }
+}

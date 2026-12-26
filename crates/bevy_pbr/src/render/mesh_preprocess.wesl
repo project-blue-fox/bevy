@@ -34,7 +34,7 @@ import bevy_render::view::View;
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_REDRAW_NEXT, FLAG_STATIC_SEPARATION, MASK_RENDER,
     MASK_STATIC_RENDER, MASK_REQUESTED, VirtualShadowUniform, mask_level_size, mask_mip_offset, page_slot,
-    entry_index,
+    entry_index, redraw_interval, redraw_turn, DEFORMATION_TRAVEL,
 };
 
 /// Information about each mesh instance needed to cull it on GPU.
@@ -211,19 +211,20 @@ fn vsm_footprint_pages(level_index: u32, footprint: vec4<f32>) -> vec4<u32> {
 }
 
 /// Marks the mapped pages of level `level_index` in the region-relative rectangle `pages` as
-/// overlapped by a dynamic caster this frame (`ENTRY_DYNAMIC_NEXT` and `ENTRY_REDRAW_NEXT`): with static separation they render
-/// again next frame, whether or not anything renders now. `pages` is the bounding rectangle of the
+/// overlapped by a dynamic caster this frame (`ENTRY_DYNAMIC_NEXT`): with static separation those whose turn
+/// it is in `interval` (`redraw_turn`) render again next frame, whether or not anything renders now. `pages` is the bounding rectangle of the
 /// requested pages under the caster (`vsm_footprint_render_rect` with `MASK_REQUESTED`): a large
 /// caster over a fine level would otherwise loop over its whole region. A page that is requested only
 /// later is marked then and renders a frame later.
 @if(VIRTUAL_SHADOW_MAP)
-fn vsm_mark_dynamic(level_index: u32, pages: vec4<u32>) {
+fn vsm_mark_dynamic(level_index: u32, pages: vec4<u32>, interval: u32) {
     let n = vsm.pages_per_side;
     let origin = vsm.levels[level_index].origin_page;
-    let marks = ENTRY_DYNAMIC_NEXT | ENTRY_REDRAW_NEXT;
     for (var y = pages.y; y <= pages.w; y += 1u) {
         for (var x = pages.x; x <= pages.z; x += 1u) {
             let page = origin + vec2<i32>(vec2(x, y));
+            let turn = redraw_turn(page, level_index, vsm.frame, interval);
+            let marks = ENTRY_DYNAMIC_NEXT | select(0u, ENTRY_REDRAW_NEXT, turn);
             let e = entry_index(level_index, page_slot(page, n), n);
             let entry = atomicLoad(&vsm_page_table[e]);
             if (entry & ENTRY_MAPPED) != 0u && (entry & marks) != marks {
@@ -684,13 +685,19 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     if (dynamic_caster) {
         atomicAdd(&vsm_stats[3], 1u);
         if (cull_levels) {
+            let travel = DEFORMATION_TRAVEL + length(vec3(
+                world_from_local_affine_transpose[0].w - previous_world_from_local_affine_transpose[0].w,
+                world_from_local_affine_transpose[1].w - previous_world_from_local_affine_transpose[1].w,
+                world_from_local_affine_transpose[2].w - previous_world_from_local_affine_transpose[2].w,
+            ));
             for (var level = 0u; level < vsm.level_count; level += 1u) {
+                let interval = redraw_interval(travel, vsm.levels[level].texel_size, vsm.animated_caster_texels);
                 let pages = vsm_footprint_render_rects(level, footprint, MASK_REQUESTED);
                 if all(pages.a.zw >= pages.a.xy) {
-                    vsm_mark_dynamic(level, pages.a);
+                    vsm_mark_dynamic(level, pages.a, interval);
                 }
                 if all(pages.b.zw >= pages.b.xy) {
-                    vsm_mark_dynamic(level, pages.b);
+                    vsm_mark_dynamic(level, pages.b, interval);
                 }
             }
         }

@@ -16,6 +16,7 @@ import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_REDRAW_NEXT, ENTRY_STATIC_RENDER, ENTRY_COARSE, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
     VirtualShadowUniform, entry_index, mask_level_size, mask_mip_offset, page_slot, redraw_interval, redraw_turn,
+    DEFORMATION_TRAVEL,
 };
 import bevy_render::maths::affine3_to_square;
 
@@ -443,21 +444,45 @@ fn box_travel(aabb: MeshletAabb, instance_id: u32) -> f32 {
         + length(moved[2].xyz) * aabb.half_extent.z;
 }
 
-/// Marks the mapped pages of `level_index` in the region-relative rectangle `pages` as overlapped by a
+/// Pages per side of the blocks `mark_dynamic` leaves out as a whole, as a render mask mip.
+const MARK_BLOCK_MIP: u32 = 3u;
+
+/// Marks the requested pages of `level_index` under the light-space bounds `bounds` as overlapped by a
 /// dynamic caster this frame, as `vsm_mark_dynamic` in `mesh_preprocess.wesl`: next frame those whose turn
-/// it is in `interval` (`redraw_turn`) render again. Nothing for an empty rectangle.
-fn mark_dynamic(level_index: u32, pages: vec4<u32>, interval: u32) {
+/// it is in `interval` (`redraw_turn`) render again.
+fn mark_dynamic(level_index: u32, bounds: vec4<f32>, interval: u32) {
+    let level = &vsm.levels[level_index];
     let n = vsm.pages_per_side;
-    let origin = vsm.levels[level_index].origin_page;
-    for (var y = pages.y; y <= pages.w; y += 1u) {
-        for (var x = pages.x; x <= pages.z; x += 1u) {
-            let page = origin + vec2<i32>(vec2(x, y));
-            let turn = redraw_turn(page, level_index, vsm.frame, interval);
-            let marks = ENTRY_DYNAMIC_NEXT | select(0u, ENTRY_REDRAW_NEXT, turn);
-            let e = entry_index(level_index, page_slot(page, n), n);
-            let entry = atomicLoad(&page_table[e]);
-            if (entry & ENTRY_MAPPED) != 0u && (entry & marks) != marks {
-                atomicOr(&page_table[e], marks);
+    let origin = (*level).origin_page;
+    let page_size = (*level).texel_size * f32(PAGE_SIZE);
+    let first = vec2<i32>(floor(bounds.xy / page_size)) - origin;
+    let end = vec2<i32>(floor(bounds.zw / page_size)) - origin;
+    let last = i32(n) - 1;
+    if any(end < vec2(0)) || any(first > vec2(last)) { return; }
+    let lo = vec2<u32>(clamp(first, vec2(0), vec2(last)));
+    let hi = vec2<u32>(clamp(end, vec2(0), vec2(last)));
+    // The bounds of a tree hold thousands of pages of a fine level, few of them requested.
+    let base = level_index * mask_level_size(n);
+    let mip = min(MARK_BLOCK_MIP, firstTrailingBit(n));
+    let blocks = base + mask_mip_offset(n, mip);
+    let size = 1u << mip;
+    for (var by = lo.y >> mip; by <= hi.y >> mip; by += 1u) {
+        for (var bx = lo.x >> mip; bx <= hi.x >> mip; bx += 1u) {
+            if (render_mask[blocks + by * (n >> mip) + bx] & MASK_REQUESTED) == 0u { continue; }
+            let a = max(vec2(bx, by) * size, lo);
+            let b = min(vec2(bx, by) * size + size - 1u, hi);
+            for (var y = a.y; y <= b.y; y += 1u) {
+                for (var x = a.x; x <= b.x; x += 1u) {
+                    if (render_mask[base + y * n + x] & MASK_REQUESTED) == 0u { continue; }
+                    let page = origin + vec2<i32>(vec2(x, y));
+                    let turn = redraw_turn(page, level_index, vsm.frame, interval);
+                    let marks = ENTRY_DYNAMIC_NEXT | select(0u, ENTRY_REDRAW_NEXT, turn);
+                    let e = entry_index(level_index, page_slot(page, n), n);
+                    let entry = atomicLoad(&page_table[e]);
+                    if (entry & ENTRY_MAPPED) != 0u && (entry & marks) != marks {
+                        atomicOr(&page_table[e], marks);
+                    }
+                }
             }
         }
     }
@@ -522,21 +547,17 @@ fn cull_instances(
     let dynamic = class_bits == MASK_RENDER;
     let bounds = light_bounds(aabb, transform);
     // The parts of assemblies move with the wind, little from frame to frame, or stand still (those drawn
-    // far): their pages wait until a movement shows. Any other dynamic caster has its pages drawn every frame.
-    let sways = dynamic && constants.first_instance != 0u;
+    // far): their pages wait until a movement shows. Other dynamic casters have theirs drawn every frame, but
+    // for the coarsest levels.
     var travel = 0.0;
-    if sways { travel = box_travel(aabb, instance_id); }
+    if dynamic {
+        travel = box_travel(aabb, instance_id) + select(DEFORMATION_TRAVEL, 0.0, constants.first_instance != 0u);
+    }
     for (var level = 0u; level < vsm.level_count; level += 1u) {
-        // The rectangles of the pages to mark cost more than this look at a few cells of the mask, which
-        // leaves out most levels.
+        // A look at a few cells of the mask leaves out most levels.
         if dynamic && bounds_need_render(bounds, level, MASK_REQUESTED) {
-            var interval = 1u;
-            if sways {
-                interval = redraw_interval(travel, vsm.levels[level].texel_size, vsm.animated_caster_texels);
-            }
-            let pages = render_rects(level, bounds, MASK_REQUESTED);
-            mark_dynamic(level, pages.a, interval);
-            mark_dynamic(level, pages.b, interval);
+            let interval = redraw_interval(travel, vsm.levels[level].texel_size, vsm.animated_caster_texels);
+            mark_dynamic(level, bounds, interval);
         }
         if bounds_need_render(bounds, level, class_bits) {
             atomicAdd(&state.instance_entries, 1u);

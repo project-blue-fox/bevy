@@ -1742,7 +1742,7 @@ mod tests {
 
     /// `redraw_interval` and `redraw_turn` of `types.wesl`.
     fn interval(travel: f32, texel_size: f32, tolerance: f32) -> u32 {
-        if travel == 0.0 && tolerance > 0.0 {
+        if travel * 32.0 * 8.0 < tolerance * texel_size {
             return 32;
         }
         let mut interval = 1;
@@ -1763,6 +1763,7 @@ mod tests {
         let types = include_str!("types.wesl");
         assert!(types.contains("const MAX_REDRAW_INTERVAL: u32 = 4u;"));
         assert!(types.contains("const RESTING_REDRAW_INTERVAL: u32 = 32u;"));
+        assert!(types.contains("const RESTING_RESERVE: f32 = 8.0;"));
         assert!(types.contains("travel * f32(interval * 2u) < tolerance * texel_size"));
         for travel in [0.0, 1e-4, 0.0004, 0.001, 0.003, 0.02, 1.0] {
             for level in 0..13 {
@@ -1776,6 +1777,12 @@ mod tests {
         assert_eq!(interval(0.0004, 0.004, 0.5), 4);
         assert_eq!(interval(0.02, 0.004, 0.5), 1);
         assert_eq!(interval(0.0, 0.004, 0.5), 32, "at rest");
+        // Creatures and other movers: every frame up to texels of 12 cm, at the latest every 4th frame on
+        // the coarsest level (texels of 50 cm).
+        assert!(types.contains("const DEFORMATION_TRAVEL: f32 = 0.05;"));
+        let mover =
+            [9, 10, 11, 12].map(|level| interval(0.05, 2.0 / 16384.0 * (1 << level) as f32, 0.5));
+        assert_eq!(mover, [1, 1, 2, 4]);
         assert_eq!(interval(0.0, 0.004, 0.0), 1, "no tolerance: every frame");
     }
 
