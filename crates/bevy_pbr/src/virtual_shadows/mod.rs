@@ -55,7 +55,7 @@ use bevy_core_pipeline::{
 use bevy_ecs::prelude::*;
 use bevy_light::{
     virtual_shadow::{VirtualShadowClipmap, VSM_MAX_LEVELS, VSM_PAGE_SIZE},
-    DirectionalLight, ShadowCasterChanges, VirtualShadowFilter, VirtualShadowMap,
+    Cascades, DirectionalLight, ShadowCasterChanges, VirtualShadowFilter, VirtualShadowMap,
 };
 use bevy_log::{info_once, warn_once};
 use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec4Swizzles};
@@ -483,12 +483,31 @@ fn add_depth_prepass_for_virtual_shadows(
     }
 }
 
+/// Whether `camera` reads a virtual shadow map from this light in this frame. The light needs the
+/// cascades `PostUpdate` builds: without them (shadows switched on or a camera activated later in the
+/// frame) the map's pages would be drawn without the standard meshes, and kept.
+fn shadows_camera(
+    light: &DirectionalLight,
+    cascades: &Cascades,
+    light_layers: Option<&RenderLayers>,
+    camera: Entity,
+    camera_layers: &RenderLayers,
+) -> bool {
+    light.shadow_maps_enabled
+        && cascades.cascades.contains_key(&camera)
+        && light_layers
+            .cloned()
+            .unwrap_or_default()
+            .intersects(camera_layers)
+}
+
 fn extract_virtual_shadow_views(
     mut commands: Commands,
     pipelines: Option<Res<VirtualShadowPipelines>>,
     cameras: Extract<
         Query<
             (
+                Entity,
                 RenderEntity,
                 &Camera,
                 &GlobalTransform,
@@ -505,6 +524,7 @@ fn extract_virtual_shadow_views(
             RenderEntity,
             &DirectionalLight,
             &VirtualShadowMap,
+            &Cascades,
             &GlobalTransform,
             Option<&RenderLayers>,
         )>,
@@ -520,6 +540,7 @@ fn extract_virtual_shadow_views(
     boxes.dynamic.extend(&changes.dynamic_boxes);
     let supported = pipelines.is_some();
     for (
+        camera_main_entity,
         camera_entity,
         camera,
         camera_transform,
@@ -532,18 +553,14 @@ fn extract_virtual_shadow_views(
         let camera_layers = camera_layers.cloned().unwrap_or_default();
         let light = (supported && camera.is_active && depth_prepass)
             .then(|| {
-                lights.iter().find(|(_, light, _, _, layers)| {
-                    light.shadow_maps_enabled
-                        && layers
-                            .cloned()
-                            .unwrap_or_default()
-                            .intersects(&camera_layers)
+                lights.iter().find(|(_, light, _, cascades, _, layers)| {
+                    shadows_camera(light, cascades, *layers, camera_main_entity, &camera_layers)
                 })
             })
             .flatten();
         let mut entity = commands.entity(camera_entity);
         match light {
-            Some((light_entity, light, settings, light_transform, _)) => {
+            Some((light_entity, light, settings, _, light_transform, _)) => {
                 let settings = settings.sanitized();
                 // The lighting reads a projected mask when the map traces and the camera has the
                 // prepass normals, without multisampling.
@@ -1506,6 +1523,7 @@ fn map_virtual_shadow_stats(views: Query<&VirtualShadowMapState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_light::cascade::Cascade;
     use bevy_math::UVec4;
     use bevy_render::view::RetainedViewEntity;
     use encase::ShaderType as _;
@@ -1797,5 +1815,20 @@ mod tests {
         // 16 levels of 96 bytes after a 160-byte header.
         assert_eq!(GpuVirtualShadowLevel::min_size().get(), 96);
         assert_eq!(VirtualShadowUniform::min_size().get() % 16, 0);
+    }
+
+    #[test]
+    fn a_camera_reads_no_map_before_the_light_has_cascades_for_it() {
+        let camera = Entity::from_raw_u32(1).unwrap();
+        let light = DirectionalLight {
+            shadow_maps_enabled: true,
+            ..Default::default()
+        };
+        let layers = RenderLayers::default();
+        let mut cascades = Cascades::default();
+        assert!(!shadows_camera(&light, &cascades, None, camera, &layers));
+
+        cascades.cascades.insert(camera, vec![Cascade::default()]);
+        assert!(shadows_camera(&light, &cascades, None, camera, &layers));
     }
 }
