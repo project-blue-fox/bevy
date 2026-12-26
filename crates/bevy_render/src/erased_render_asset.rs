@@ -433,10 +433,11 @@ pub fn prepare_erased_assets<A: ErasedRenderAsset>(
         // we remove previous here to ensure that if we are updating the asset then
         // any users will not see the old asset after a new asset is extracted,
         // even if the new asset is not yet ready or we are out of bytes to write.
-        render_assets.remove(id);
+        let previous_asset = render_assets.remove(id);
 
         let write_bytes = if let Some(size) = A::byte_len(&extracted_asset) {
-            if bpf.exhausted() {
+            // An asset that is drawn already does not wait: it would vanish until its turn comes.
+            if bpf.exhausted() && previous_asset.is_none() {
                 prepare_next_frame.assets.push((id, extracted_asset));
                 continue;
             }

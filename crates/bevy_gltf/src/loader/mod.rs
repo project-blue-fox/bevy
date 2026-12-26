@@ -882,9 +882,8 @@ impl GltfLoader {
                     warn!("Failed to generate skinned mesh bounds: {err}");
                 }
 
-                let mesh_handle = load_context.add_labeled_asset(
-                    primitive_label.to_string(),
-                    mesh.compressed_mesh(
+                let mut mesh = mesh
+                    .compressed_mesh(
                         settings
                             .mesh_compression
                             .as_ref()
@@ -893,8 +892,13 @@ impl GltfLoader {
                     .unwrap_or_else(|(mesh, err)| {
                         tracing::debug!("Failed to compress mesh: {:?}", err);
                         mesh
-                    }),
-                );
+                    });
+                mesh.cache_aabb();
+                let label = primitive_label.to_string();
+                for extension in extensions.iter() {
+                    extension.on_mesh(load_context, &primitive, &label, &mut mesh);
+                }
+                let mesh_handle = load_context.add_labeled_asset(label, mesh);
                 primitives.push(super::GltfPrimitive::new(
                     &gltf_mesh,
                     &primitive,
@@ -2165,8 +2169,9 @@ mod test {
     use bevy_ecs::{resource::Resource, world::World};
     use bevy_image::{Image, ImageLoaderSettings};
     use bevy_log::LogPlugin;
+    use bevy_math::Vec3;
     use bevy_mesh::skinning::SkinnedMeshInverseBindposes;
-    use bevy_mesh::MeshPlugin;
+    use bevy_mesh::{Mesh, MeshPlugin};
     use bevy_reflect::TypePath;
     use bevy_world_serialization::WorldSerializationPlugin;
 
@@ -2813,6 +2818,78 @@ mod test {
                 "on_image is for decoded images"
             );
         }
+    }
+
+    /// Notes the asset, bounds and vertex count of every mesh, and turns its normals.
+    #[derive(Clone, Default)]
+    struct SeenMeshes(alloc::sync::Arc<std::sync::Mutex<Vec<(String, Vec3, usize)>>>);
+
+    impl crate::extensions::GltfExtensionHandler for SeenMeshes {
+        fn dyn_clone(&self) -> Box<dyn crate::extensions::ErasedGltfExtensionHandler> {
+            Box::new(self.clone())
+        }
+
+        fn on_mesh(
+            &self,
+            load_context: &LoadContext<'_>,
+            _primitive: &gltf::Primitive,
+            label: &str,
+            mesh: &mut Mesh,
+        ) {
+            let bounds = mesh.final_aabb.expect("the loader computed the bounds");
+            self.0.lock().unwrap().push((
+                format!("{}#{label}", load_context.path()),
+                bounds.max.into(),
+                mesh.count_vertices(),
+            ));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[1.0f32, 0.0, 0.0]; 3]);
+        }
+    }
+
+    /// The asset is the mesh as the extension left it.
+    #[test]
+    fn an_extension_sees_a_mesh_before_it_is_an_asset() {
+        let mut buffer = Vec::new();
+        for value in [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 0.0] {
+            buffer.extend_from_slice(&value.to_le_bytes());
+        }
+        let gltf = r#"{
+    "asset": { "version": "2.0" },
+    "buffers": [{ "byteLength": 36, "uri": "abc.bin" }],
+    "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+    "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+        "min": [0, 0, 0], "max": [2, 3, 0] }],
+    "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+}"#;
+        let dir = Dir::default();
+        dir.insert_asset_text(Path::new("abc.gltf"), gltf);
+        dir.insert_asset(Path::new("abc.bin"), buffer);
+        let mut app = test_app(dir);
+        let handler = SeenMeshes::default();
+        app.world()
+            .resource::<crate::extensions::GltfExtensionHandlers>()
+            .0
+            .write_blocking()
+            .push(Box::new(handler.clone()));
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let handle: Handle<Gltf> = asset_server.load("abc.gltf");
+        run_app_until(&mut app, |_| match asset_server.load_state(&handle) {
+            LoadState::Loaded => Some(()),
+            LoadState::Failed(err) => panic!("{err}"),
+            _ => None,
+        });
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            [(
+                "abc.gltf#Mesh0/Primitive0".to_owned(),
+                Vec3::new(2.0, 3.0, 0.0),
+                3
+            )]
+        );
+        let mesh: Handle<Mesh> = asset_server.load("abc.gltf#Mesh0/Primitive0");
+        let mesh = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap();
+        let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap();
+        assert_eq!(normals.as_float3().unwrap()[0], [1.0, 0.0, 0.0]);
     }
 
     #[test]

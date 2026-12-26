@@ -260,7 +260,8 @@ pub struct Mesh {
     /// Indicate whether vertex attributes are compressed.
     attribute_compression: MeshAttributeCompressionFlags,
     /// Precomputed min and max extents of the mesh position data. Used mainly for constructing `Aabb`s for frustum culling and decompressing vertex positions.
-    /// This data will be set if/when a mesh is extracted to the GPU or when compressing positions.
+    /// This data will be set if/when a mesh is extracted to the GPU, when compressing positions, or by
+    /// [`Mesh::cache_aabb`]. A change of uncompressed positions clears it.
     pub final_aabb: Option<Aabb3d>,
     /// Precomputed min and max extents of the mesh UV channels data. Used mainly for decompressing vertex UVs.
     /// This will be set when compressing UVs.
@@ -491,6 +492,7 @@ impl Mesh {
         self.attributes
             .as_mut()?
             .insert(attribute.id, MeshAttributeData { attribute, values });
+        self.forget_aabb_of(attribute.id);
         Ok(())
     }
 
@@ -543,11 +545,14 @@ impl Mesh {
         &mut self,
         attribute: impl Into<MeshVertexAttributeId>,
     ) -> Option<VertexAttributeValues> {
-        self.attributes
+        let id = attribute.into();
+        let removed = self
+            .attributes
             .as_mut()
             .expect(MESH_EXTRACTED_ERROR)
-            .remove(&attribute.into())
-            .map(|data| data.values)
+            .remove(&id);
+        self.forget_aabb_of(id);
+        removed.map(|data| data.values)
     }
 
     /// Removes the data for a vertex attribute
@@ -557,12 +562,10 @@ impl Mesh {
         &mut self,
         attribute: impl Into<MeshVertexAttributeId>,
     ) -> Result<VertexAttributeValues, MeshAccessError> {
-        Ok(self
-            .attributes
-            .as_mut()?
-            .remove(&attribute.into())
-            .ok_or(MeshAccessError::NotFound)?
-            .values)
+        let id = attribute.into();
+        let removed = self.attributes.as_mut()?.remove(&id);
+        self.forget_aabb_of(id);
+        Ok(removed.ok_or(MeshAccessError::NotFound)?.values)
     }
 
     /// Consumes the mesh and returns a mesh without the data for a vertex attribute
@@ -701,10 +704,14 @@ impl Mesh {
         &mut self,
         id: impl Into<MeshVertexAttributeId>,
     ) -> Result<Option<&mut VertexAttributeValues>, MeshAccessError> {
+        let id = id.into();
+        // Extracted data keeps its bounds: they cannot be computed again.
+        self.attributes.as_mut()?;
+        self.forget_aabb_of(id);
         Ok(self
             .attributes
             .as_mut()?
-            .get_mut(&id.into())
+            .get_mut(&id)
             .map(|data| &mut data.values))
     }
 
@@ -752,6 +759,8 @@ impl Mesh {
         impl Iterator<Item = (&MeshVertexAttribute, &mut VertexAttributeValues)>,
         MeshAccessError,
     > {
+        self.attributes.as_mut()?;
+        self.forget_aabb_of(Self::ATTRIBUTE_POSITION.id);
         Ok(self
             .attributes
             .as_mut()?
@@ -1037,6 +1046,27 @@ impl Mesh {
         }
     }
 
+    /// Computes the bounds of the positions and keeps them in [`Mesh::final_aabb`], so that whoever asks
+    /// for them later does not go through every vertex. A loader calls it on its own thread.
+    pub fn cache_aabb(&mut self) {
+        if self.final_aabb.is_none()
+            && let Ok(positions) = self.try_attribute(Self::ATTRIBUTE_POSITION)
+        {
+            self.final_aabb = Self::compute_aabb(positions);
+        }
+    }
+
+    /// Bounds of positions that are written no longer hold. Compressed positions are relative to them: they stay.
+    fn forget_aabb_of(&mut self, id: MeshVertexAttributeId) {
+        if id == Self::ATTRIBUTE_POSITION.id
+            && !self
+                .attribute_compression
+                .contains(MeshAttributeCompressionFlags::COMPRESS_POSITION)
+        {
+            self.final_aabb = None;
+        }
+    }
+
     /// Compute the UV range.
     ///
     /// Returns `None` if `uvs` isn't [`VertexAttributeValues::Float32x2`], or if `uvs` is empty.
@@ -1219,6 +1249,7 @@ impl Mesh {
         quantization: AttributeQuantization,
     ) -> Result<&mut Mesh, MeshAttributeCompressionError> {
         let attr_id = attr_id.into();
+        self.forget_aabb_of(attr_id);
         let Some(MeshAttributeData { attribute, values }) =
             self.attributes.as_mut().unwrap().get_mut(&attr_id)
         else {
@@ -2806,6 +2837,10 @@ impl Mesh {
         [Option<(&'a MeshVertexAttribute, &'a mut VertexAttributeValues)>; N],
         MeshAccessError,
     > {
+        self.attributes.as_mut()?;
+        for id in mesh_vertex_attribute_ids {
+            self.forget_aabb_of(*id);
+        }
         let attrs = self.attributes.as_mut()?;
         let mut mut_attrs = attrs.iter_mut();
         let mut attrs: [_; N] = std::array::from_fn(|_| {
@@ -4064,6 +4099,63 @@ mod tests {
             .iter()
             .zip([10.0, 0.0, 2.0, 0.0, 0.1, 0.1, 0.1].map(half::f16::from_f32))
             .all(|(a, b)| approx::relative_eq!(a.to_f32(), b.to_f32())));
+    }
+
+    /// The bounds a loader cached hold until positions are written, whichever way, and those of compressed
+    /// positions, which are needed to read them, for good.
+    #[test]
+    fn written_positions_forget_the_cached_bounds() {
+        let positions = vec![[-1.0f32, 0.0, 2.0], [3.0, 1.0, 0.0], [0.0, -5.0, 1.0]];
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; 3]);
+        mesh.cache_aabb();
+        let bounds = mesh.final_aabb.expect("bounds");
+        assert_eq!(bounds.min, Vec3A::new(-1.0, -5.0, 0.0));
+        assert_eq!(bounds.max, Vec3A::new(3.0, 1.0, 2.0));
+
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[1.0f32, 0.0, 0.0]; 3]);
+        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL).unwrap();
+        assert!(mesh.final_aabb.is_some(), "normals have no part in them");
+
+        type Write = fn(&mut Mesh);
+        let writes: [(&str, Write); 6] = [
+            ("insert", |m| {
+                m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[9.0f32; 3]; 3]);
+            }),
+            ("attribute_mut", |m| {
+                m.attribute_mut(Mesh::ATTRIBUTE_POSITION).unwrap();
+            }),
+            ("attributes_mut", |m| {
+                m.attributes_mut().for_each(drop);
+            }),
+            ("disjoint", |m| {
+                let ids = [&Mesh::ATTRIBUTE_NORMAL.id, &Mesh::ATTRIBUTE_POSITION.id];
+                m.try_disjoint_attributes_mut(ids).unwrap();
+            }),
+            ("remove", |m| {
+                m.remove_attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+            }),
+            ("try_remove", |m| {
+                m.try_remove_attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+            }),
+        ];
+        for (name, write) in writes {
+            let mut written = mesh.clone();
+            write(&mut written);
+            assert!(written.final_aabb.is_none(), "{name}");
+        }
+
+        mesh.compress_positions().unwrap();
+        mesh.attributes_mut().for_each(drop);
+        assert_eq!(
+            mesh.final_aabb,
+            Some(bounds),
+            "compressed positions need them"
+        );
     }
 
     #[test]
