@@ -357,19 +357,18 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
                 Source::Wgsl(wgsl_source) => ShaderCacheSource::Wgsl(wgsl_source.to_string()),
             };
 
-            let module =
-                (self.load_module)(&self.device, shader_source, &shader.validate_shader).map_err(
-                    // The error of a composed source says nothing about where it came from.
-                    |error| match error {
-                        ShaderCacheError::CreateShaderModule(description) => {
-                            ShaderCacheError::CreateShaderModule(format!(
-                                "shader `{}`: {description}",
-                                shader.path
-                            ))
-                        }
-                        other => other,
-                    },
-                )?;
+            // The error of a composed source says nothing about where it came from.
+            let named = |error| match error {
+                ShaderCacheError::CreateShaderModule(description) => {
+                    ShaderCacheError::CreateShaderModule(format!(
+                        "shader `{}`: {description}",
+                        shader.path
+                    ))
+                }
+                other => other,
+            };
+            let module = (self.load_module)(&self.device, shader_source, &shader.validate_shader)
+                .map_err(named)?;
             Arc::new(module)
         };
 
