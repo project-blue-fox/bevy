@@ -52,6 +52,11 @@ pub struct MeshletAssemblyWind {
     /// From this distance to every camera on an assembly is at rest, in world units. The sway fades
     /// out over the last quarter.
     pub distance: f32,
+    /// As [`Self::distance`], for the sway in a virtual shadow map: farther assemblies are drawn swaying
+    /// and cast the shadow of one at rest. Give them an
+    /// [`AnimatedShadowCaster`](bevy_light::AnimatedShadowCaster) with this distance, so that they are
+    /// dynamic casters up to there and none beyond.
+    pub shadow_distance: f32,
 }
 
 impl Default for MeshletAssemblyWind {
@@ -65,6 +70,7 @@ impl Default for MeshletAssemblyWind {
             branch: 0.05,
             flutter: 0.05,
             distance: f32::INFINITY,
+            shadow_distance: f32::INFINITY,
         }
     }
 }
@@ -87,6 +93,7 @@ pub(crate) struct GpuWind {
     branch: f32,
     flutter: f32,
     distance: f32,
+    pub(crate) shadow_distance: f32,
 }
 
 impl From<&MeshletAssemblyWind> for GpuWind {
@@ -107,6 +114,7 @@ impl From<&MeshletAssemblyWind> for GpuWind {
             flutter: wind.flutter,
             // Infinity has no place in the shader's arithmetic.
             distance: wind.distance.clamp(0.0, 1e30),
+            shadow_distance: wind.shadow_distance.clamp(0.0, 1e30),
         }
     }
 }
@@ -147,10 +155,15 @@ impl MeshletAssemblyWind {
     /// parts. `error` is its far error on screen over the one at which it is drawn far, `None` if it
     /// has no far representation.
     pub fn strength(&self, distance: f32, error: Option<f32>) -> f32 {
-        let end = GpuWind::from(self).distance;
-        let near = ease((end - distance) / (end * 0.25).max(1e-6));
+        let near = fade(distance, GpuWind::from(self).distance);
         let (rest, full) = FADE_ERROR;
         near * error.map_or(1.0, |error| ease((error - rest) / (full - rest)))
+    }
+
+    /// How much of its sway the shadow of an assembly shows in a virtual shadow map, 0 to 1. `distance` is
+    /// from the nearest camera to the middle of its parts or to its origin, whichever is farther.
+    pub fn shadow_share(&self, distance: f32) -> f32 {
+        fade(distance, GpuWind::from(self).shadow_distance)
     }
 
     /// Where the wind has moved a part of an assembly that sways with `strength`
@@ -203,6 +216,11 @@ impl MeshletAssemblyWind {
         };
         shear * moved
     }
+}
+
+/// 1 near, falling to 0 over the last quarter before `end`.
+fn fade(distance: f32, end: f32) -> f32 {
+    ease((end - distance) / (end * 0.25).max(1e-6))
 }
 
 /// 0 to 1, flat at both ends.
@@ -393,6 +411,35 @@ mod tests {
             ..everywhere
         };
         assert_eq!(nowhere.strength(0.0, None), 0.0);
+    }
+
+    #[test]
+    fn a_shadow_has_come_to_rest_where_its_caster_becomes_static() {
+        use bevy_light::virtual_shadow::animated_caster_is_dynamic;
+        let wind = MeshletAssemblyWind {
+            shadow_distance: 20.0,
+            ..storm(0.0)
+        };
+        assert_eq!(wind.shadow_share(15.0), 1.0);
+        assert!((wind.shadow_share(17.5) - 0.5).abs() < 1e-6);
+        let share: Vec<f32> = (0..=100)
+            .map(|i| wind.shadow_share(14.0 + 0.1 * i as f32))
+            .collect();
+        assert!(share
+            .windows(2)
+            .all(|pair| (0.0..0.04).contains(&(pair[0] - pair[1]))));
+        for i in 0..400 {
+            let distance = 0.1 * i as f32;
+            for was_dynamic in [false, true] {
+                if !animated_caster_is_dynamic(was_dynamic, distance, 20.0) {
+                    assert_eq!(wind.shadow_share(distance), 0.0, "{distance}");
+                }
+            }
+        }
+        assert_eq!(MeshletAssemblyWind::default().shadow_share(1e6), 1.0);
+        let expansion = include_str!("expand_assemblies.wesl");
+        assert!(expansion.contains("return ease((end - distance) / max(end * 0.25, 1e-6));"));
+        assert!(expansion.contains("fade(max(distance, to_origin), params.wind.shadow_distance)"));
     }
 
     #[test]

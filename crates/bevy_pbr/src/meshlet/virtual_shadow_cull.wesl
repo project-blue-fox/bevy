@@ -11,7 +11,7 @@ import package::meshlet::bindings::{
     get_aabb_error, get_aabb_child_offset, MeshletInstanceAabb, INSTANCE_NOT_DRAWN, MeshletRasterBins,
     MASKED_SOFTWARE_RASTER_BIT, CLOSED_LEAF, request_priority,
 };
-import package::meshlet::virtual_shadow_pages::{RestTransforms, casts_at_rest, is_dynamic_caster};
+import package::meshlet::virtual_shadow_pages::{ShadowPoses, has_shadow_pose, is_dynamic_caster};
 import package::render::mesh_types::Mesh;
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_REDRAW_NEXT, ENTRY_STATIC_RENDER, ENTRY_COARSE, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
@@ -94,7 +94,7 @@ var<immediate> constants: Constants;
 /// draw has to cover (`pack_rect`), for the raster's clip distances. Clusters past its length are drawn
 /// unclipped.
 @group(0) @binding(15) var<storage, read_write> raster_rects: array<vec2<u32>>;
-@group(0) @binding(16) var<storage, read> rest_transforms: RestTransforms;
+@group(0) @binding(16) var<storage, read> shadow_poses: ShadowPoses;
 /// The capacity statistics of the main chain and the page request arrays behind them (`requests.rs`).
 @group(0) @binding(17) var<storage, read_write> page_requests: array<atomic<u32>>;
 
@@ -427,13 +427,14 @@ fn dispatch_index(workgroup_id: vec3<u32>, num_workgroups: vec3<u32>, local_invo
 
 /// Where the map draws an instance, as the rasters' `caster_world_from_local`.
 fn world_from_local(instance_id: u32) -> mat4x4<f32> {
-    if casts_at_rest(instance_uniforms[instance_id].flags, vsm.flags) {
-        return affine3_to_square(rest_transforms.world_from_local[instance_id - rest_transforms.first_instance]);
+    if has_shadow_pose(instance_uniforms[instance_id].flags) {
+        return affine3_to_square(shadow_poses.world_from_local[instance_id - shadow_poses.first_instance]);
     }
     return affine3_to_square(instance_uniforms[instance_id].world_from_local);
 }
 
-/// The farthest a point of the box has moved since the last frame, or more.
+/// The farthest a point of the box has moved since the last frame, or more. Its pose in the shadow, somewhere
+/// between that place and its rest, moves about as far at most.
 fn box_travel(aabb: MeshletAabb, instance_id: u32) -> f32 {
     let now = affine3_to_square(instance_uniforms[instance_id].world_from_local);
     let before = affine3_to_square(instance_uniforms[instance_id].previous_world_from_local);

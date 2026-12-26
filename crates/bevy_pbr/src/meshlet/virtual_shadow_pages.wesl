@@ -19,9 +19,11 @@ const INSTANCE_MASK: u32 = 0x0FFFFFFFu;
 /// Set in the level a raster hands `write_depth` for a cluster of a dynamic caster (`draw_level`).
 const DYNAMIC_DRAW: u32 = 0x80000000u;
 
-/// Where the parts of assemblies rest that the wind has moved (`MESH_FLAGS_MESHLET_SWAYS_BIT`), by slot
-/// of the GPU range, which begins at `first_instance`. `expand_assemblies.wesl` writes it.
-struct RestTransforms {
+/// Where the parts of assemblies cast their shadow from that the wind has moved
+/// (`MESH_FLAGS_MESHLET_SWAYS_BIT`), by slot of the GPU range, which begins at `first_instance`: static
+/// casters from where they rest, for what is cached must not hold one moment of the sway, dynamic ones from
+/// ever nearer to their rest as the distance grows. `expand_assemblies.wesl` writes it.
+struct ShadowPoses {
     first_instance: u32,
     world_from_local: array<mat3x4<f32>>,
 }
@@ -32,9 +34,9 @@ fn is_dynamic_caster(mesh_flags: u32, map_flags: u32) -> bool {
     return (mesh_flags & MESH_FLAGS_VSM_DYNAMIC_BIT) != 0u && (map_flags & FLAG_STATIC_SEPARATION) != 0u;
 }
 
-/// Whether a map draws the instance where it rests: what is cached must not hold one moment of the sway.
-fn casts_at_rest(mesh_flags: u32, map_flags: u32) -> bool {
-    return (mesh_flags & MESH_FLAGS_MESHLET_SWAYS_BIT) != 0u && !is_dynamic_caster(mesh_flags, map_flags);
+/// Whether the instance has a pose of its own in the shadow (`ShadowPoses`).
+fn has_shadow_pose(mesh_flags: u32) -> bool {
+    return (mesh_flags & MESH_FLAGS_MESHLET_SWAYS_BIT) != 0u;
 }
 
 // `raster_rects`: the pages each hardware-rasterized cluster covers (`pack_rect` in `virtual_shadow_cull.wesl`),
@@ -46,20 +48,20 @@ fn casts_at_rest(mesh_flags: u32, map_flags: u32) -> bool {
 @group(1) @binding(1) var<storage, read> page_table: array<u32>;
 @group(1) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
 @group(1) @binding(3) var<storage, read_write> raster_stats: array<atomic<u32>, 12>;
-@group(1) @binding(4) var<storage, read> rest_transforms: RestTransforms;
+@group(1) @binding(4) var<storage, read> shadow_poses: ShadowPoses;
 }
 @if(MESHLET_MASKED_RASTER) {
 @group(2) @binding(0) var<uniform> vsm: VirtualShadowUniform;
 @group(2) @binding(1) var<storage, read> page_table: array<u32>;
 @group(2) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
 @group(2) @binding(3) var<storage, read_write> raster_stats: array<atomic<u32>, 12>;
-@group(2) @binding(4) var<storage, read> rest_transforms: RestTransforms;
+@group(2) @binding(4) var<storage, read> shadow_poses: ShadowPoses;
 }
 
 /// Where the map draws an instance.
 fn caster_world_from_local(instance_id: u32) -> mat4x4<f32> {
-    if casts_at_rest(meshlet_instance_uniforms[instance_id].flags, vsm.flags) {
-        return affine3_to_square(rest_transforms.world_from_local[instance_id - rest_transforms.first_instance]);
+    if has_shadow_pose(meshlet_instance_uniforms[instance_id].flags) {
+        return affine3_to_square(shadow_poses.world_from_local[instance_id - shadow_poses.first_instance]);
     }
     return affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
 }

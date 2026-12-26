@@ -129,7 +129,7 @@ struct GpuParams {
     dispatch_width: u32,
     lod_error_pixels: f32,
     camera_count: u32,
-    rest_transforms: u32,
+    shadow_poses: u32,
     wind: GpuWind,
     previous_wind: GpuWind,
     #[shader(size(runtime))]
@@ -139,11 +139,11 @@ struct GpuParams {
 /// Bytes of the shader's `State`, and of its counters, which are read back.
 const STATE_SIZE: u64 = (5 + 128) * 4;
 /// Bytes of the shader's `Wish`.
-const WISH_SIZE: u64 = 3 * 4;
+const WISH_SIZE: u64 = 4 * 4;
 pub(crate) const COUNTERS_SIZE: u64 = 4 * 4;
 
-/// Bytes of the shader's `RestTransforms` for `instances`.
-pub(crate) const fn rest_transforms_size(instances: u32) -> u64 {
+/// Bytes of the shader's `ShadowPoses` for `instances`.
+pub(crate) const fn shadow_poses_size(instances: u32) -> u64 {
     16 + 48 * instances as u64
 }
 
@@ -316,7 +316,7 @@ pub(crate) struct AssemblyManager {
     state: Option<Buffer>,
     /// Per instance of the GPU range, where it rests while the wind has moved it: written for virtual
     /// shadow maps only, whose cached pages hold the rest pose (`virtual_shadow_pages.wesl`).
-    rest_transforms: Option<Buffer>,
+    shadow_poses: Option<Buffer>,
     bind_groups: Option<(BindGroup, BindGroup)>,
 }
 
@@ -348,7 +348,7 @@ impl AssemblyManager {
             wishes: None,
             work_items: None,
             state: None,
-            rest_transforms: None,
+            shadow_poses: None,
             bind_groups: None,
         }
     }
@@ -479,10 +479,10 @@ impl AssemblyManager {
         self.state.as_ref()
     }
 
-    /// The rest transforms this frame's expansion writes, if it runs.
-    pub(crate) fn rest_transforms(&self) -> Option<&Buffer> {
+    /// The shadow poses this frame's expansion writes, if it runs.
+    pub(crate) fn shadow_poses(&self) -> Option<&Buffer> {
         self.bind_groups.as_ref()?;
-        self.rest_transforms.as_ref()
+        self.shadow_poses.as_ref()
     }
 
     /// Slots of the GPU range the assemblies may use.
@@ -783,7 +783,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         (&ExtractedView, Option<&MainPassResolutionOverride>),
         (With<Camera3d>, Without<NoMeshletRendering>),
     >,
-    virtual_shadows: Query<(), With<ViewVirtualShadowMap>>,
+    virtual_shadows: Query<&ViewVirtualShadowMap>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
 ) {
@@ -816,7 +816,16 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             .partial_cmp(&b.position.to_array())
             .unwrap_or(core::cmp::Ordering::Equal)
     });
-    let rest_transforms = !virtual_shadows.is_empty();
+    let shadow_poses = !virtual_shadows.is_empty();
+    // Without a static layer a map caches every caster: none may sway in it.
+    let separate = virtual_shadows
+        .iter()
+        .all(|map| map.settings.static_separation);
+    let shadow_distance = if separate {
+        winds.now.shadow_distance
+    } else {
+        0.0
+    };
     let params = GpuParams {
         reserved: range.slots,
         limit: manager.plan.limit.min(range.slots),
@@ -825,8 +834,11 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         dispatch_width: device.limits().max_compute_workgroups_per_dimension,
         lod_error_pixels: lod_error.pixels,
         camera_count: cameras.len() as u32,
-        rest_transforms: u32::from(rest_transforms),
-        wind: winds.now,
+        shadow_poses: u32::from(shadow_poses),
+        wind: GpuWind {
+            shadow_distance,
+            ..winds.now
+        },
         previous_wind: winds.previous,
         cameras,
     };
@@ -856,9 +868,9 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         8 * u64::from(range.slots),
     );
     grown(
-        &mut manager.rest_transforms,
-        "meshlet_assembly_rest_transforms",
-        rest_transforms_size(if rest_transforms { range.slots } else { 1 }),
+        &mut manager.shadow_poses,
+        "meshlet_assembly_shadow_poses",
+        shadow_poses_size(if shadow_poses { range.slots } else { 1 }),
     );
 
     let (
@@ -870,7 +882,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         Some(wishes),
         Some(work_items),
         Some(state),
-        Some(rest_transforms),
+        Some(shadow_poses),
     ) = (
         manager.params.binding(),
         manager.gpu_assemblies.binding(),
@@ -880,7 +892,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         &manager.wishes,
         &manager.work_items,
         &manager.state,
-        &manager.rest_transforms,
+        &manager.shadow_poses,
     )
     else {
         return;
@@ -911,7 +923,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
             state.as_entire_binding(),
             wishes.as_entire_binding(),
             bones,
-            rest_transforms.as_entire_binding(),
+            shadow_poses.as_entire_binding(),
         )),
     );
     manager.bind_groups = Some((decide, expand));

@@ -2,7 +2,7 @@
 //! (`virtual_shadow_cull.wesl`, `virtual_shadow_raster.wesl`), instead of a chain per shadow view.
 
 use super::{
-    assembly_manager::{rest_transforms_size, AssemblyManager},
+    assembly_manager::{shadow_poses_size, AssemblyManager},
     instance_manager::{InstanceManager, InstanceVisibilityBits},
     instance_producers::{MeshletInstanceProducers, MeshletProducerRange},
     meshlet_mesh_manager::MeshletMeshManager,
@@ -55,8 +55,8 @@ pub(crate) struct MeshletVirtualShadowPipelines {
     /// The map's bindings of the rasters: group 1 of the opaque ones, group 2 of the masked bins'.
     pub(crate) raster_vsm_layout: BindGroupLayoutDescriptor,
     raster_layout: BindGroupLayoutDescriptor,
-    /// Bound while there are no assemblies' parts (`RestTransforms` of `virtual_shadow_pages.wesl`).
-    no_rest_transforms: Buffer,
+    /// Bound while there are no assemblies' parts (`ShadowPoses` of `virtual_shadow_pages.wesl`).
+    no_shadow_poses: Buffer,
     cull_begin: CachedComputePipelineId,
     cull_instances: CachedComputePipelineId,
     cull_bvh: CachedComputePipelineId,
@@ -198,9 +198,9 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
         cull_layout,
         raster_vsm_layout,
         raster_layout,
-        no_rest_transforms: render_device.create_buffer(&BufferDescriptor {
-            label: Some("meshlet_no_rest_transforms"),
-            size: rest_transforms_size(1),
+        no_shadow_poses: render_device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_no_shadow_poses"),
+            size: shadow_poses_size(1),
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         }),
@@ -425,9 +425,9 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             own.raster_rects = raster_rects_buffer(&device, slots);
             own.slots = slots;
         }
-        let rest_transforms = assembly_manager
-            .rest_transforms()
-            .unwrap_or(&pipelines.no_rest_transforms);
+        let shadow_poses = assembly_manager
+            .shadow_poses()
+            .unwrap_or(&pipelines.no_shadow_poses);
         let state_buffer = own.state.clone();
         let raster_clusters = own.raster_clusters.clone();
         let raster_rects = own.raster_rects.clone();
@@ -471,7 +471,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 state_buffer.as_entire_binding(),
                 sw_count.as_entire_binding(),
                 raster_rects.as_entire_binding(),
-                rest_transforms.as_entire_binding(),
+                shadow_poses.as_entire_binding(),
                 resource_manager.capacity.stats.as_entire_binding(),
             )),
         );
@@ -497,7 +497,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 state.page_table().as_entire_binding(),
                 raster_rects.as_entire_binding(),
                 state.standard_stats().as_entire_binding(),
-                rest_transforms.as_entire_binding(),
+                shadow_poses.as_entire_binding(),
             )),
         );
         let masked_bins = VirtualShadowBinResources::new(

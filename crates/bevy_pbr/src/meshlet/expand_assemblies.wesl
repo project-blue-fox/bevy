@@ -18,8 +18,8 @@ import package::meshlet::instance_producers::{
     hide_meshlet_instance, meshlet_dispatch_args, producer_instance_uniforms, producer_range,
     write_meshlet_instance_of,
 };
-import package::meshlet::virtual_shadow_pages::RestTransforms;
-import package::render::mesh_types::{Mesh, MESH_FLAGS_MESHLET_SWAYS_BIT};
+import package::meshlet::virtual_shadow_pages::ShadowPoses;
+import package::render::mesh_types::{Mesh, MESH_FLAGS_MESHLET_SWAYS_BIT, MESH_FLAGS_VSM_DYNAMIC_BIT};
 
 const NO_PROTOTYPE: u32 = 0xffffffffu;
 /// Histogram buckets, [`BUCKETS_PER_OCTAVE`] per doubling of the size on screen.
@@ -54,6 +54,8 @@ struct Wind {
     flutter: f32,
     /// Assemblies this far from every camera are at rest.
     distance: f32,
+    /// Those this far cast the shadow of an assembly at rest.
+    shadow_distance: f32,
 }
 
 struct Params {
@@ -70,8 +72,8 @@ struct Params {
     /// `MeshletLodError::pixels`.
     lod_error_pixels: f32,
     camera_count: u32,
-    /// 1 when a virtual shadow map reads `rest_transforms`.
-    rest_transforms: u32,
+    /// 1 when a virtual shadow map reads `shadow_poses`.
+    shadow_poses: u32,
     wind: Wind,
     /// The last frame's, for the motion vectors.
     previous_wind: Wind,
@@ -124,6 +126,8 @@ struct Wish {
     ratio: f32,
     /// How much it sways, 0 to 1. After `decide` 0 for one that is drawn far.
     sway: f32,
+    /// How much of its sway its shadow shows, 0 to 1.
+    shadow_share: f32,
 }
 
 struct State {
@@ -167,7 +171,7 @@ struct WorkItem {
 @group(0) @binding(5) var<storage, read> instance_count: u32;
 @group(0) @binding(6) var<storage, read> decided_wishes: array<Wish>;
 @group(0) @binding(7) var<storage, read> bones: array<Bone>;
-@group(0) @binding(8) var<storage, read_write> rest_transforms: RestTransforms;
+@group(0) @binding(8) var<storage, read_write> shadow_poses: ShadowPoses;
 
 /// The index of the calling thread in a dispatch of `threads`-wide workgroups, in rows past the
 /// workgroup limit (`cull_shared.wesl`).
@@ -198,6 +202,11 @@ fn ease(x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+/// 1 near, falling to 0 over the last quarter before `end`.
+fn fade(distance: f32, end: f32) -> f32 {
+    return ease((end - distance) / max(end * 0.25, 1e-6));
+}
+
 /// 0 for an assembly drawn far whatever the budget, else 1 + the bucket of its size: how many times
 /// larger than the threshold its far error is.
 fn wish(ratio: f32) -> u32 {
@@ -216,30 +225,37 @@ fn measure(
 ) {
     let id = thread_index(workgroup_id, num_workgroups, local, 64u);
     if id >= params.assembly_count { return; }
-    wishes[id] = Wish(0u, 0.0, 0.0);
+    wishes[id] = Wish(0u, 0.0, 0.0, 0.0);
     let assembly = assemblies[id];
     if assembly.prototype == NO_PROTOTYPE { return; }
     let prototype = prototypes[assembly.prototype];
     if prototype.near_count == 0u { return; }
 
     let world_from_assembly = assembly_uniforms[assembly.instance_slot].world_from_local;
-    let center = vec4(prototype.center, 1.0) * world_from_assembly;
+    let m = world_from_assembly;
+    let center = vec4(prototype.center, 1.0) * m;
     var pixels = 0.0;
     var sway = 0.0;
+    var shadow_share = 0.0;
     for (var i = 0u; i < params.camera_count; i += 1u) {
         let camera = params.cameras[i];
         pixels = max(pixels, projected_error(camera, prototype, world_from_assembly));
-        let end = params.wind.distance;
-        sway = max(sway, ease((end - length(center - camera.position)) / max(end * 0.25, 1e-6)));
+        let distance = length(center - camera.position);
+        sway = max(sway, fade(distance, params.wind.distance));
+        // From the origin or the middle, whichever is farther: `classify_animated_shadow_casters` measures
+        // from either, and a caster that becomes static must have come to rest.
+        let to_origin = length(vec3(m[0].w, m[1].w, m[2].w) - camera.position);
+        shadow_share = max(shadow_share, fade(max(distance, to_origin), params.wind.shadow_distance));
     }
     // Nothing to choose from.
     if prototype.far_count == 0u {
         wishes[id].sway = sway;
+        wishes[id].shadow_share = shadow_share;
         return;
     }
     let ratio = pixels / params.lod_error_pixels;
     let own = wish(ratio);
-    wishes[id] = Wish(own, ratio, sway);
+    wishes[id] = Wish(own, ratio, sway, shadow_share);
     if own != 0u && prototype.near_count > prototype.far_count {
         atomicAdd(&state.near_parts[own - 1u], prototype.near_count - prototype.far_count);
     }
@@ -403,21 +419,24 @@ fn expand(
     let sway = decided_wishes[item.assembly].sway;
     let rest = affine_mul(world_from_assembly, part.assembly_from_part);
     let previous_rest = affine_mul(previous_world_from_assembly, part.assembly_from_part);
+    let moved = swayed(params.wind, sway, world_from_assembly, part, rest);
     write_meshlet_instance_of(
         index,
         part.template_slot,
         assembly_slot,
-        swayed(params.wind, sway, world_from_assembly, part, rest),
+        moved,
         // With this frame's `sway`: from one frame to the next it changes by a sliver of the motion.
         swayed(params.previous_wind, sway, previous_world_from_assembly, part, previous_rest),
     );
-    // The moved ones only (`swayed` returns the others as they are): what a virtual shadow map caches
-    // of them is their rest pose.
-    if params.rest_transforms != 0u && params.wind.amplitude * sway != 0.0 {
+    // The moved ones only (`swayed` returns the others as they are).
+    if params.shadow_poses != 0u && params.wind.amplitude * sway != 0.0 {
         producer_instance_uniforms[producer_range.first_instance + index].flags |= MESH_FLAGS_MESHLET_SWAYS_BIT;
-        rest_transforms.world_from_local[index] = rest;
+        let dynamic = (producer_instance_uniforms[assembly_slot].flags & MESH_FLAGS_VSM_DYNAMIC_BIT) != 0u;
+        let share = select(0.0, decided_wishes[item.assembly].shadow_share, dynamic);
+        // Between two poses this close a blend of the matrices is as good as rigid.
+        shadow_poses.world_from_local[index] = rest * (1.0 - share) + moved * share;
     }
     if index == 0u {
-        rest_transforms.first_instance = producer_range.first_instance;
+        shadow_poses.first_instance = producer_range.first_instance;
     }
 }
