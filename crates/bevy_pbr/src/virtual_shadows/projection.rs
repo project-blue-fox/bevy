@@ -15,13 +15,14 @@
 //! view without either traces in its lighting shader as before.
 
 use bevy_asset::{load_embedded_asset, AssetServer};
+use bevy_camera::MainPassResolutionOverride;
 use bevy_core_pipeline::prepass::ViewPrepassTextures;
 use bevy_ecs::prelude::*;
 use bevy_render::{
     render_resource::{binding_types::*, *},
     renderer::{RenderAdapter, RenderContext, RenderDevice, ViewQuery},
     texture::{CachedTexture, TextureCache},
-    view::{ViewUniform, ViewUniformOffset, ViewUniforms},
+    view::{ExtractedView, ViewUniform, ViewUniformOffset, ViewUniforms},
 };
 use bevy_utils::default;
 
@@ -55,6 +56,8 @@ pub struct VirtualShadowProjectionPipeline {
     pipeline: CachedComputePipelineId,
     filter_layout: BindGroupLayoutDescriptor,
     filter_pipeline: CachedComputePipelineId,
+    /// Without filtering: the mask filter gathers texels, it does not blend them.
+    sampler: Sampler,
     /// `R8Unorm` where the device writes it from compute shaders, else `Rgba8Unorm`.
     format: TextureFormat,
 }
@@ -62,6 +65,7 @@ pub struct VirtualShadowProjectionPipeline {
 pub(super) fn init_virtual_shadow_projection_pipeline(
     mut commands: Commands,
     adapter: Res<RenderAdapter>,
+    device: Res<RenderDevice>,
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
@@ -112,6 +116,7 @@ pub(super) fn init_virtual_shadow_projection_pipeline(
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 texture_storage_2d(format, StorageTextureAccess::WriteOnly),
+                sampler(SamplerBindingType::NonFiltering),
             ),
         ),
     );
@@ -128,6 +133,10 @@ pub(super) fn init_virtual_shadow_projection_pipeline(
         pipeline,
         filter_layout,
         filter_pipeline,
+        sampler: device.create_sampler(&SamplerDescriptor {
+            label: Some("virtual_shadow_mask_filter"),
+            ..default()
+        }),
         format,
     });
 }
@@ -217,6 +226,7 @@ pub(super) fn prepare_virtual_shadow_projection_bind_groups(
                 normals,
                 &traced.0.default_view,
                 &mask.0.default_view,
+                &pipeline.sampler,
             )),
         );
         commands
@@ -231,7 +241,8 @@ pub fn virtual_shadow_projection(
     view: ViewQuery<(
         &VirtualShadowProjectionBindGroup,
         &ViewUniformOffset,
-        &ViewPrepassTextures,
+        &ExtractedView,
+        Option<&MainPassResolutionOverride>,
     )>,
     pipeline: Option<Res<VirtualShadowProjectionPipeline>>,
     pipeline_cache: Res<PipelineCache>,
@@ -247,7 +258,9 @@ pub fn virtual_shadow_projection(
     ) else {
         return;
     };
-    let (bind_groups, view_offset, prepass) = view.into_inner();
+    let (bind_groups, view_offset, extracted_view, resolution_override) = view.into_inner();
+    let groups =
+        super::main_pass_size(extracted_view, resolution_override).map(|side| side.div_ceil(8));
     let encoder = ctx.command_encoder();
     for (label, compute, bind_group) in [
         (
@@ -263,10 +276,6 @@ pub fn virtual_shadow_projection(
         });
         pass.set_pipeline(compute);
         pass.set_bind_group(0, bind_group, &[view_offset.offset]);
-        pass.dispatch_workgroups(
-            prepass.size.width.div_ceil(8),
-            prepass.size.height.div_ceil(8),
-            1,
-        );
+        pass.dispatch_workgroups(groups.x, groups.y, 1);
     }
 }

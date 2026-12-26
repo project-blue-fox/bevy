@@ -32,12 +32,14 @@ fn level_texel(level: i32) -> f32 {
     TEXEL * ops::exp2(level as f32)
 }
 
+/// `level_for_reach`, relative to the receiver's level.
 fn level_for_reach(reach: f32) -> i32 {
-    let mut level = 0;
-    while level_texel(level) * 8.0 < reach {
-        level += 1;
+    let ratio = reach / (8.0 * TEXEL);
+    if ratio <= 1.0 {
+        0
+    } else {
+        ops::ceil(ops::log2(ratio)) as i32
     }
-    level
 }
 
 /// `cone_radius`.
@@ -130,6 +132,19 @@ fn around(scene: &Scene, x: f32) -> (f32, f32) {
     }
     let mean: f32 = sum / count;
     (mean, ops::sqrt((squares / count - mean * mean).max(0.0)))
+}
+
+#[test]
+fn a_probe_reads_the_finest_level_whose_texels_span_an_eighth_of_its_reach() {
+    for i in 0..2000 {
+        let reach = i as f32 * 0.001;
+        let level = level_for_reach(reach);
+        assert!(level_texel(level) * 8.0 >= reach * 0.9999, "reach {reach}");
+        assert!(
+            level == 0 || level_texel(level - 1) * 8.0 < reach * 1.0001,
+            "reach {reach}"
+        );
+    }
 }
 
 #[test]

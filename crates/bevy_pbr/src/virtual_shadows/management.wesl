@@ -19,7 +19,7 @@
 //! 6. `prepare_clear`, `clear_pages`: pages whose static casters render are cleared to the farthest
 //!    depth (and their static layer, if they keep one); pages that render only their dynamic casters copy the static layer into the
 //!    combined one.
-//! 7. `build_mask_base`, `build_mask_mip`: the render mask (`MASK_RENDER`, `MASK_STATIC_RENDER`).
+//! 7. `build_mask_blocks`, `build_mask_mip`: the render mask (`MASK_RENDER`, `MASK_STATIC_RENDER`).
 
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED,
@@ -113,17 +113,20 @@ fn entry_count() -> u32 {
 fn update_entries(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = id.x;
     if e >= entry_count() { return; }
+    let last = atomicLoad(&page_table[e]);
+    // Most entries hold no page.
+    if last == 0u { return; }
     let n = vsm.pages_per_side;
     let per_level = n * n;
     let level_index = e / per_level;
     let slot_index = e % per_level;
     let slot = vec2(slot_index % n, slot_index / n);
-    let level = vsm.levels[level_index];
+    let level = &vsm.levels[level_index];
 
-    var entry = roll_entry_flags(atomicLoad(&page_table[e]));
+    var entry = roll_entry_flags(last);
     if (entry & ENTRY_MAPPED) != 0u {
-        let expected = region_page_in_slot(level.origin_page, slot, n);
-        if any(page_owner[e] != expected) || (level.flags & LEVEL_FLAG_RESET) != 0u {
+        let expected = region_page_in_slot((*level).origin_page, slot, n);
+        if any(page_owner[e] != expected) || ((*level).flags & LEVEL_FLAG_RESET) != 0u {
             // Scrolled out of the region, or the level's depth moved: give the page back.
             physical_pages[entry & ENTRY_PHYS_MASK].entry = NO_ENTRY;
             entry = 0u;
@@ -151,11 +154,11 @@ fn invalidate(
     let rect = invalidations[group.x];
     let change = select(ENTRY_DYNAMIC, ENTRY_DIRTY, group.x < vsm.stale_count);
     let level_index = group.y;
-    let level = vsm.levels[level_index];
+    let level = &vsm.levels[level_index];
     let n = i32(vsm.pages_per_side);
-    let page_size = level.texel_size * f32(PAGE_SIZE);
-    let lo = max(world_page(rect.xy, page_size), level.origin_page);
-    let hi = min(world_page(rect.zw, page_size), level.origin_page + vec2(n - 1));
+    let page_size = (*level).texel_size * f32(PAGE_SIZE);
+    let lo = max(world_page(rect.xy, page_size), (*level).origin_page);
+    let hi = min(world_page(rect.zw, page_size), (*level).origin_page + vec2(n - 1));
     if any(hi < lo) { return; }
     let size = vec2<u32>(hi - lo) + 1u;
     for (var i = thread; i < size.x * size.y; i += 64u) {
@@ -200,11 +203,11 @@ fn marks_at(world: vec3<f32>) -> Marks {
     );
     if first < 0 { return out; }
     for (var i = u32(first); i < vsm.level_count; i += 1u) {
-        let level = vsm.levels[i];
-        let page_size = level.texel_size * f32(PAGE_SIZE);
+        let level = &vsm.levels[i];
+        let page_size = (*level).texel_size * f32(PAGE_SIZE);
         let page = world_page(light.xy, page_size);
-        if !in_region(page, level.origin_page) { continue; }
-        let in_page = light.xy / level.texel_size - vec2<f32>(page) * f32(PAGE_SIZE);
+        if !in_region(page, (*level).origin_page) { continue; }
+        let in_page = light.xy / (*level).texel_size - vec2<f32>(page) * f32(PAGE_SIZE);
         let margin = vsm.mark_margin_texels;
         out.level = i;
         out.page = page;
@@ -227,11 +230,11 @@ fn request(level_index: u32, page: vec2<i32>) {
 
 /// Requests the pages of `marks`.
 fn request_marks(marks: Marks) {
-    let level = vsm.levels[marks.level];
+    let origin_page = vsm.levels[marks.level].origin_page;
     for (var y = marks.lo.y; y <= marks.hi.y; y += 1) {
         for (var x = marks.lo.x; x <= marks.hi.x; x += 1) {
             let page = marks.page + vec2(x, y);
-            if (x == 0 && y == 0) || in_region(page, level.origin_page) {
+            if (x == 0 && y == 0) || in_region(page, origin_page) {
                 request(marks.level, page);
             }
         }
@@ -312,6 +315,7 @@ fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
             entry |= ENTRY_REQUESTED;
         }
     }
+    if entry == 0u { return; }
     if (entry & ENTRY_REQUESTED) == 0u {
         // Not rendered while a dynamic caster may move on: render it in full when next requested.
         if (entry & (ENTRY_MAPPED | ENTRY_DYNAMIC)) == (ENTRY_MAPPED | ENTRY_DYNAMIC) {
@@ -460,28 +464,65 @@ fn clear_pages(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-/// Render mask, mip 0: per level, one word per page of the region (region-relative, row major):
+/// Pages per side of the block of a `build_mask_blocks` workgroup.
+const MASK_BLOCK: u32 = 16u;
+/// Cells of the block's mips 1 to 4: 8 x 8, 4 x 4, 2 x 2 and 1.
+const BLOCK_MIP_CELLS: u32 = 85u;
+/// The block's mips 1 to 4, one after the other.
+var<workgroup> block_mips: array<atomic<u32>, BLOCK_MIP_CELLS>;
+
+/// The first cell of mip `mip` (1 to 4) in `block_mips`.
+fn block_mip_offset(mip: u32) -> u32 {
+    // 0, 64, 80, 84.
+    return (256u - (1024u >> (2u * mip))) / 3u;
+}
+
+/// Render mask, mips 0 to 4: per level, one word per page of the region (region-relative, row major):
 /// `MASK_RENDER` where the page is rendered this frame, `MASK_STATIC_RENDER` where its static casters
 /// are, `MASK_REQUESTED` where it is requested. Culling tests rectangles against its mips, static
 /// casters the second bit; dynamic casters mark the requested pages under them.
+///
+/// One workgroup per block of pages and level, a thread per page: the mips of a block need no dispatch
+/// of their own each, which would wait for the one before.
 @compute
-@workgroup_size(64, 1, 1)
-fn build_mask_base(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if i >= entry_count() { return; }
+@workgroup_size(16, 16, 1)
+fn build_mask_blocks(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(local_invocation_index) thread: u32,
+) {
+    if thread < BLOCK_MIP_CELLS { atomicStore(&block_mips[thread], 0u); }
+    workgroupBarrier();
     let n = vsm.pages_per_side;
-    let per_level = n * n;
-    let level_index = i / per_level;
-    let cell = i % per_level;
-    let page = vsm.levels[level_index].origin_page + vec2(i32(cell % n), i32(cell / n));
-    let entry = atomicLoad(&page_table[entry_index(level_index, page_slot(page, n), n)]);
-    render_mask[level_index * mask_level_size(n) + cell] =
-        select(0u, MASK_RENDER, (entry & ENTRY_RENDER) != 0u)
-        | select(0u, MASK_STATIC_RENDER, (entry & ENTRY_STATIC_RENDER) != 0u)
-        | select(0u, MASK_REQUESTED, (entry & ENTRY_REQUESTED) != 0u);
+    let level_index = group.z;
+    let base = level_index * mask_level_size(n);
+    let cell = group.xy * MASK_BLOCK + local.xy;
+    if all(cell < vec2(n)) {
+        let page = vsm.levels[level_index].origin_page + vec2<i32>(cell);
+        let entry = atomicLoad(&page_table[entry_index(level_index, page_slot(page, n), n)]);
+        let bits = select(0u, MASK_RENDER, (entry & ENTRY_RENDER) != 0u)
+            | select(0u, MASK_STATIC_RENDER, (entry & ENTRY_STATIC_RENDER) != 0u)
+            | select(0u, MASK_REQUESTED, (entry & ENTRY_REQUESTED) != 0u);
+        render_mask[base + cell.y * n + cell.x] = bits;
+        for (var mip = 1u; bits != 0u && mip <= 4u; mip += 1u) {
+            let at = local.xy >> vec2(mip);
+            atomicOr(&block_mips[block_mip_offset(mip) + at.y * (MASK_BLOCK >> mip) + at.x], bits);
+        }
+    }
+    workgroupBarrier();
+    if thread >= BLOCK_MIP_CELLS { return; }
+    var mip = 1u;
+    while mip < 4u && thread >= block_mip_offset(mip + 1u) { mip += 1u; }
+    let side = MASK_BLOCK >> mip;
+    let in_block = thread - block_mip_offset(mip);
+    let at = group.xy * side + vec2(in_block % side, in_block / side);
+    let size = n >> mip;
+    if all(at < vec2(size)) {
+        render_mask[base + mask_mip_offset(n, mip) + at.y * size + at.x] = atomicLoad(&block_mips[thread]);
+    }
 }
 
-/// Render mask, mip `mask_mip` (1 and up): the bits any of the four cells below has.
+/// Render mask, mip `mask_mip` (those above the blocks'): the bits any of the four cells below has.
 @if(BUILD_MASK_MIP)
 @compute
 @workgroup_size(64, 1, 1)
