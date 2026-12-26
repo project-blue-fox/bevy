@@ -1,6 +1,10 @@
 use super::{
-    instance_manager::InstanceManager, pipelines::MeshletPipelines,
-    raster_bins::meshlet_material_alpha_drawn, resource_manager::ResourceManager, MeshletMesh3d,
+    instance_manager::InstanceManager,
+    material_readiness::{MaterialPass, MeshletMaterialVerdicts},
+    pipelines::MeshletPipelines,
+    raster_bins::meshlet_material_alpha_drawn,
+    resource_manager::ResourceManager,
+    MeshletMesh3d,
 };
 use crate::*;
 use bevy_asset::UntypedAssetId;
@@ -41,7 +45,7 @@ pub struct MeshletMaterialAhead;
 /// The entities whose materials get meshlet pipelines beyond those of the instances in the scene:
 /// meshlet meshes that are hidden or still loading, and meshes marked [`MeshletMaterialAhead`].
 #[derive(Resource, Default)]
-pub struct MeshletMaterialEntities(Vec<MainEntity>);
+pub struct MeshletMaterialEntities(pub(super) Vec<MainEntity>);
 
 /// Entities that are or are about to be meshlet meshes.
 type OnTheWay = Or<(With<MeshletMesh3d>, With<MeshletMaterialAhead>)>;
@@ -56,7 +60,7 @@ pub fn extract_meshlet_material_entities(
 
 /// The materials that meshlet pipelines are built for. A standard mesh's material is none of them:
 /// its pipelines would be compiled for nobody.
-fn meshlet_materials(
+pub(super) fn meshlet_materials(
     in_scene: impl Iterator<Item = UntypedAssetId>,
     on_their_way: &MeshletMaterialEntities,
     material_instances: &RenderMaterialInstances,
@@ -102,7 +106,8 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     // decide the pipeline for all others.
     mut cache: Local<HashMap<ErasedMaterialPipelineKey, (CachedRenderPipelineId, Option<Face>)>>,
     mut distinct: Local<DistinctPipelines>,
-    pipeline_cache: Res<PipelineCache>,
+    mut pipeline_cache: ResMut<PipelineCache>,
+    mut verdicts: ResMut<MeshletMaterialVerdicts>,
     material_pipeline: Res<MaterialPipeline>,
     mesh_pipeline: Res<MeshPipeline>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -114,6 +119,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     sun_transmittance: Option<Res<SunTransmittance>>,
     mut views: Query<
         (
+            Entity,
             &mut MeshletViewMaterialsMainOpaquePass,
             &ExtractedCamera,
             &ExtractedView,
@@ -144,6 +150,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
 
     for (
+        view_entity,
         mut materials,
         camera,
         view,
@@ -158,6 +165,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         has_irradiance_volumes,
     ) in &mut views
     {
+        verdicts.judged = true;
         let mut view_key = MeshPipelineKey::from_msaa_samples(1)
             | MeshPipelineKey::from_target_format(view.target_format);
 
@@ -247,6 +255,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             &render_material_instances,
         ) {
             let Some(material) = render_materials.get(material_id) else {
+                verdicts.waiting.insert(material_id);
                 continue;
             };
 
@@ -259,6 +268,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             let type_id = material_id.type_id();
             let Some(material_bind_group_allocator) = material_bind_group_allocators.get(&type_id)
             else {
+                verdicts.waiting.insert(material_id);
                 continue;
             };
 
@@ -278,6 +288,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 let Ok(material_pipeline_descriptor) = material_pipeline_specializer
                     .specialize(erased_key.clone(), fake_vertex_buffer_layout)
                 else {
+                    verdicts.failed.insert(material_id);
                     continue;
                 };
                 let cull_mode = material_pipeline_descriptor.primitive.cull_mode;
@@ -340,17 +351,22 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             };
             instance_manager.set_material_cull_mode(material_id, cull_mode);
 
-            let material_id = instance_manager.get_material_id(material_id);
-            let Some(material_bind_group) =
-                material_bind_group_allocator.get(material.binding.group)
+            let id = instance_manager.get_material_id(material_id);
+            let Some(bind_group) = material_bind_group_allocator
+                .get(material.binding.group)
+                .and_then(|group| group.bind_group())
+            else {
+                verdicts.waiting.insert(material_id);
+                continue;
+            };
+            let slot = (view_entity, MaterialPass::Main, material_id);
+            let Some(pipeline_id) =
+                verdicts.pipeline(&mut pipeline_cache, slot, view_key, pipeline_id)
             else {
                 continue;
             };
-            let Some(bind_group) = material_bind_group.bind_group() else {
-                continue;
-            };
 
-            materials.push((material_id, pipeline_id, (*bind_group).clone()));
+            materials.push((id, pipeline_id, (*bind_group).clone()));
         }
     }
 }
@@ -375,7 +391,8 @@ pub fn prepare_material_meshlet_meshes_prepass(
     // decide the pipeline for all others.
     mut cache: Local<HashMap<ErasedMaterialPipelineKey, (CachedRenderPipelineId, Option<Face>)>>,
     mut distinct: Local<DistinctPipelines>,
-    pipeline_cache: Res<PipelineCache>,
+    mut pipeline_cache: ResMut<PipelineCache>,
+    mut verdicts: ResMut<MeshletMaterialVerdicts>,
     prepass_pipeline: Res<PrepassPipeline>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -385,6 +402,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
     mut views: Query<
         (
+            Entity,
             &mut MeshletViewMaterialsPrepass,
             &mut MeshletViewMaterialsDeferredGBufferPrepass,
             &ExtractedView,
@@ -396,6 +414,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
     let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
 
     for (
+        view_entity,
         mut materials,
         mut deferred_materials,
         view,
@@ -423,11 +442,13 @@ pub fn prepare_material_meshlet_meshes_prepass(
             &render_material_instances,
         ) {
             let Some(material) = render_materials.get(material_id) else {
+                verdicts.waiting.insert(material_id);
                 continue;
             };
             let type_id = material_id.type_id();
             let Some(material_bind_group_allocator) = material_bind_group_allocators.get(&type_id)
             else {
+                verdicts.waiting.insert(material_id);
                 continue;
             };
 
@@ -464,6 +485,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 let Ok(material_pipeline_descriptor) = material_pipeline_specializer
                     .specialize(erased_key.clone(), fake_vertex_buffer_layout)
                 else {
+                    verdicts.failed.insert(material_id);
                     continue;
                 };
                 let cull_mode = material_pipeline_descriptor.primitive.cull_mode;
@@ -544,17 +566,22 @@ pub fn prepare_material_meshlet_meshes_prepass(
             };
             instance_manager.set_material_cull_mode(material_id, cull_mode);
 
-            let material_id = instance_manager.get_material_id(material_id);
-            let Some(material_bind_group) =
-                material_bind_group_allocator.get(material.binding.group)
+            let id = instance_manager.get_material_id(material_id);
+            let Some(bind_group) = material_bind_group_allocator
+                .get(material.binding.group)
+                .and_then(|group| group.bind_group())
+            else {
+                verdicts.waiting.insert(material_id);
+                continue;
+            };
+            let slot = (view_entity, MaterialPass::Prepass, material_id);
+            let Some(pipeline_id) =
+                verdicts.pipeline(&mut pipeline_cache, slot, view_key, pipeline_id)
             else {
                 continue;
             };
-            let Some(bind_group) = material_bind_group.bind_group() else {
-                continue;
-            };
 
-            let item = (material_id, pipeline_id, (*bind_group).clone());
+            let item = (id, pipeline_id, (*bind_group).clone());
             if view_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
                 deferred_materials.push(item);
             } else {
