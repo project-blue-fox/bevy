@@ -660,67 +660,88 @@ impl AssetServer {
             return Ok(fetched_handle);
         }
 
-        // A label of a file whose load is already in flight (or done): that load fills it. Wait
-        // for it instead of loading the file a second time, which would replace every asset of the
-        // first load (an `AssetEvent::Modified` for each). If the label is still not loaded
-        // afterwards (the file has no such label, or it failed), load it as before, which reports
-        // the error.
-        if !force
-            && path.label().is_some()
-            && let Some(label_index) = asset_id
-        {
-            // This task may only start after the file's load has filled the label.
-            if self.load_state(label_index).is_loaded() {
-                return Ok(fetched_handle);
-            }
-            let base_in_flight = {
-                let infos = self.read_infos();
-                infos
-                    .get_path_and_type_id_handle(&path.without_label(), loader.asset_type_id())
-                    .filter(|base| {
-                        base.try_into()
-                            .ok()
-                            .and_then(|index| infos.get(index))
-                            .is_some_and(|info| matches!(info.load_state, LoadState::Loading))
-                    })
-            };
-            if let Some(base) = base_in_flight {
-                // Errors of the file's dependencies do not matter here, only whether the label came.
-                let _ = self.wait_for_asset_id(base.id()).await;
-                drop(base);
-                if self.load_state(label_index).is_loaded() {
-                    return Ok(fetched_handle);
-                }
-            }
-        }
-
-        // We don't actually need to use _base_handle, but we do need to keep the handle alive.
-        // Dropping it would cancel the load of the base asset, which would make the load of this
-        // subasset never complete.
-        let (base_asset_id, _base_handle, base_path) = if path.label().is_some() {
-            let mut infos = self.write_infos();
+        // A file is loaded once for all of its labels: the first request claims the load of the
+        // file and later ones wait for it. Check and claim happen under one lock, so requests that
+        // arrive together cannot both claim it.
+        let (base_asset_id, base_claim, base_path) = if path.label().is_some() {
             let base_path = path.without_label().into_owned();
-            let base_handle = infos
-                .get_or_create_path_handle_erased(
-                    base_path.clone(),
-                    loader.asset_type_id(),
-                    Some(loader.asset_type_name()),
-                    HandleLoadingMode::Force,
-                    None,
-                )
-                .0;
+            // Set once a load this request waited for has ended with a result.
+            let mut file_done = false;
+            // The file waited for: it holds its labels, which a request without a label handle of
+            // its own still has to find.
+            let mut _awaited_file = None;
+            let (base_handle, claimed) = loop {
+                // The lock is held in this block only, and never across the wait below.
+                let (base_handle, join, claim) = {
+                    let mut infos = self.write_infos();
+                    // This task may only start after the file's load has filled the label.
+                    if !force {
+                        let is_loaded = |index| {
+                            infos
+                                .get(index)
+                                .is_some_and(|info| info.load_state.is_loaded())
+                        };
+                        if let Some(label_index) = asset_id {
+                            if is_loaded(label_index) {
+                                return Ok(fetched_handle);
+                            }
+                        } else if let Some(handle) = infos
+                            .get_path_handles(&path)
+                            .find(|handle| handle.try_into().is_ok_and(is_loaded))
+                        {
+                            return Ok(Some(handle));
+                        }
+                    }
+                    let state = infos.path_load_state(&base_path, loader.asset_type_id());
+                    let join = !force && !file_done && state.is_some_and(LoadState::is_loading);
+                    // A file that is loaded keeps its state while it is read again for a label, and so
+                    // does one that this request has waited for in vain.
+                    let claim =
+                        force || !(join || file_done || state.is_some_and(LoadState::is_loaded));
+                    let base_handle = infos
+                        .get_or_create_path_handle_erased(
+                            base_path.clone(),
+                            loader.asset_type_id(),
+                            Some(loader.asset_type_name()),
+                            if claim {
+                                HandleLoadingMode::Force
+                            } else {
+                                HandleLoadingMode::NotLoading
+                            },
+                            None,
+                        )
+                        .0;
+                    (base_handle, join, claim)
+                };
+                if !join {
+                    break (base_handle, claim);
+                }
+                // With a result, the label is there now, or it is not and reading the file for itself
+                // reports why. Without one (see `FileClaim`), this request joins or claims anew.
+                file_done = self.wait_for_file((&base_handle).try_into().unwrap()).await;
+                _awaited_file = Some(base_handle);
+            };
             (
                 // `get_or_create_path_handle_erased` always returns Strong variant, so this is
                 // safe.
                 (&base_handle).try_into().unwrap(),
-                Some(base_handle),
+                // We need to keep the handle alive: dropping it would cancel the load of the base
+                // asset, which would make the load of this subasset never complete.
+                Some(FileClaim {
+                    server: self.clone(),
+                    file: base_handle,
+                    path: base_path.clone(),
+                    claimed,
+                }),
                 base_path,
             )
         } else {
             (asset_id.unwrap(), None, path.clone())
         };
+        // Whether this request has to say how the load of the file ended.
+        let owes_file_result = base_claim.as_ref().is_some_and(|claim| claim.claimed);
 
-        match self
+        let result = match self
             .load_with_settings_loader_and_reader(
                 &base_path,
                 meta.loader_settings().expect("meta is set to Load"),
@@ -732,7 +753,7 @@ impl AssetServer {
             .await
         {
             Ok(loaded_asset) => {
-                let final_handle = if let Some(label) = path.label_cow() {
+                let result = if let Some(label) = path.label_cow() {
                     match loaded_asset.label_to_asset_index.get(&label) {
                         Some(labeled_asset) => {
                             let labeled_asset = &loaded_asset.labeled_assets[*labeled_asset];
@@ -755,11 +776,12 @@ impl AssetServer {
                                 self.send_asset_event(InternalAssetEvent::Failed {
                                     index: asset_id,
                                     error: error.clone(),
-                                    path: path.into_owned(),
+                                    path: path.clone(),
                                 });
-                                return Err(error);
+                                Err(error)
+                            } else {
+                                Ok(Some(labeled_asset.handle.clone()))
                             }
-                            Some(labeled_asset.handle.clone())
                         }
                         None => {
                             let mut all_labels: Vec<String> = loaded_asset
@@ -769,7 +791,7 @@ impl AssetServer {
                                 .collect();
                             all_labels.sort_unstable();
                             let error = AssetLoadError::MissingLabel {
-                                base_path,
+                                base_path: base_path.clone(),
                                 label: label.to_string(),
                                 all_labels,
                             };
@@ -777,21 +799,32 @@ impl AssetServer {
                                 self.send_asset_event(InternalAssetEvent::Failed {
                                     index: asset_id,
                                     error: error.clone(),
-                                    path: path.into_owned(),
+                                    path: path.clone(),
                                 });
                             }
-                            return Err(error);
+                            Err(error)
                         }
                     }
                 } else {
-                    fetched_handle
+                    Ok(fetched_handle)
                 };
 
-                self.send_asset_event(InternalAssetEvent::Loaded {
-                    index: base_asset_id,
-                    loaded_asset,
-                });
-                Ok(final_handle)
+                // A file that lacks the asked label has loaded all the same, and others may wait
+                // for it.
+                if result.is_ok() || owes_file_result {
+                    // Held over the send, which keeps it in step with the handles kept.
+                    let mut infos = self.write_infos();
+                    if let Some(claim) = &base_claim {
+                        // The file must stay known until its result is applied, or a label
+                        // requested in between would load it again.
+                        infos.unapplied_files.push(claim.file.clone());
+                    }
+                    self.send_asset_event(InternalAssetEvent::Loaded {
+                        index: base_asset_id,
+                        loaded_asset,
+                    });
+                }
+                result
             }
             Err(err) => {
                 if let Some(asset_id) = asset_id {
@@ -801,9 +834,40 @@ impl AssetServer {
                         path: path.into_owned(),
                     });
                 }
+                if owes_file_result {
+                    self.send_asset_event(InternalAssetEvent::Failed {
+                        index: base_asset_id,
+                        error: err.clone(),
+                        path: base_path,
+                    });
+                }
                 Err(err)
             }
+        };
+        // Every path above has reported; only a cancelled task drops the claim unreported.
+        if let Some(mut claim) = base_claim {
+            claim.claimed = false;
         }
+        result
+    }
+
+    /// Resolves when the load of a file itself has ended, whatever its dependencies do. Returns
+    /// `true` if it ended with a result, `false` if it was abandoned (see `FileClaim`).
+    async fn wait_for_file(&self, index: ErasedAssetIndex) -> bool {
+        let alive = Arc::new(());
+        core::future::poll_fn(|cx| {
+            let mut infos = self.write_infos();
+            match infos.get_mut(index) {
+                Some(info) if info.load_state.is_loading() => {
+                    info.add_file_waiter(&alive, cx.waker());
+                    Poll::Pending
+                }
+                info => Poll::Ready(
+                    info.is_some_and(|info| !matches!(info.load_state, LoadState::NotLoaded)),
+                ),
+            }
+        })
+        .await
     }
 
     /// Kicks off a reload of the asset stored at the given path. This will only reload the asset if it currently loaded.
@@ -1920,6 +1984,50 @@ impl<'a> LoadBuilder<'a> {
     }
 }
 
+/// A label request's hold on the load of its file. The task of that request is cancelled when the
+/// last handle of its label is dropped, while others may still wait for the file.
+struct FileClaim {
+    server: AssetServer,
+    file: UntypedHandle,
+    path: AssetPath<'static>,
+    /// Set while this request is the one to say how the load of the file ended.
+    claimed: bool,
+}
+
+impl Drop for FileClaim {
+    // Takes the write lock, which no thread can hold here: dropping a `Task` only schedules the
+    // cancelled future, and the executor drops it when it runs, for the single-threaded one on a
+    // tick or a spawn, which the asset server only does with the lock released.
+    fn drop(&mut self) {
+        if !self.claimed {
+            return;
+        }
+        let mut infos = self.server.write_infos();
+        let Ok(index) = ErasedAssetIndex::try_from(&self.file) else {
+            return;
+        };
+        // A waiting label request claims the load anew, with its own settings. Without one, the
+        // file may still be held by a request of the whole file.
+        if infos.abandon_load(index) != Some(false) {
+            return;
+        }
+        let held_elsewhere = infos.get(index).is_some_and(|info| info.handle_count() > 1);
+        if held_elsewhere {
+            let (file, should_load) = infos.get_or_create_path_handle_erased(
+                self.path.clone(),
+                index.type_id,
+                None,
+                HandleLoadingMode::Request,
+                None,
+            );
+            if should_load {
+                self.server
+                    .spawn_load_task(file, self.path.clone(), infos, ());
+            }
+        }
+    }
+}
+
 /// A system that manages internal [`AssetServer`] events, such as finalizing asset loads.
 pub fn handle_internal_asset_events(world: &mut World) {
     world.resource_scope(|world, server: Mut<AssetServer>| {
@@ -1970,6 +2078,9 @@ pub fn handle_internal_asset_events(world: &mut World) {
                 }
             }
         }
+
+        // Every result sent before this system took the lock is applied now.
+        infos.unapplied_files.clear();
 
         if !untyped_failures.is_empty() {
             world.write_message_batch(untyped_failures);

@@ -47,6 +47,9 @@ pub(crate) struct AssetInfo {
     handle_drops_to_skip: usize,
     /// List of tasks waiting for this asset to complete loading
     pub(crate) waiting_tasks: Vec<Waker>,
+    /// Label requests waiting for the load of this file. The `Weak` is dead once the request's task
+    /// is gone.
+    file_waiters: Vec<(Weak<()>, Waker)>,
 }
 
 // Manual Debug impl since MetaTransform is not Debug.
@@ -86,6 +89,23 @@ impl core::fmt::Debug for AssetInfo {
 }
 
 impl AssetInfo {
+    /// Registers a label request that waits for this file. `alive` lives as long as its task does.
+    pub(crate) fn add_file_waiter(&mut self, alive: &Arc<()>, waker: &Waker) {
+        if !self.file_waiters.iter().any(|(_, w)| w.will_wake(waker)) {
+            self.file_waiters
+                .push((Arc::downgrade(alive), waker.clone()));
+        }
+    }
+
+    fn wake_file_waiters(&mut self) {
+        self.file_waiters.drain(..).for_each(|(_, w)| w.wake());
+    }
+
+    /// The number of strong handles of this asset.
+    pub(crate) fn handle_count(&self) -> usize {
+        self.weak_handle.strong_count()
+    }
+
     fn new(
         weak_handle: Weak<StrongHandle>,
         path: Option<AssetPath<'static>>,
@@ -107,6 +127,7 @@ impl AssetInfo {
             dependents_waiting_on_recursive_dep_load: HashSet::default(),
             handle_drops_to_skip: 0,
             waiting_tasks: Vec::new(),
+            file_waiters: Vec::new(),
         }
     }
 }
@@ -136,6 +157,8 @@ pub(crate) struct AssetInfos {
     pub(crate) dependency_failed_event_sender:
         TypeIdHashMap<fn(&mut World, AssetIndex, AssetPath<'static>, AssetLoadError)>,
     pub(crate) pending_tasks: HashMap<ErasedAssetIndex, Task<()>>,
+    /// Files read for a label whose result is sent but not applied yet.
+    pub(crate) unapplied_files: Vec<UntypedHandle>,
     /// The stats that have collected during usage of the asset server.
     pub(crate) stats: AssetServerStats,
 }
@@ -441,6 +464,45 @@ impl AssetInfos {
         )
     }
 
+    /// How many label requests wait for this file.
+    #[cfg(test)]
+    pub(crate) fn file_waiter_count(&self, path: &AssetPath<'_>, type_id: TypeId) -> usize {
+        self.path_to_index
+            .get(path)
+            .and_then(|types| types.get(&type_id))
+            .and_then(|index| self.infos.get(&ErasedAssetIndex::new(*index, type_id)))
+            .map_or(0, |info| info.file_waiters.len())
+    }
+
+    /// The load state of the asset of this type at this path, if there is one.
+    pub(crate) fn path_load_state(
+        &self,
+        path: &AssetPath<'_>,
+        type_id: TypeId,
+    ) -> Option<&LoadState> {
+        let index = *self.path_to_index.get(path)?.get(&type_id)?;
+        let info = self.infos.get(&ErasedAssetIndex::new(index, type_id))?;
+        Some(&info.load_state)
+    }
+
+    /// Gives up a load that will never report, so that a new request starts one. Wakes the label
+    /// requests that waited for it and returns whether there were any, or `None` if the asset is
+    /// not loading.
+    pub(crate) fn abandon_load(&mut self, index: ErasedAssetIndex) -> Option<bool> {
+        let info = self.infos.get_mut(&index)?;
+        if !info.load_state.is_loading() {
+            return None;
+        }
+        info.load_state = LoadState::NotLoaded;
+        info.dep_load_state = DependencyLoadState::NotLoaded;
+        info.rec_dep_load_state = RecursiveDependencyLoadState::NotLoaded;
+        info.file_waiters
+            .retain(|(alive, _)| alive.strong_count() > 0);
+        let waited_for = !info.file_waiters.is_empty();
+        info.wake_file_waiters();
+        Some(waited_for)
+    }
+
     /// Updates [`AssetInfo`] / load state for an asset that has finished loading (and relevant dependencies / dependents).
     pub(crate) fn process_asset_load(
         &mut self,
@@ -573,6 +635,8 @@ impl AssetInfos {
             info.loading_rec_dependencies = loading_rec_deps;
             info.failed_rec_dependencies = failed_rec_deps;
             info.load_state = LoadState::Loaded;
+            // Label requests wait for the file itself, not for its dependencies.
+            info.wake_file_waiters();
             info.dep_load_state = dep_load_state;
             info.rec_dep_load_state = rec_dep_load_state.clone();
             if watching_for_changes {
@@ -704,6 +768,7 @@ impl AssetInfos {
             for waker in info.waiting_tasks.drain(..) {
                 waker.wake();
             }
+            info.wake_file_waiters();
             (
                 core::mem::take(&mut info.dependents_waiting_on_load),
                 core::mem::take(&mut info.dependents_waiting_on_recursive_dep_load),
