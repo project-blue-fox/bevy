@@ -440,6 +440,20 @@ struct MaskedBin<'a> {
     material_bind_group: &'a BindGroup,
 }
 
+/// The range of a view that culls no instance by distance: a camera, or a directional light.
+const NO_RANGE: f32 = 0.0;
+
+/// How far the light of a shadow view reaches, in metres. Nothing farther from it can cast a shadow
+/// on what it lights: its projection has no far plane, so the instance cull needs the distance.
+fn shadow_range(light: &LightEntity, lights: &Query<&ExtractedPointLight>) -> f32 {
+    match light {
+        LightEntity::Point { light_entity, .. } | LightEntity::Spot { light_entity } => lights
+            .get(*light_entity)
+            .map_or(NO_RANGE, |light| light.range),
+        LightEntity::Directional { .. } => NO_RANGE,
+    }
+}
+
 /// Records one view's chain up to (not including) the resolve passes in five passes:
 ///
 /// 1. compute `meshlet_first_cull_and_sw_raster`: clear visibility buffer, first instance cull,
@@ -462,20 +476,6 @@ struct MaskedBin<'a> {
 /// nothing to a second pass, so it takes only passes 1 and 2 and then a compute
 /// `meshlet_fill_counts` pass: the next view's clusters must land after this view's in the shared
 /// raster cluster buffer.
-/// The range of a view that culls no instance by distance: a camera, or a directional light.
-const NO_RANGE: f32 = 0.0;
-
-/// How far the light of a shadow view reaches, in metres. Nothing farther from it can cast a shadow
-/// on what it lights: its projection has no far plane, so the instance cull needs the distance.
-fn shadow_range(light: &LightEntity, lights: &Query<&ExtractedPointLight>) -> f32 {
-    match light {
-        LightEntity::Point { light_entity, .. } | LightEntity::Spot { light_entity } => lights
-            .get(*light_entity)
-            .map_or(NO_RANGE, |light| light.range),
-        LightEntity::Directional { .. } => NO_RANGE,
-    }
-}
-
 fn cull_and_raster_view(
     ctx: &mut RenderContext,
     pipelines: &ViewChainPipelines,
