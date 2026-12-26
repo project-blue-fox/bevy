@@ -92,11 +92,11 @@ pub struct MeshletBuildOptions {
     pub preserve_card_area: bool,
     /// For closed meshes of thin parts (grass tufts, bushes). Collapsing edges keeps thin parts or
     /// takes their surface away, so their levels stay large far into the distance. With this option a
-    /// group whose simplification fails, takes surface away or has a larger error than what follows
-    /// becomes a level of another kind: the surface that faces one way in a cell of a grid becomes one
-    /// rhombus of its area, with cells as small as leave about half the triangles. Half the cell is the
-    /// error of that level, so the area of the mesh stays and a rhombus is a few LOD thresholds large
-    /// where it is drawn. Not used together with [`Self::preserve_card_area`].
+    /// group whose simplification fails or takes surface away becomes a level of another kind: the
+    /// surface that faces one way in a cell of a grid becomes one rhombus of its area, with cells as
+    /// small as leave about half the triangles. Half the cell is the error of that level, so the area
+    /// of the mesh stays and a rhombus is a few LOD thresholds large where it is drawn. Groups that
+    /// simplification keeps are not touched. Not used together with [`Self::preserve_card_area`].
     pub aggregate_thin_parts: bool,
 }
 
@@ -327,40 +327,33 @@ impl MeshletMesh {
                     simplified = Some((joined.indices, joined.error));
                     moved = joined.vertices;
                 }
+                // Thin parts get a level of rhombi where simplification fails or takes surface away
+                // (parts that lose a little on every level are gone after a few).
                 let thin = options.aggregate_thin_parts && !options.preserve_card_area;
-                let rhombi = thin
-                    .then(|| {
-                        let triangles = corners(&indices, &vertex_buffer, vertex_stride);
-                        // A simplification that takes surface away is no rival: thin parts that lose
-                        // a little on every level are gone after a few.
-                        let limit = simplified
-                            .as_ref()
-                            .filter(|(kept, _)| {
-                                let position = |index: &u32| {
-                                    let at = index
-                                        .checked_sub(NEW_VERTEX)
-                                        .map_or(*index, |new| moved[new as usize].position_of);
-                                    let at = at as usize * vertex_stride;
-                                    bytemuck::pod_read_unaligned::<Vec3>(
-                                        &vertex_buffer[at..at + 12],
-                                    )
-                                };
-                                let after: f32 = kept
-                                    .as_chunks::<3>()
-                                    .0
-                                    .iter()
-                                    .map(|[a, b, c]| {
-                                        let a = position(a);
-                                        (position(b) - a).cross(position(c) - a).length() * 0.5
-                                    })
-                                    .sum();
-                                after
-                                    >= triangle_area(&indices, &vertex_buffer, vertex_stride)
-                                        * THIN_AREA_KEPT
+                let lost = thin
+                    && simplified.as_ref().is_none_or(|(kept, _)| {
+                        let position = |index: &u32| {
+                            let at = index
+                                .checked_sub(NEW_VERTEX)
+                                .map_or(*index, |new| moved[new as usize].position_of);
+                            let at = at as usize * vertex_stride;
+                            bytemuck::pod_read_unaligned::<Vec3>(&vertex_buffer[at..at + 12])
+                        };
+                        let after: f32 = kept
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|[a, b, c]| {
+                                let a = position(a);
+                                (position(b) - a).cross(position(c) - a).length() * 0.5
                             })
-                            .map(|&(_, error)| error);
-                        aggregate::half(&triangles, limit)
-                    })
+                            .sum();
+                        after
+                            < triangle_area(&indices, &vertex_buffer, vertex_stride)
+                                * THIN_AREA_KEPT
+                    });
+                let rhombi = lost
+                    .then(|| aggregate::half(&corners(&indices, &vertex_buffer, vertex_stride)))
                     .flatten();
                 if let Some(rhombi) = rhombi {
                     group.parent_error = group.meshlets.iter().fold(rhombi.error, |error, &id| {
@@ -4462,6 +4455,28 @@ mod tests {
         // A level is only drawn where its error is small on screen.
         let errors = far.lod_errors();
         assert!(errors.iter().any(|&e| e > 0.05), "{errors:?}");
+    }
+
+    #[test]
+    fn a_surface_that_simplification_keeps_gets_no_rhombi() {
+        AsyncComputeTaskPool::get_or_init(Default::default);
+        let mesh = grid();
+        let build = |aggregate_thin_parts| {
+            let options = MeshletBuildOptions {
+                aggregate_thin_parts,
+                ..Default::default()
+            };
+            let flat = MeshletMesh::from_mesh_with_options(&mesh, 4, &[], options)
+                .unwrap()
+                .flat();
+            // The finest levels, which the builder reaches without getting stuck.
+            flat.lod_errors()
+                .into_iter()
+                .take(3)
+                .map(|error| flat.coarse_mesh(error).0.indices().unwrap().len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(build(false), build(true));
     }
 
     #[test]

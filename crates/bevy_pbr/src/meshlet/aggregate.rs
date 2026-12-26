@@ -83,20 +83,24 @@ pub(super) struct Rhombi {
 /// The share of the triangles a level keeps at most.
 const KEPT: f32 = 0.55;
 
-/// [`rhombi`] of the smallest cell that keeps at most [`KEPT`] of the triangles. `None` when the
-/// error of that is not below `limit` (the error of the simplification), or the cell outgrows the group.
-pub(super) fn half(triangles: &[[Vertex; 3]], limit: Option<f32>) -> Option<Rhombi> {
+/// [`rhombi`] of the smallest cell that keeps at most [`KEPT`] of the triangles, `None` when no cell
+/// of the size of the group or less does.
+pub(super) fn half(triangles: &[[Vertex; 3]]) -> Option<Rhombi> {
     let positions = || triangles.iter().flatten().map(|vertex| vertex.position);
     let size = positions().fold(Vec3::MIN, Vec3::max) - positions().fold(Vec3::MAX, Vec3::min);
     let area: f32 = triangles
         .iter()
-        .map(|[a, b, c]| (b.position - a.position).cross(c.position - a.position).length() * 0.5)
+        .map(|[a, b, c]| {
+            (b.position - a.position)
+                .cross(c.position - a.position)
+                .length()
+                * 0.5
+        })
         .sum();
     let wanted = (triangles.len() as f32 * KEPT / 2.0).max(1.0);
     // A surface of this area covers about `wanted` cells of this size.
     let mut cell = ops::sqrt(area / wanted);
-    let largest = (limit.unwrap_or(f32::MAX) / ERROR_PER_CELL).min(size.length() * 2.0);
-    while cell > 0.0 && cell < largest {
+    while cell > 0.0 && cell < size.length() * 2.0 {
         let (vertices, indices) = rhombi(triangles.iter().copied(), cell);
         if !indices.is_empty() && indices.len() as f32 <= triangles.len() as f32 * 3.0 * KEPT {
             return Some(Rhombi {
@@ -176,7 +180,9 @@ pub(super) fn rhombi(
             1.0
         };
         let longest_allowed = MAX_LENGTH * cell;
-        let stretch = stretch.min(longest_allowed * longest_allowed / (2.0 * sum.area)).max(1.0);
+        let stretch = stretch
+            .min(longest_allowed * longest_allowed / (2.0 * sum.area))
+            .max(1.0);
         let half_long = ops::sqrt(2.0 * sum.area * stretch) * 0.5;
         let half_wide = sum.area / (2.0 * half_long);
 
