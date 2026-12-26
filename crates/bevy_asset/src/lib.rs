@@ -1729,6 +1729,240 @@ mod tests {
         });
     }
 
+    /// A file with the labels `#0` to `#3`; counts how often it is loaded.
+    #[derive(TypePath)]
+    struct CountingLoader {
+        runs: Arc<core::sync::atomic::AtomicUsize>,
+        gate: Option<Receiver<()>>,
+    }
+
+    impl AssetLoader for CountingLoader {
+        type Asset = CoolText;
+        type Settings = ();
+        type Error = std::io::Error;
+
+        async fn load(
+            &self,
+            reader: &mut dyn Reader,
+            _settings: &Self::Settings,
+            load_context: &mut LoadContext<'_>,
+        ) -> Result<Self::Asset, Self::Error> {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).await?;
+            self.runs.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                gate.recv().await.unwrap();
+            }
+            if text == "broken" {
+                return Err(std::io::Error::other("broken file"));
+            }
+            let sub_texts = (0..4)
+                .map(|i| {
+                    let text = text.clone();
+                    load_context.add_labeled_asset(i.to_string(), SubText { text })
+                })
+                .collect();
+            Ok(CoolText {
+                text,
+                sub_texts,
+                ..Default::default()
+            })
+        }
+
+        fn extensions(&self) -> &[&str] {
+            &["counted"]
+        }
+    }
+
+    fn create_counting_app(
+        files: &[(&str, &str)],
+        gate: Option<Receiver<()>>,
+    ) -> (App, Arc<core::sync::atomic::AtomicUsize>) {
+        let (mut app, dir) = create_app();
+        for (path, text) in files {
+            dir.insert_asset_text(Path::new(path), text);
+        }
+        let runs = Arc::<core::sync::atomic::AtomicUsize>::default();
+        app.init_asset::<CoolText>()
+            .init_asset::<SubText>()
+            .register_asset_loader(CountingLoader {
+                runs: runs.clone(),
+                gate,
+            });
+        (app, runs)
+    }
+
+    fn runs_of(runs: &core::sync::atomic::AtomicUsize) -> usize {
+        runs.load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits, without updating the app, until the loader has run `count` times.
+    fn wait_for_runs(runs: &core::sync::atomic::AtomicUsize, count: usize) {
+        let started = std::time::Instant::now();
+        while runs_of(runs) < count {
+            assert!(started.elapsed() < Duration::from_secs(30), "no load");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Label requests that arrive together load their file once. The tasks of one file race each
+    /// other, so many files make a lost race certain.
+    #[test]
+    fn labels_requested_in_a_row_load_their_file_once() {
+        let paths: Vec<String> = (0..500).map(|i| format!("{i}.counted")).collect();
+        let files: Vec<(&str, &str)> = paths.iter().map(|path| (path.as_str(), "x")).collect();
+        let (mut app, runs) = create_counting_app(&files, None);
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let labels: Vec<Handle<SubText>> = paths
+            .iter()
+            .flat_map(|path| (0..4).map(move |i| format!("{path}#{i}")))
+            .map(|path| asset_server.load(path))
+            .collect();
+        run_app_until(&mut app, |_| {
+            labels
+                .iter()
+                .all(|label| asset_server.load_state(label.id()).is_loaded())
+                .then_some(())
+        });
+        assert_eq!(runs_of(&runs), paths.len());
+    }
+
+    /// A load that is done but not yet applied to the world still counts for new label requests.
+    #[test]
+    fn label_requested_before_the_load_is_applied_does_not_load_again() {
+        let (mut app, runs) = create_counting_app(&[("a.counted", "x")], None);
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let first: Handle<SubText> = asset_server.load("a.counted#0");
+        wait_for_runs(&runs, 1);
+        std::thread::sleep(Duration::from_millis(50));
+        let second: Handle<SubText> = asset_server.load("a.counted#1");
+        std::thread::sleep(Duration::from_millis(50));
+        run_app_until(&mut app, |_| {
+            (asset_server.load_state(first.id()).is_loaded()
+                && asset_server.load_state(second.id()).is_loaded())
+            .then_some(())
+        });
+        assert_eq!(runs_of(&runs), 1);
+    }
+
+    /// The label whose request loads the file may be missing from it: the others still arrive.
+    #[test]
+    fn missing_label_does_not_hold_back_the_other_labels() {
+        let (sender, receiver) = async_channel::unbounded();
+        let (mut app, runs) = create_counting_app(&[("a.counted", "x")], Some(receiver));
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let missing: Handle<SubText> = asset_server.load("a.counted#nope");
+        wait_for_runs(&runs, 1);
+        let present: Handle<SubText> = asset_server.load("a.counted#1");
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..4 {
+            sender.send_blocking(()).unwrap();
+        }
+        run_app_until(&mut app, |_| {
+            (asset_server.load_state(missing.id()).is_failed()
+                && asset_server.load_state(present.id()).is_loaded())
+            .then_some(())
+        });
+        assert_eq!(runs_of(&runs), 1);
+    }
+
+    /// Every label of a file that cannot be loaded fails, and so does the file.
+    #[test]
+    fn labels_of_a_broken_file_all_fail() {
+        let (sender, receiver) = async_channel::unbounded();
+        let (mut app, runs) = create_counting_app(&[("a.counted", "broken")], Some(receiver));
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let first: Handle<SubText> = asset_server.load("a.counted#0");
+        wait_for_runs(&runs, 1);
+        let second: Handle<SubText> = asset_server.load("a.counted#1");
+        std::thread::sleep(Duration::from_millis(50));
+        let file: Handle<CoolText> = asset_server.load("a.counted");
+        for _ in 0..4 {
+            sender.send_blocking(()).unwrap();
+        }
+        run_app_until(&mut app, |_| {
+            [
+                first.id().untyped(),
+                second.id().untyped(),
+                file.id().untyped(),
+            ]
+            .into_iter()
+            .all(|id| asset_server.load_state(id).is_failed())
+            .then_some(())
+        });
+    }
+
+    /// Dropping the label whose request loads the file leaves the load to the other labels.
+    #[test]
+    fn dropping_the_first_label_does_not_stall_the_others() {
+        let (sender, receiver) = async_channel::unbounded();
+        let (mut app, runs) = create_counting_app(&[("a.counted", "x")], Some(receiver));
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let first: Handle<SubText> = asset_server.load("a.counted#0");
+        wait_for_runs(&runs, 1);
+        let second: Handle<SubText> = asset_server.load("a.counted#1");
+        std::thread::sleep(Duration::from_millis(50));
+        drop(first);
+        for _ in 0..5 {
+            app.update();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..4 {
+            sender.send_blocking(()).unwrap();
+        }
+        run_app_until(&mut app, |_| {
+            asset_server
+                .load_state(second.id())
+                .is_loaded()
+                .then_some(())
+        });
+    }
+
+    /// The same for a request of the whole file.
+    #[test]
+    fn dropping_the_first_label_does_not_stall_the_file() {
+        let (sender, receiver) = async_channel::unbounded();
+        let (mut app, runs) = create_counting_app(&[("a.counted", "x")], Some(receiver));
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let first: Handle<SubText> = asset_server.load("a.counted#0");
+        wait_for_runs(&runs, 1);
+        let file: Handle<CoolText> = asset_server.load("a.counted");
+        drop(first);
+        for _ in 0..5 {
+            app.update();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..4 {
+            sender.send_blocking(()).unwrap();
+        }
+        run_app_until(&mut app, |_| {
+            asset_server.load_state(file.id()).is_loaded().then_some(())
+        });
+    }
+
+    /// An untyped request for a label joins the load of its file as well.
+    #[test]
+    fn untyped_label_request_does_not_load_the_file_again() {
+        let (sender, receiver) = async_channel::unbounded();
+        let (mut app, runs) = create_counting_app(&[("a.counted", "x")], Some(receiver));
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let typed: Handle<SubText> = asset_server.load("a.counted#0");
+        wait_for_runs(&runs, 1);
+        // Held, so that the file stays even if the untyped request only runs after it has loaded.
+        let _file: Handle<CoolText> = asset_server.load("a.counted");
+        let untyped = asset_server.load_builder().load_untyped("a.counted#1");
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..4 {
+            sender.send_blocking(()).unwrap();
+        }
+        run_app_until(&mut app, |_| {
+            (asset_server.load_state(typed.id()).is_loaded()
+                && asset_server.load_state(untyped.id()).is_loaded())
+            .then_some(())
+        });
+        assert_eq!(runs_of(&runs), 1);
+    }
+
     #[derive(Resource, Default)]
     struct StoredSubTextEvents(Vec<AssetEvent<SubText>>);
 
