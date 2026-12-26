@@ -821,11 +821,10 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
     let separate = virtual_shadows
         .iter()
         .all(|map| map.settings.static_separation);
-    let shadow_distance = if separate {
-        winds.now.shadow_distance
-    } else {
-        0.0
-    };
+    let mut wind = winds.now;
+    if !separate {
+        wind.shadow_distance = 0.0;
+    }
     let params = GpuParams {
         reserved: range.slots,
         limit: manager.plan.limit.min(range.slots),
@@ -835,10 +834,7 @@ pub(crate) fn prepare_meshlet_assembly_bind_groups(
         lod_error_pixels: lod_error.pixels,
         camera_count: cameras.len() as u32,
         shadow_poses: u32::from(shadow_poses),
-        wind: GpuWind {
-            shadow_distance,
-            ..winds.now
-        },
+        wind,
         previous_wind: winds.previous,
         cameras,
     };
