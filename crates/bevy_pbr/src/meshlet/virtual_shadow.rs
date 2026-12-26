@@ -65,6 +65,8 @@ pub(crate) struct MeshletVirtualShadowPipelines {
     software_raster: CachedComputePipelineId,
     hardware_raster: CachedRenderPipelineId,
     masked_bins: VirtualShadowBinPipelines,
+    /// Whether hardware-rasterized clusters are clipped to their pages (`VSM_CLIP_DISTANCES`).
+    pub(crate) clip_distances: bool,
 }
 
 pub(crate) fn init_meshlet_virtual_shadow_pipelines(
@@ -149,10 +151,10 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
     let raster_defs = || vec!["MESHLET_VISIBILITY_BUFFER_RASTER_PASS".into()];
     // The hardware raster clips each cluster to the pages it covers (vertex stage only).
     let mut vertex_defs = raster_defs();
-    if render_device
+    let clip_distances = render_device
         .features()
-        .contains(WgpuFeatures::CLIP_DISTANCES)
-    {
+        .contains(WgpuFeatures::CLIP_DISTANCES);
+    if clip_distances {
         vertex_defs.push("VSM_CLIP_DISTANCES".into());
     }
     commands.insert_resource(MeshletVirtualShadowPipelines {
@@ -203,6 +205,7 @@ pub(crate) fn init_meshlet_virtual_shadow_pipelines(
             mapped_at_creation: false,
         }),
         masked_bins,
+        clip_distances,
     });
 }
 
@@ -318,6 +321,9 @@ pub(crate) struct MeshletVirtualShadowBuffers {
     /// The pages each hardware-rasterized cluster covers (`virtual_shadow_cull.wesl`'s
     /// `raster_rects`), for [`RASTER_RECT_SHARE`] of the slots.
     raster_rects: Buffer,
+    /// The same for the masked clusters in the staging queue, which are as many at most; one slot while the
+    /// scene has no masked bins.
+    masked_rects: Buffer,
     slots: u32,
 }
 
@@ -326,10 +332,14 @@ pub(crate) struct MeshletVirtualShadowBuffers {
 /// correct but over their whole footprint.
 const RASTER_RECT_SHARE: u32 = 8;
 
+fn raster_rects_size(slots: u32) -> u64 {
+    u64::from((slots / RASTER_RECT_SHARE).max(1)) * 8
+}
+
 fn raster_rects_buffer(device: &RenderDevice, slots: u32) -> Buffer {
     device.create_buffer(&BufferDescriptor {
         label: Some("meshlet_virtual_shadow_raster_rects"),
-        size: u64::from((slots / RASTER_RECT_SHARE).max(1)) * 8,
+        size: raster_rects_size(slots),
         usage: BufferUsages::STORAGE,
         mapped_at_creation: false,
     })
@@ -402,6 +412,7 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                     mapped_at_creation: false,
                 }),
                 raster_rects: raster_rects_buffer(&device, slots),
+                masked_rects: raster_rects_buffer(&device, 1),
                 slots,
             });
         if own.slots != slots {
@@ -420,6 +431,11 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
         let state_buffer = own.state.clone();
         let raster_clusters = own.raster_clusters.clone();
         let raster_rects = own.raster_rects.clone();
+        let masked_slots = resource_manager.masked_staging_slots();
+        if own.masked_rects.size() != raster_rects_size(masked_slots) {
+            own.masked_rects = raster_rects_buffer(&device, masked_slots);
+        }
+        let masked_rects = own.masked_rects.clone();
         let indirect_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("meshlet_virtual_shadow_indirect"),
             size: STATE_SIZE,
@@ -497,6 +513,8 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 state: &state_buffer,
                 software_count: &sw_count,
                 raster_clusters: &raster_clusters,
+                raster_rects: &raster_rects,
+                masked_rects: &masked_rects,
                 pool_view: state.pool_view(),
                 view: view_binding.clone(),
             },

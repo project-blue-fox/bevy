@@ -8,7 +8,7 @@
 //! `reserve_masked_bins` hands out what is left between them, bin by bin, so no range ever overlaps
 //! another; clusters without a slot count as dropped, as the chain's opaque ones.
 //! `scatter_masked_bins` writes each queued cluster into its bin's range, still with its clipmap level in
-//! the top bits of `instance_id`.
+//! the top bits of `instance_id`, and the pages a hardware cluster has to cover into `raster_rects`.
 
 import package::meshlet::bindings::{InstancedOffset, MeshletRasterBins, MASKED_SOFTWARE_RASTER_BIT};
 import package::meshlet::virtual_shadow_pages::INSTANCE_MASK;
@@ -48,6 +48,13 @@ var<immediate> constants: Constants;
 @group(0) @binding(1) var<storage, read> instance_raster_bins: array<u32>;
 @group(0) @binding(2) var<storage, read> masked_staging: array<InstancedOffset>;
 @group(0) @binding(3) var<storage, read_write> raster_clusters: array<InstancedOffset>;
+/// The pages each queued hardware cluster has to cover, by its slot of `masked_staging`.
+@group(0) @binding(4) var<storage, read> masked_rects: array<vec2<u32>>;
+/// The same by the cluster's place from the right end of `raster_clusters`, behind the opaque ones'.
+@group(0) @binding(5) var<storage, read_write> raster_rects: array<vec2<u32>>;
+
+/// A packed rectangle around every page a level can have (`pack_rect` in `virtual_shadow_cull.wesl`).
+const ALL_PAGES = vec2(0u, 0xFFFFFFFFu);
 
 @group(1) @binding(0) var<storage, read_write> state: array<atomic<u32>, 27>;
 @group(1) @binding(1) var<storage, read> software_count: u32;
@@ -133,6 +140,13 @@ fn scatter_masked_bins(
         let slot = atomicAdd(&masked_bins.bins[bin].cursor, 1u);
         if slot < masked_bins.bins[bin].offset + masked_bins.bins[bin].total {
             raster_clusters[constants.rightmost_slot - slot] = cluster;
+            if slot < arrayLength(&raster_rects) {
+                var rect = ALL_PAGES;
+                if staging_slot < arrayLength(&masked_rects) {
+                    rect = masked_rects[staging_slot];
+                }
+                raster_rects[slot] = rect;
+            }
         }
     }
 }

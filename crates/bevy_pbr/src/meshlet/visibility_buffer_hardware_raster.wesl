@@ -4,7 +4,8 @@
 //! `meshlet_raster_clusters`, see `raster_bins.wesl`) and passes UV0 on; the bin's fragment shader
 //! is the material's mask shader (`Material::meshlet_mesh_mask_shader`), which tests the alpha
 //! before it writes the visibility buffer. With `MESHLET_VIRTUAL_SHADOW_RASTER` too, the bin's clusters
-//! are those of a virtual shadow map, each drawn in the clipmap level it carries.
+//! are those of a virtual shadow map, each drawn in the clipmap level it carries, and with
+//! `VSM_CLIP_DISTANCES` (vertex stage only) clipped to the pages it has to cover.
 
 import package::{
     meshlet::{
@@ -30,7 +31,12 @@ import package::{
 import package::meshlet::bindings::{meshlet_raster_bins, get_meshlet_vertex_uv};
 @if(MESHLET_VIRTUAL_SHADOW_RASTER)
 import package::meshlet::virtual_shadow_pages::{LEVEL_SHIFT, INSTANCE_MASK, vsm, caster_world_from_local, draw_level};
+@if(VSM_CLIP_DISTANCES)
+import package::meshlet::virtual_shadow_pages::page_clip_distances;
 import bevy_render::maths::affine3_to_square;
+
+@if(VSM_CLIP_DISTANCES)
+enable clip_distances;
 
 @if(MESHLET_MASKED_RASTER)
 struct MaskedRasterImmediates { rightmost_slot: u32, raster_bin: u32 }
@@ -39,8 +45,41 @@ var<immediate> masked_raster: MaskedRasterImmediates;
 @if(!MESHLET_MASKED_RASTER)
 var<immediate> meshlet_raster_cluster_rightmost_slot: u32;
 
+@if(!VSM_CLIP_DISTANCES)
 @vertex
 fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    return cluster_vertex(instance_index, vertex_index);
+}
+
+/// The masked bins' `VertexOutput` with clip distances, which a fragment input cannot carry.
+@if(VSM_CLIP_DISTANCES)
+struct ClippedVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(1) @interpolate(flat) face_flags: u32,
+    @location(2) uv: vec2<f32>,
+    @location(3) @interpolate(flat) material_slot: u32,
+    @location(4) @interpolate(flat) level: u32,
+    @location(5) depth: f32,
+    @builtin(clip_distances) clip_distances: array<f32, 4>,
+}
+
+@if(VSM_CLIP_DISTANCES)
+@vertex
+fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index: u32) -> ClippedVertexOutput {
+    let v = cluster_vertex(instance_index, vertex_index);
+    let cluster_in_draw = meshlet_raster_bins.bins[masked_raster.raster_bin].offset + instance_index;
+    var out: ClippedVertexOutput;
+    out.position = v.position;
+    out.face_flags = v.face_flags;
+    out.uv = v.uv;
+    out.material_slot = v.material_slot;
+    out.level = v.level;
+    out.depth = v.depth;
+    out.clip_distances = page_clip_distances(cluster_in_draw, v.position.xy);
+    return out;
+}
+
+fn cluster_vertex(instance_index: u32, vertex_index: u32) -> VertexOutput {
     @if(MESHLET_MASKED_RASTER)
     let rightmost_slot = masked_raster.rightmost_slot;
     @if(MESHLET_MASKED_RASTER)

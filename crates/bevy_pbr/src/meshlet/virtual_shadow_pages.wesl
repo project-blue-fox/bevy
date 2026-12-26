@@ -37,17 +37,21 @@ fn casts_at_rest(mesh_flags: u32, map_flags: u32) -> bool {
     return (mesh_flags & MESH_FLAGS_MESHLET_SWAYS_BIT) != 0u && !is_dynamic_caster(mesh_flags, map_flags);
 }
 
+// `raster_rects`: the pages each hardware-rasterized cluster covers (`pack_rect` in `virtual_shadow_cull.wesl`),
+// by its place from the right end of the cluster list.
 // `raster_stats`: the virtual shadow map's raster counters. With `FLAG_COUNT_FRAGMENTS`, words 10 and 11
 // count the hardware rasters' fragments that wrote a page and those whose page was not to be rendered.
 @if(!MESHLET_MASKED_RASTER) {
 @group(1) @binding(0) var<uniform> vsm: VirtualShadowUniform;
 @group(1) @binding(1) var<storage, read> page_table: array<u32>;
+@group(1) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
 @group(1) @binding(3) var<storage, read_write> raster_stats: array<atomic<u32>, 12>;
 @group(1) @binding(4) var<storage, read> rest_transforms: RestTransforms;
 }
 @if(MESHLET_MASKED_RASTER) {
 @group(2) @binding(0) var<uniform> vsm: VirtualShadowUniform;
 @group(2) @binding(1) var<storage, read> page_table: array<u32>;
+@group(2) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
 @group(2) @binding(3) var<storage, read_write> raster_stats: array<atomic<u32>, 12>;
 @group(2) @binding(4) var<storage, read> rest_transforms: RestTransforms;
 }
@@ -64,6 +68,21 @@ fn caster_world_from_local(instance_id: u32) -> mat4x4<f32> {
 fn draw_level(level: u32, instance_id: u32) -> u32 {
     let dynamic = is_dynamic_caster(meshlet_instance_uniforms[instance_id].flags, vsm.flags);
     return level | select(0u, DYNAMIC_DRAW, dynamic);
+}
+
+/// Distances of the level's clip position `clip` inside the pages the hardware-rasterized cluster
+/// `hw_index` (its place from the right end of the cluster list) has to cover, in texels (negative
+/// outside); unclipped past `raster_rects`.
+fn page_clip_distances(hw_index: u32, clip: vec2<f32>) -> array<f32, 4> {
+    if hw_index >= arrayLength(&raster_rects) {
+        return array(1.0, 1.0, 1.0, 1.0);
+    }
+    let packed = raster_rects[hw_index];
+    let lo = vec2<f32>(vec2(packed.x & 0xffffu, packed.x >> 16u) * PAGE_SIZE);
+    let hi = vec2<f32>((vec2(packed.y & 0xffffu, packed.y >> 16u) + 1u) * PAGE_SIZE);
+    // The level's texel, row 0 at the top, as the fragment addresses it.
+    let texel = vec2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5) * f32(vsm.virtual_size);
+    return array(texel.x - lo.x, hi.x - texel.x, texel.y - lo.y, hi.y - texel.y);
 }
 
 /// The physical texel (combined layer) of virtual texel `texel` in `xy`, and whether the draw goes into

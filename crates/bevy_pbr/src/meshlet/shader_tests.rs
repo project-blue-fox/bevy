@@ -90,3 +90,55 @@ fn the_pixel_box_holds_every_covered_pixel() {
         assert!(source.contains("min(floor(max(vertex_0.xy, max(vertex_1.xy, vertex_2.xy)) - 0.5)"));
     }
 }
+
+/// `page_clip_distances` (`virtual_shadow_pages.wesl`) of a texel for a rectangle packed by `pack_rect`.
+fn page_clip_distances(packed: [u32; 2], texel: [f32; 2]) -> [f32; 4] {
+    const PAGE_SIZE: u32 = 128;
+    let low = [packed[0] & 0xffff, packed[0] >> 16].map(|page| (page * PAGE_SIZE) as f32);
+    let high = [packed[1] & 0xffff, packed[1] >> 16].map(|page| ((page + 1) * PAGE_SIZE) as f32);
+    [
+        texel[0] - low[0],
+        high[0] - texel[0],
+        texel[1] - low[1],
+        high[1] - texel[1],
+    ]
+}
+
+/// A large masked caster covers millions of shadow texels while few of its pages render: its draws are clipped
+/// to those pages as the opaque ones are, and one without a rectangle is drawn whole.
+#[test]
+fn masked_shadow_draws_are_clipped_to_their_pages() {
+    let kept = |packed, texel| {
+        page_clip_distances(packed, texel)
+            .iter()
+            .all(|distance| *distance >= 0.0)
+    };
+    let packed = [3 | (5 << 16), 4 | (5 << 16)];
+    assert!(kept(packed, [3.0 * 128.0, 5.0 * 128.0]) && kept(packed, [639.0, 767.0]));
+    for outside in [
+        [383.0, 700.0],
+        [641.0, 700.0],
+        [500.0, 639.0],
+        [500.0, 769.0],
+    ] {
+        assert!(!kept(packed, outside), "{outside:?}");
+    }
+    let bins = include_str!("virtual_shadow_bins.wesl");
+    assert!(bins.contains("const ALL_PAGES = vec2(0u, 0xFFFFFFFFu);"));
+    let all_pages = [0, u32::MAX];
+    assert!(kept(all_pages, [0.0, 0.0]) && kept(all_pages, [32768.0, 32768.0]));
+
+    // The rectangle goes from the cluster's slot in the queue to the place its draw reads.
+    let cull = include_str!("virtual_shadow_cull.wesl");
+    assert!(
+        function(cull, "queue_masked_cluster").contains("masked_rects[slot] = pack_rect(rect);")
+    );
+    let scatter = function(bins, "scatter_masked_bins");
+    assert!(scatter.contains("rect = masked_rects[staging_slot];"));
+    assert!(scatter.contains("raster_clusters[constants.rightmost_slot - slot] = cluster;"));
+    assert!(scatter.contains("raster_rects[slot] = rect;"));
+    let raster = include_str!("visibility_buffer_hardware_raster.wesl");
+    let cluster = "meshlet_raster_bins.bins[masked_raster.raster_bin].offset + instance_index";
+    assert_eq!(raster.matches(cluster).count(), 2);
+    assert!(raster.contains("page_clip_distances(cluster_in_draw, v.position.xy)"));
+}
