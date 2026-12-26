@@ -22,7 +22,7 @@ const ENTRY_REQUESTED: u32 = 0x10000000u;
 /// layer into the combined one and only the dynamic casters draw.
 const ENTRY_STATIC_RENDER: u32 = 0x08000000u;
 /// A dynamic caster overlapped the page last frame, or one that moved overlaps it now (static separation):
-/// the page is rendered again while it is requested.
+/// its combined layer holds more than its static casters. With `ENTRY_REDRAW` it is rendered again.
 const ENTRY_DYNAMIC: u32 = 0x04000000u;
 /// A dynamic caster overlaps the page this frame (set by the standard-mesh preprocessing, after the
 /// page management); `update_entries` turns it into `ENTRY_DYNAMIC` next frame.
@@ -34,6 +34,11 @@ const ENTRY_STATIC_VALID: u32 = 0x01000000u;
 /// The page's static casters were drawn while a wanted meshlet page was missing: from coarser geometry
 /// than asked for. Set by the meshlet cull, gone once the page is drawn in full again or freed.
 const ENTRY_COARSE: u32 = 0x00010000u;
+/// The dynamic casters over the page are drawn again this frame, while it is requested. Not set for a page
+/// under casters that have swayed by less than `animated_caster_texels` since it was drawn (`redraw_interval`).
+const ENTRY_REDRAW: u32 = 0x00040000u;
+/// A dynamic caster over the page asks for `ENTRY_REDRAW` in the next frame.
+const ENTRY_REDRAW_NEXT: u32 = 0x00080000u;
 /// A coarse page whose batch has come (`FLAG_REDRAW_COARSE`): it is drawn again when requested, at
 /// most `COARSE_REDRAWS_PER_FRAME` of these a frame.
 const ENTRY_STALE: u32 = 0x00020000u;
@@ -108,6 +113,9 @@ struct VirtualShadowUniform {
     direction_to_light: vec3<f32>,
     shadow_normal_bias: f32,
     shadow_depth_bias: f32,
+    /// How far, in texels, a swaying caster may move before the pages under it render again
+    /// (`redraw_interval`).
+    animated_caster_texels: f32,
     levels: array<VirtualShadowLevel, MAX_LEVELS>,
 }
 
@@ -166,11 +174,41 @@ fn pool_page_origin(physical_page: u32, pool_columns: u32) -> vec2<u32> {
 }
 
 /// Page-table entry update of `update_entries`: forgets the per-frame flags and rolls the dynamic
-/// marks (last frame's become this frame's `ENTRY_DYNAMIC`).
+/// marks (last frame's become this frame's `ENTRY_DYNAMIC` and `ENTRY_REDRAW`).
 fn roll_entry_flags(entry: u32) -> u32 {
     let cleared = entry
-        & ~(ENTRY_RENDER | ENTRY_REQUESTED | ENTRY_STATIC_RENDER | ENTRY_DYNAMIC | ENTRY_DYNAMIC_NEXT);
-    return cleared | select(0u, ENTRY_DYNAMIC, (entry & ENTRY_DYNAMIC_NEXT) != 0u);
+        & ~(ENTRY_RENDER | ENTRY_REQUESTED | ENTRY_STATIC_RENDER | ENTRY_DYNAMIC | ENTRY_DYNAMIC_NEXT
+            | ENTRY_REDRAW | ENTRY_REDRAW_NEXT);
+    if (entry & ENTRY_DYNAMIC_NEXT) != 0u {
+        return cleared | ENTRY_DYNAMIC | select(0u, ENTRY_REDRAW, (entry & ENTRY_REDRAW_NEXT) != 0u);
+    }
+    // Every dynamic caster has left a page that was not rendered since: it still shows them, and renders
+    // once more without them. (A dirty page renders in full anyway.)
+    if (entry & (ENTRY_DYNAMIC | ENTRY_RENDER | ENTRY_DIRTY)) == ENTRY_DYNAMIC {
+        return cleared | ENTRY_DYNAMIC | ENTRY_REDRAW;
+    }
+    return cleared;
+}
+
+/// The most frames a page under swaying casters waits before it renders again, a power of two.
+const MAX_REDRAW_INTERVAL: u32 = 4u;
+
+/// Every how many frames (a power of two) a page with texels `texel_size` wide renders again under a caster
+/// that moves by `travel` in a frame, so that it moves by less than `tolerance` texels in between.
+fn redraw_interval(travel: f32, texel_size: f32, tolerance: f32) -> u32 {
+    var interval = 1u;
+    while interval < MAX_REDRAW_INTERVAL && travel * f32(interval * 2u) < tolerance * texel_size {
+        interval *= 2u;
+    }
+    return interval;
+}
+
+/// Whether the world page `page` of a level has its turn in frame `frame`, one of `interval` (a power of two).
+/// The pages of a block of 4 x 4 have it together, as a caster mostly covers several; the blocks around it
+/// and the other levels in other frames, so that every frame renders about as many pages.
+fn redraw_turn(page: vec2<i32>, level_index: u32, frame: u32, interval: u32) -> bool {
+    let block = bitcast<vec2<u32>>(page >> vec2(2u));
+    return ((block.x + 2u * block.y + level_index + frame) & (interval - 1u)) == 0u;
 }
 
 /// The stored depth of light-space z at a level: 0.5 at the anchor, larger nearer the light.

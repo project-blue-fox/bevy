@@ -12,10 +12,10 @@ import package::meshlet::bindings::{
     MASKED_SOFTWARE_RASTER_BIT, CLOSED_LEAF, request_priority,
 };
 import package::meshlet::virtual_shadow_pages::{RestTransforms, casts_at_rest, is_dynamic_caster};
-import package::render::mesh_types::Mesh;
+import package::render::mesh_types::{Mesh, MESH_FLAGS_MESHLET_SWAYS_BIT};
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_STATIC_RENDER, ENTRY_COARSE, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
-    VirtualShadowUniform, entry_index, mask_level_size, mask_mip_offset, page_slot,
+    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_REDRAW_NEXT, ENTRY_STATIC_RENDER, ENTRY_COARSE, MASK_RENDER, MASK_REQUESTED, MASK_STATIC_RENDER,
+    VirtualShadowUniform, entry_index, mask_level_size, mask_mip_offset, page_slot, redraw_interval, redraw_turn,
 };
 import bevy_render::maths::affine3_to_square;
 
@@ -74,7 +74,7 @@ struct Constants {
 var<immediate> constants: Constants;
 
 @group(0) @binding(0) var<uniform> vsm: VirtualShadowUniform;
-/// Dynamic casters mark their pages (`ENTRY_DYNAMIC_NEXT`).
+/// Dynamic casters mark their pages (`ENTRY_DYNAMIC_NEXT`, `ENTRY_REDRAW_NEXT`).
 @group(0) @binding(1) var<storage, read_write> page_table: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read> render_mask: array<u32>;
 @group(0) @binding(3) var<storage, read> instance_uniforms: array<Mesh>;
@@ -428,17 +428,32 @@ fn world_from_local(instance_id: u32) -> mat4x4<f32> {
     return affine3_to_square(instance_uniforms[instance_id].world_from_local);
 }
 
+/// The farthest a point of the box has moved since the last frame, or more.
+fn box_travel(aabb: MeshletAabb, instance_id: u32) -> f32 {
+    let now = affine3_to_square(instance_uniforms[instance_id].world_from_local);
+    let before = affine3_to_square(instance_uniforms[instance_id].previous_world_from_local);
+    let moved = now - before;
+    return length((moved * vec4(aabb.center, 1.0)).xyz)
+        + length(moved[0].xyz) * aabb.half_extent.x
+        + length(moved[1].xyz) * aabb.half_extent.y
+        + length(moved[2].xyz) * aabb.half_extent.z;
+}
+
 /// Marks the mapped pages of `level_index` in the region-relative rectangle `pages` as overlapped by a
-/// dynamic caster this frame, as `vsm_mark_dynamic` in `mesh_preprocess.wesl`: they render again next
-/// frame. Nothing for an empty rectangle.
-fn mark_dynamic(level_index: u32, pages: vec4<u32>) {
+/// dynamic caster this frame, as `vsm_mark_dynamic` in `mesh_preprocess.wesl`: next frame those whose turn
+/// it is in `interval` (`redraw_turn`) render again. Nothing for an empty rectangle.
+fn mark_dynamic(level_index: u32, pages: vec4<u32>, interval: u32) {
     let n = vsm.pages_per_side;
     let origin = vsm.levels[level_index].origin_page;
     for (var y = pages.y; y <= pages.w; y += 1u) {
         for (var x = pages.x; x <= pages.z; x += 1u) {
-            let e = entry_index(level_index, page_slot(origin + vec2<i32>(vec2(x, y)), n), n);
-            if (atomicLoad(&page_table[e]) & (ENTRY_MAPPED | ENTRY_DYNAMIC_NEXT)) == ENTRY_MAPPED {
-                atomicOr(&page_table[e], ENTRY_DYNAMIC_NEXT);
+            let page = origin + vec2<i32>(vec2(x, y));
+            let turn = redraw_turn(page, level_index, vsm.frame, interval);
+            let marks = ENTRY_DYNAMIC_NEXT | select(0u, ENTRY_REDRAW_NEXT, turn);
+            let e = entry_index(level_index, page_slot(page, n), n);
+            let entry = atomicLoad(&page_table[e]);
+            if (entry & ENTRY_MAPPED) != 0u && (entry & marks) != marks {
+                atomicOr(&page_table[e], marks);
             }
         }
     }
@@ -502,11 +517,20 @@ fn cull_instances(
     let class_bits = page_class(instance_id);
     let dynamic = class_bits == MASK_RENDER;
     let bounds = light_bounds(aabb, transform);
+    // What sways moves little from frame to frame: its pages wait until that shows. Any other dynamic
+    // caster has its pages drawn every frame.
+    let sways = dynamic && (instance_uniforms[instance_id].flags & MESH_FLAGS_MESHLET_SWAYS_BIT) != 0u;
+    var travel = 0.0;
+    if sways { travel = box_travel(aabb, instance_id); }
     for (var level = 0u; level < vsm.level_count; level += 1u) {
         if dynamic {
+            var interval = 1u;
+            if sways {
+                interval = redraw_interval(travel, vsm.levels[level].texel_size, vsm.animated_caster_texels);
+            }
             let pages = render_rects(level, bounds, MASK_REQUESTED);
-            mark_dynamic(level, pages.a);
-            mark_dynamic(level, pages.b);
+            mark_dynamic(level, pages.a, interval);
+            mark_dynamic(level, pages.b, interval);
         }
         if box_needs_render(aabb, transform, level, class_bits) {
             atomicAdd(&state.instance_entries, 1u);
@@ -556,7 +580,7 @@ fn cull_bvh(
         // A group whose page is not resident: the coarser clusters made from it are drawn instead.
         if (child_offset & CLOSED_LEAF) != 0u {
             // Static casters are cached, so their pages are drawn again once the group is there;
-            // dynamic ones are drawn every frame anyway. The coarser surface lies within the parent
+            // dynamic ones are drawn again within a few frames anyway. The coarser surface lies within the parent
             // error of the group's box.
             if page_class(instance_id) == MASK_STATIC_RENDER {
                 let around = MeshletAabb(aabb.center, aabb.half_extent + vec3(parent_error));

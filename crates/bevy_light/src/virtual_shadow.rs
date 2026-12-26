@@ -91,6 +91,11 @@ pub struct VirtualShadowMap {
     /// view with a 60 degree field of view is about 3 cm wide at 40 m), and it keeps the pages
     /// re-rendered every frame to the finer clipmap levels.
     pub animated_caster_distance: f32,
+    /// With [`Self::static_separation`]: how far, in shadow texels, a caster that the renderer itself moves
+    /// in the wind (the parts of meshlet assemblies) may sway before the pages under it are drawn again. The
+    /// finer the level and the stronger the wind, the more often that is; a page waits for at most 4 frames,
+    /// and the pages take turns. `0` draws them every frame.
+    pub animated_caster_texels: f32,
     /// The coarsest levels whose pages near the camera are always allocated, for receivers that write
     /// no depth (transparent surfaces, volumetric fog). `0` allocates only what the depth buffer asks
     /// for; such receivers then read the nearest coarser mapped page, or no shadow.
@@ -144,6 +149,7 @@ impl Default for VirtualShadowMap {
             resolution_lod_bias: 0.0,
             static_separation: true,
             animated_caster_distance: 40.0,
+            animated_caster_texels: 0.5,
             coarse_levels: 1,
             caster_depth_margin: 1000.0,
             filter: VirtualShadowFilter::default(),
@@ -218,6 +224,11 @@ impl VirtualShadowMap {
                 0.0
             } else {
                 self.animated_caster_distance.max(0.0)
+            },
+            animated_caster_texels: if self.animated_caster_texels.is_finite() {
+                self.animated_caster_texels.max(0.0)
+            } else {
+                0.0
             },
             caster_depth_margin: self.caster_depth_margin.max(0.0),
             source_angle: if self.source_angle.is_finite() {

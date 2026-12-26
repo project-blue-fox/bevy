@@ -32,7 +32,7 @@ import bevy_render::maths;
 import bevy_render::view::View;
 @if(VIRTUAL_SHADOW_MAP)
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, FLAG_STATIC_SEPARATION, MASK_RENDER,
+    PAGE_SIZE, ENTRY_MAPPED, ENTRY_DYNAMIC_NEXT, ENTRY_REDRAW_NEXT, FLAG_STATIC_SEPARATION, MASK_RENDER,
     MASK_STATIC_RENDER, MASK_REQUESTED, VirtualShadowUniform, mask_level_size, mask_mip_offset, page_slot,
     entry_index,
 };
@@ -147,7 +147,7 @@ var<immediate> virtual_shadow_immediates: VirtualShadowImmediates;
 @group(1) @binding(2) var<storage, read_write> vsm_stats: array<atomic<u32>, 8>;
 /// The clipmap level and page rectangle of every output slot (`virtual_shadows/raster.wesl`).
 @group(1) @binding(3) var<storage, read_write> vsm_instance_levels: array<vec2<u32>>;
-/// The page table: dynamic casters mark their pages (`ENTRY_DYNAMIC_NEXT`).
+/// The page table: dynamic casters mark their pages (`ENTRY_DYNAMIC_NEXT`, `ENTRY_REDRAW_NEXT`).
 @group(1) @binding(4) var<storage, read_write> vsm_page_table: array<atomic<u32>>;
 }
 
@@ -211,7 +211,7 @@ fn vsm_footprint_pages(level_index: u32, footprint: vec4<f32>) -> vec4<u32> {
 }
 
 /// Marks the mapped pages of level `level_index` in the region-relative rectangle `pages` as
-/// overlapped by a dynamic caster this frame (`ENTRY_DYNAMIC_NEXT`): with static separation they render
+/// overlapped by a dynamic caster this frame (`ENTRY_DYNAMIC_NEXT` and `ENTRY_REDRAW_NEXT`): with static separation they render
 /// again next frame, whether or not anything renders now. `pages` is the bounding rectangle of the
 /// requested pages under the caster (`vsm_footprint_render_rect` with `MASK_REQUESTED`): a large
 /// caster over a fine level would otherwise loop over its whole region. A page that is requested only
@@ -220,13 +220,14 @@ fn vsm_footprint_pages(level_index: u32, footprint: vec4<f32>) -> vec4<u32> {
 fn vsm_mark_dynamic(level_index: u32, pages: vec4<u32>) {
     let n = vsm.pages_per_side;
     let origin = vsm.levels[level_index].origin_page;
+    let marks = ENTRY_DYNAMIC_NEXT | ENTRY_REDRAW_NEXT;
     for (var y = pages.y; y <= pages.w; y += 1u) {
         for (var x = pages.x; x <= pages.z; x += 1u) {
             let page = origin + vec2<i32>(vec2(x, y));
             let e = entry_index(level_index, page_slot(page, n), n);
             let entry = atomicLoad(&vsm_page_table[e]);
-            if (entry & (ENTRY_MAPPED | ENTRY_DYNAMIC_NEXT)) == ENTRY_MAPPED {
-                atomicOr(&vsm_page_table[e], ENTRY_DYNAMIC_NEXT);
+            if (entry & ENTRY_MAPPED) != 0u && (entry & marks) != marks {
+                atomicOr(&vsm_page_table[e], marks);
             }
         }
     }

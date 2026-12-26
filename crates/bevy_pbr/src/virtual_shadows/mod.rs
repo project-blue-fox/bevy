@@ -376,6 +376,7 @@ pub struct VirtualShadowUniform {
     direction_to_light: Vec3,
     shadow_normal_bias: f32,
     shadow_depth_bias: f32,
+    animated_caster_texels: f32,
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
@@ -1180,6 +1181,7 @@ fn prepare_virtual_shadow_maps(
             direction_to_light: view.direction_to_light,
             shadow_normal_bias: view.shadow_normal_bias,
             shadow_depth_bias: view.shadow_depth_bias,
+            animated_caster_texels: settings.animated_caster_texels,
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);
@@ -1580,16 +1582,24 @@ mod tests {
     const STATIC_VALID: u32 = 0x0100_0000;
     const COARSE: u32 = 0x0001_0000;
     const STALE: u32 = 0x0002_0000;
+    const REDRAW: u32 = 0x0004_0000;
+    const REDRAW_NEXT: u32 = 0x0008_0000;
+    /// Under a dynamic caster that moves from frame to frame: this frame, and marked for the next.
+    const MOVING: u32 = DYNAMIC | REDRAW;
+    const MOVING_NEXT: u32 = DYNAMIC_NEXT | REDRAW_NEXT;
 
     /// `types.wesl`'s `roll_entry_flags`.
     fn roll(entry: u32) -> u32 {
-        let cleared = entry & !(RENDER | REQUESTED | STATIC_RENDER | DYNAMIC | DYNAMIC_NEXT);
+        let cleared = entry
+            & !(RENDER | REQUESTED | STATIC_RENDER | DYNAMIC | DYNAMIC_NEXT | REDRAW | REDRAW_NEXT);
+        if entry & DYNAMIC_NEXT != 0 {
+            let redraw = entry & REDRAW_NEXT != 0;
+            return cleared | DYNAMIC | if redraw { REDRAW } else { 0 };
+        }
+        if entry & (DYNAMIC | RENDER | DIRTY) == DYNAMIC {
+            return cleared | DYNAMIC | REDRAW;
+        }
         cleared
-            | if entry & DYNAMIC_NEXT != 0 {
-                DYNAMIC
-            } else {
-                0
-            }
     }
 
     /// `management.wesl`'s `update_entries` in a frame that redraws the coarse pages.
@@ -1614,7 +1624,8 @@ mod tests {
             return entry;
         }
         let dynamic = entry & DYNAMIC != 0 && separation;
-        let mut full = entry & DIRTY != 0 || (dynamic && entry & STATIC_VALID == 0);
+        let redraw = dynamic && entry & REDRAW != 0;
+        let mut full = entry & DIRTY != 0 || (redraw && entry & STATIC_VALID == 0);
         if !full && entry & STALE != 0 && *budget > 0 {
             *budget -= 1;
             full = true;
@@ -1624,7 +1635,7 @@ mod tests {
                 | RENDER
                 | STATIC_RENDER
                 | if dynamic { STATIC_VALID } else { 0 }
-        } else if dynamic {
+        } else if redraw {
             entry | RENDER
         } else {
             entry
@@ -1634,10 +1645,10 @@ mod tests {
     #[test]
     fn dynamic_marks_take_effect_the_next_frame_and_then_fade() {
         // Marked this frame (after the page management), dynamic next frame.
-        let entry = roll(MAPPED | RENDER | REQUESTED | DYNAMIC_NEXT | 7);
-        assert_eq!(entry, MAPPED | DYNAMIC | 7);
-        // Not marked again: static the frame after.
-        assert_eq!(roll(entry), MAPPED | 7);
+        let entry = roll(MAPPED | RENDER | REQUESTED | MOVING_NEXT | 7);
+        assert_eq!(entry, MAPPED | MOVING | 7);
+        // Rendered then and not marked again: static the frame after.
+        assert_eq!(roll(entry | RENDER), MAPPED | 7);
         // The static layer and dirtiness outlive the frame.
         assert_eq!(
             roll(MAPPED | DIRTY | STATIC_VALID),
@@ -1649,13 +1660,13 @@ mod tests {
     fn a_dynamic_page_renders_its_dynamic_casters_over_its_static_layer() {
         let requested = MAPPED | REQUESTED;
         // First time under a dynamic caster: the static casters render too, into the static layer.
-        let first = collect(requested | DYNAMIC, true);
+        let first = collect(requested | MOVING, true);
         assert_eq!(
             first & (RENDER | STATIC_RENDER | STATIC_VALID),
             RENDER | STATIC_RENDER | STATIC_VALID
         );
         // Then only the dynamic casters, every frame.
-        let next = collect(roll(first | DYNAMIC_NEXT) | REQUESTED, true);
+        let next = collect(roll(first | MOVING_NEXT) | REQUESTED, true);
         assert_eq!(
             next & (RENDER | STATIC_RENDER | STATIC_VALID),
             RENDER | STATIC_VALID
@@ -1673,19 +1684,122 @@ mod tests {
         );
         assert_eq!(collect(requested, true) & RENDER, 0);
         // Without static separation, dynamic marks change nothing.
-        assert_eq!(collect(requested | DYNAMIC, false) & RENDER, 0);
+        assert_eq!(collect(requested | MOVING, false) & RENDER, 0);
     }
 
     #[test]
     fn a_dynamic_caster_that_moves_onto_a_cached_page_shows_in_the_same_frame() {
         // `invalidate` marks the page after `update_entries`. Nothing dynamic was over it: it renders its
         // static casters once more, into the static layer.
-        let entered = collect(roll(MAPPED) | DYNAMIC | REQUESTED, true);
+        let entered = collect(roll(MAPPED) | MOVING | REQUESTED, true);
         assert_ne!(entered & STATIC_RENDER, 0);
         // From then on, and on a page that has its static layer, only the dynamic casters.
-        for page in [roll(entered | DYNAMIC_NEXT), roll(MAPPED | STATIC_VALID)] {
-            let next = collect(page | DYNAMIC | REQUESTED, true);
+        for page in [roll(entered | MOVING_NEXT), roll(MAPPED | STATIC_VALID)] {
+            let next = collect(page | MOVING | REQUESTED, true);
             assert_eq!(next & (RENDER | STATIC_RENDER), RENDER);
+        }
+    }
+
+    #[test]
+    fn a_page_under_a_swaying_caster_waits_for_its_turn() {
+        let drawn = MAPPED | REQUESTED | RENDER | STATIC_VALID | MOVING;
+        // Still under the caster, not its turn: what it shows stays, for as long as that lasts.
+        let mut entry = drawn;
+        for _ in 0..3 {
+            entry = collect(roll(entry | DYNAMIC_NEXT) | REQUESTED, true);
+            assert_eq!(entry & (RENDER | DIRTY | DYNAMIC), DYNAMIC);
+        }
+        // Its turn: only the dynamic casters, over the static layer.
+        let turn = collect(roll(entry | MOVING_NEXT) | REQUESTED, true);
+        assert_eq!(turn & (RENDER | STATIC_RENDER), RENDER);
+        // A new page has the caster in it already and gets its static layer at its turn.
+        let new = MAPPED | REQUESTED | RENDER | STATIC_RENDER;
+        let waits = collect(roll(new | DYNAMIC_NEXT) | REQUESTED, true);
+        assert_eq!(waits & RENDER, 0);
+        let turn = collect(roll(waits | MOVING_NEXT) | REQUESTED, true);
+        assert_eq!(
+            turn & (STATIC_RENDER | STATIC_VALID),
+            STATIC_RENDER | STATIC_VALID
+        );
+    }
+
+    #[test]
+    fn a_page_that_its_swaying_caster_leaves_does_not_keep_the_shadow() {
+        // Drawn, then a frame under the caster without a turn, in which the caster leaves it.
+        let waited = roll(MAPPED | REQUESTED | RENDER | STATIC_VALID | MOVING | DYNAMIC_NEXT);
+        let left = collect(waited | REQUESTED, true);
+        assert_eq!(left & RENDER, 0);
+        let after = collect(roll(left) | REQUESTED, true);
+        assert_eq!(after & (RENDER | STATIC_RENDER), RENDER);
+        // Once is enough.
+        assert_eq!(collect(roll(after) | REQUESTED, true) & RENDER, 0);
+        // The same for one that was not requested in between: it renders in full when it is.
+        let alone = roll(collect(roll(left), true));
+        let again = collect(alone | REQUESTED, true);
+        assert_ne!(again & STATIC_RENDER, 0);
+        assert_eq!(collect(roll(again) | REQUESTED, true) & RENDER, 0);
+    }
+
+    /// `redraw_interval` and `redraw_turn` of `types.wesl`.
+    fn interval(travel: f32, texel_size: f32, tolerance: f32) -> u32 {
+        let mut interval = 1;
+        while interval < 4 && travel * ((interval * 2) as f32) < tolerance * texel_size {
+            interval *= 2;
+        }
+        interval
+    }
+
+    fn turn(page: [i32; 2], level: u32, frame: u32, interval: u32) -> bool {
+        let block = page.map(|p| (p >> 2) as u32);
+        let phase = block[0].wrapping_add(block[1].wrapping_mul(2));
+        phase.wrapping_add(level).wrapping_add(frame) & (interval - 1) == 0
+    }
+
+    #[test]
+    fn a_swaying_caster_moves_less_than_the_tolerance_between_two_redraws() {
+        let types = include_str!("types.wesl");
+        assert!(types.contains("const MAX_REDRAW_INTERVAL: u32 = 4u;"));
+        assert!(types.contains("travel * f32(interval * 2u) < tolerance * texel_size"));
+        for travel in [0.0, 1e-4, 0.0004, 0.001, 0.003, 0.02, 1.0] {
+            for level in 0..13 {
+                let texel = 2.0 / 16384.0 * (1 << level) as f32;
+                let frames = interval(travel, texel, 0.5);
+                assert!(frames == 1 || travel * (frames as f32) < 0.5 * texel);
+                // A coarser level never renders more often.
+                assert!(interval(travel, texel * 2.0, 0.5) >= frames);
+            }
+        }
+        assert_eq!(interval(0.0004, 0.004, 0.5), 4);
+        assert_eq!(interval(0.02, 0.004, 0.5), 1);
+        assert_eq!(interval(0.0, 0.004, 0.0), 1, "no tolerance: every frame");
+    }
+
+    #[test]
+    fn the_pages_take_turns() {
+        let types = include_str!("types.wesl");
+        assert!(types.contains("bitcast<vec2<u32>>(page >> vec2(2u))"));
+        assert!(types
+            .contains("((block.x + 2u * block.y + level_index + frame) & (interval - 1u)) == 0u"));
+        for interval in [1, 2, 4] {
+            // Each page once in `interval` frames, on both sides of the origin and over the frame's wrap.
+            for page in [[-9, 3], [-1, -1], [0, 0], [130, -70]] {
+                let turns = |first: u32| {
+                    (0..interval)
+                        .filter(|i| turn(page, 5, first.wrapping_add(*i), interval))
+                        .count()
+                };
+                assert_eq!((turns(17), turns(u32::MAX - 1)), (1, 1));
+            }
+            // And as many in every frame.
+            for frame in 0..interval {
+                let pages = (-16..16).flat_map(|y| (-16..16).map(move |x| [x, y]));
+                let drawn = pages.filter(|&page| turn(page, 5, frame, interval)).count();
+                assert_eq!(drawn as u32, 32 * 32 / interval);
+            }
+        }
+        // What has its turn every 4th frame has it with those of every 2nd: a page under both waits for one.
+        for frame in 0..8 {
+            assert!(!turn([5, 9], 3, frame, 4) || turn([5, 9], 3, frame, 2));
         }
     }
 
@@ -1732,11 +1846,11 @@ mod tests {
         assert_eq!((dirty & (STALE | DIRTY), budget), (0, 1));
         // Its dynamic casters alone keep the coarse static layer, and the mark with it.
         let mut budget = 0;
-        let moving = collect_stale(stale | DYNAMIC | STATIC_VALID, true, &mut budget);
+        let moving = collect_stale(stale | MOVING | STATIC_VALID, true, &mut budget);
         assert_eq!(moving & (RENDER | STATIC_RENDER | STALE), RENDER | STALE);
         // Without a static layer to draw them over it renders in full at once: a mark holds no
         // moving caster's shadow back.
-        let entering = collect_stale(stale | DYNAMIC, true, &mut budget);
+        let entering = collect_stale(stale | MOVING, true, &mut budget);
         assert_eq!(
             entering & (RENDER | STATIC_RENDER | STALE),
             RENDER | STATIC_RENDER
@@ -1800,6 +1914,8 @@ mod tests {
             ("ENTRY_STATIC_VALID", STATIC_VALID),
             ("ENTRY_COARSE", COARSE),
             ("ENTRY_STALE", STALE),
+            ("ENTRY_REDRAW", REDRAW),
+            ("ENTRY_REDRAW_NEXT", REDRAW_NEXT),
         ];
         let mut taken = value("ENTRY_PHYS_MASK");
         for (name, mirrored) in flags {

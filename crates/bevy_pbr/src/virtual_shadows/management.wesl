@@ -3,13 +3,13 @@
 //!
 //! Order of the passes each frame:
 //! 1. `update_entries`: forget last frame's per-frame flags (and turn last frame's dynamic marks into
-//!    `ENTRY_DYNAMIC`), queue the coarse pages for a redraw when their geometry has landed, release pages that scrolled out of their level's region or whose level's depth
+//!    `ENTRY_DYNAMIC` and `ENTRY_REDRAW`), queue the coarse pages for a redraw when their geometry has landed, release pages that scrolled out of their level's region or whose level's depth
 //!    mapping changed; `invalidate`: mark pages under changed casters dirty.
 //! 2. `mark_depth`: every depth pixel requests the page it reads (and the neighbour when it is near a
 //!    page edge, for filtering), once per run of equal requests in its 16 x 16 pixel tile.
 //! 3. `collect_requests`: requested mapped pages are kept, and queued for rendering when dirty (their
 //!    static casters too: `ENTRY_STATIC_RENDER`) or, with static separation, when a dynamic caster
-//!    overlapped them last frame (only the dynamic casters, over the static layer such a page keeps:
+//!    overlapped them last frame and has moved (`ENTRY_REDRAW`; only the dynamic casters, over the static layer such a page keeps:
 //!    `ENTRY_STATIC_VALID`; a page without one renders its static casters into it first); requested pages without memory are queued
 //!    for allocation. The coarsest levels are requested in full. A dynamic page that is not requested
 //!    turns dirty: its combined layer keeps a dynamic caster that may move on.
@@ -23,7 +23,7 @@
 
 import package::virtual_shadows::types::{
     PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_DIRTY, ENTRY_RENDER, ENTRY_REQUESTED,
-    ENTRY_STATIC_RENDER, ENTRY_DYNAMIC, ENTRY_STATIC_VALID, NO_ENTRY, FLAG_INVALIDATE_ALL,
+    ENTRY_STATIC_RENDER, ENTRY_DYNAMIC, ENTRY_REDRAW, ENTRY_STATIC_VALID, NO_ENTRY, FLAG_INVALIDATE_ALL,
     FLAG_STATIC_SEPARATION, ENTRY_COARSE, ENTRY_STALE, FLAG_REDRAW_COARSE, COARSE_REDRAWS_PER_FRAME,
     LEVEL_FLAG_RESET, MASK_RENDER, MASK_STATIC_RENDER, MASK_REQUESTED, VirtualShadowUniform,
     level_for_distance,
@@ -152,7 +152,7 @@ fn invalidate(
     @builtin(local_invocation_index) thread: u32,
 ) {
     let rect = invalidations[group.x];
-    let change = select(ENTRY_DYNAMIC, ENTRY_DIRTY, group.x < vsm.stale_count);
+    let change = select(ENTRY_DYNAMIC | ENTRY_REDRAW, ENTRY_DIRTY, group.x < vsm.stale_count);
     let level_index = group.y;
     let level = &vsm.levels[level_index];
     let n = i32(vsm.pages_per_side);
@@ -328,7 +328,8 @@ fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
         physical_pages[entry & ENTRY_PHYS_MASK].last_requested = vsm.frame;
         let separation = (vsm.flags & FLAG_STATIC_SEPARATION) != 0u;
         let dynamic = (entry & ENTRY_DYNAMIC) != 0u && separation;
-        var full = (entry & ENTRY_DIRTY) != 0u || (dynamic && (entry & ENTRY_STATIC_VALID) == 0u);
+        let redraw = dynamic && (entry & ENTRY_REDRAW) != 0u;
+        var full = (entry & ENTRY_DIRTY) != 0u || (redraw && (entry & ENTRY_STATIC_VALID) == 0u);
         if !full && (entry & ENTRY_STALE) != 0u {
             full = atomicAdd(&alloc.stale_count, 1u) < COARSE_REDRAWS_PER_FRAME;
             if full {
@@ -345,7 +346,7 @@ fn collect_requests(@builtin(global_invocation_id) id: vec3<u32>) {
                 | ENTRY_RENDER | ENTRY_STATIC_RENDER | select(0u, ENTRY_STATIC_VALID, dynamic);
             render_list[atomicAdd(&alloc.render_count, 1u)] = e;
             atomicAdd(&alloc.static_render_count, 1u);
-        } else if dynamic {
+        } else if redraw {
             entry |= ENTRY_RENDER;
             render_list[atomicAdd(&alloc.render_count, 1u)] = e;
             atomicAdd(&alloc.dynamic_render_count, 1u);
