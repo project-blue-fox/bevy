@@ -78,7 +78,7 @@ pub(super) fn display_ranges_due(windows: Query<&ExtractedWindow>, mut frames: L
         *frames = 0;
         return false;
     }
-    let due = *frames % REPORT_EVERY == 0;
+    let due = frames.is_multiple_of(REPORT_EVERY);
     *frames = frames.wrapping_add(1);
     due
 }
