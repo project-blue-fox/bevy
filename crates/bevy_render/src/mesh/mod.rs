@@ -220,17 +220,8 @@ impl RenderAsset for RenderMesh {
             .map_err(|_| AssetExtractionError::AlreadyExtracted)
     }
 
-    fn byte_len(mesh: &Self::SourceAsset) -> Option<usize> {
-        let mut vertex_size = 0;
-        for attribute_data in mesh.attributes() {
-            let vertex_format = attribute_data.0.format;
-            vertex_size += vertex_format.size() as usize;
-        }
-
-        let vertex_count = mesh.count_vertices();
-        let index_bytes = mesh.get_index_buffer_bytes().map(<[_]>::len).unwrap_or(0);
-        Some(vertex_size * vertex_count + index_bytes)
-    }
+    // No `byte_len`: the `MeshAllocator` writes the vertices in the frame the mesh is extracted, so there is
+    // nothing left here to spread over frames.
 
     /// Converts the extracted mesh into a [`RenderMesh`].
     fn prepare_asset(

@@ -458,7 +458,8 @@ pub fn prepare_assets<A: RenderAsset>(
         let previous_asset = render_assets.remove(id);
 
         let write_bytes = if let Some(size) = A::byte_len(&extracted_asset) {
-            if bpf.exhausted() {
+            // An asset that is drawn already does not wait: it would vanish until its turn comes.
+            if bpf.exhausted() && previous_asset.is_none() {
                 prepare_next_frame.assets.push((id, extracted_asset));
                 continue;
             }
@@ -521,6 +522,8 @@ impl RenderAssetBytesPerFrame {
     ///
     /// This is a soft limit: only full assets are written currently, uploading stops
     /// after the first asset that exceeds the limit.
+    ///
+    /// Only new assets wait. One that changes is written in the same frame, whatever is left of the limit.
     ///
     /// To participate, assets should implement [`RenderAsset::byte_len`]. If the default
     /// is not overridden, the assets are assumed to be small enough to upload without restriction.
@@ -710,6 +713,40 @@ mod tests {
             .get(id)
             .is_some());
         assert_eq!(render.resource::<Unloaded>().0.len(), 1);
+    }
+
+    #[test]
+    fn a_changed_asset_stays_when_the_upload_budget_is_used_up() {
+        let (mut main, mut render) = worlds();
+        let add = |main: &mut World| {
+            let id = main
+                .resource_mut::<Assets<TestAsset>>()
+                .add(TestAsset {
+                    usage: RenderAssetUsages::default(),
+                })
+                .id();
+            main.resource_mut::<Messages<AssetEvent<TestAsset>>>()
+                .write(AssetEvent::Added { id });
+            id
+        };
+        let there = |render: &World, id| {
+            render
+                .resource::<RenderAssets<GpuTestAsset>>()
+                .get(id)
+                .is_some()
+        };
+        let drawn = add(&mut main);
+        frame(&mut main, &mut render);
+        assert!(there(&render, drawn));
+
+        render
+            .resource_mut::<RenderAssetBytesPerFrameLimiter>()
+            .max_bytes = Some(0);
+        let new = add(&mut main);
+        set_usage(&mut main, drawn, RenderAssetUsages::default());
+        frame(&mut main, &mut render);
+        assert!(there(&render, drawn), "what is drawn already stays");
+        assert!(!there(&render, new), "what is new waits");
     }
 
     #[test]
