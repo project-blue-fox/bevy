@@ -218,6 +218,21 @@ pub trait GltfExtensionHandler: Send + Sync + 'static {
         async {}
     }
 
+    /// Called with each finished `Mesh` before it becomes the asset `label`, on the task that loads the file:
+    /// work on its vertices that has to be done when the asset appears goes here.
+    #[expect(
+        unused,
+        reason = "default trait implementations do not use the arguments because they are no-ops"
+    )]
+    fn on_mesh(
+        &self,
+        load_context: &LoadContext<'_>,
+        gltf_primitive: &gltf::Primitive,
+        label: &str,
+        mesh: &mut Mesh,
+    ) {
+    }
+
     /// Called when an individual glTF Mesh is processed
     #[expect(
         unused,
@@ -391,6 +406,15 @@ pub trait ErasedGltfExtensionHandler: Send + Sync + 'static {
         user_mesh: &'a mut Option<Mesh>,
     ) -> BoxedFuture<'a, ()>;
 
+    /// Called with each finished `Mesh` before it becomes the asset `label`
+    fn on_mesh(
+        &self,
+        load_context: &LoadContext<'_>,
+        gltf_primitive: &gltf::Primitive,
+        label: &str,
+        mesh: &mut Mesh,
+    );
+
     /// Called when an individual glTF Mesh is processed
     fn on_gltf_mesh(
         &mut self,
@@ -554,6 +578,16 @@ impl<H: GltfExtensionHandler> ErasedGltfExtensionHandler for H {
             )
             .await;
         })
+    }
+
+    fn on_mesh(
+        &self,
+        load_context: &LoadContext<'_>,
+        gltf_primitive: &gltf::Primitive,
+        label: &str,
+        mesh: &mut Mesh,
+    ) {
+        Self::on_mesh(self, load_context, gltf_primitive, label, mesh);
     }
 
     fn on_gltf_mesh(
