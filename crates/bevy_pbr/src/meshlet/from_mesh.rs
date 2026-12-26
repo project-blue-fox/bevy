@@ -54,6 +54,14 @@ const OUTLINE_SHARE: f32 = 0.5;
 /// this share of a group's surface is replaced by rhombi.
 const THIN_AREA_KEPT: f32 = 0.98;
 
+/// A triangle of a coarser level whose texture is guessed (see [`simplify_across_charts`]) may be as large
+/// as the group's error asks in any case, or this many times the side of a square of the area of the
+/// group's mean triangle.
+const GUESSED_SIDE: f32 = 2.0;
+
+/// How often a group is simplified again to make its guessed triangles smaller.
+const ANCHOR_ROUNDS: usize = 4;
+
 /// Default vertex position quantization factor for use with [`MeshletMesh::from_mesh`].
 ///
 /// Snaps vertices to the nearest 1/16th of a centimeter (1/2^4).
@@ -106,8 +114,9 @@ impl MeshletMesh {
     /// Coarser levels merge vertices at one position whose normals are less than 60 degrees apart. UV
     /// seams and harder edges stay until keeping them costs more than giving them up: a triangle that
     /// reaches over one shows the texture of one side and counts as an error of its own size, so it is
-    /// drawn where it covers about a pixel at most. The outline of a mesh that is not closed always stays,
-    /// so that tiles that share an edge do not part.
+    /// drawn where it covers about a pixel at most; such triangles are kept from growing far larger than
+    /// the others of their level. The outline of a mesh that is not closed always stays, so that tiles
+    /// that share an edge do not part.
     ///
     /// This process is very slow, and should be done ahead of time, and not at runtime. It uses no
     /// random numbers: the same build of the program makes the same bytes from the same input.
@@ -1869,6 +1878,83 @@ impl Charts {
             largest,
         }
     }
+
+    /// The chart a triangle shows, the first of those with the most of its corners, and per corner the
+    /// vertex of that chart at its position. A corner without one has a guessed UV.
+    fn of_triangle(&self, corners: [u32; 3], remap: &[u32]) -> (u32, [Option<u32>; 3]) {
+        let of_corner = corners.map(|v| self.of[&v]);
+        let in_chart =
+            |chart: u32| corners.map(|v| self.vertex_at.get(&(remap[v as usize], chart)).copied());
+        let mut chart = of_corner[0];
+        let mut found = in_chart(chart);
+        for other in [of_corner[1], of_corner[2]] {
+            let of_other = in_chart(other);
+            if of_other.iter().flatten().count() > found.iter().flatten().count() {
+                (chart, found) = (other, of_other);
+            }
+        }
+        (chart, found)
+    }
+}
+
+/// Whether `point` lies over or under the triangle, no farther from its plane than `reach`, and farther
+/// than `reach` from each of its corners.
+fn under_triangle([a, b, c]: [Vec3; 3], point: Vec3, reach: f32) -> bool {
+    if [a, b, c]
+        .iter()
+        .any(|corner| corner.distance(point) <= reach)
+    {
+        return false;
+    }
+    let normal = (b - a).cross(c - a);
+    let twice_area = normal.length();
+    if twice_area <= 0.0 {
+        return false;
+    }
+    let normal = normal / twice_area;
+    (point - a).dot(normal).abs() <= reach
+        && [(a, b), (b, c), (c, a)]
+            .iter()
+            .all(|&(from, to)| (to - from).cross(point - from).dot(normal) >= 0.0)
+}
+
+/// Locks vertices of a group under `large` triangles of its simplification, one in each cell of `spacing`
+/// units they reach through, so that the next simplification has to end at them. Whether it locked a new one.
+fn anchor(
+    flags: &mut [u8],
+    indices: &[u32],
+    position: impl Fn(u32) -> Vec3,
+    remap: &[u32],
+    large: &[[Vec3; 3]],
+    spacing: f32,
+) -> bool {
+    let cell = |point: Vec3| (point / spacing).floor().as_ivec3().to_array();
+    let mut taken = HashSet::<[i32; 3]>::default();
+    for &v in indices {
+        if flags[v as usize] != 0 {
+            taken.insert(cell(position(v)));
+        }
+    }
+    let mut chosen = HashSet::<u32>::default();
+    // In the order of the indices, so that nothing hangs on the order of a set.
+    for &v in indices {
+        let point = position(v);
+        if flags[v as usize] == 0
+            && !taken.contains(&cell(point))
+            && large
+                .iter()
+                .any(|&triangle| under_triangle(triangle, point, spacing * 0.5))
+        {
+            taken.insert(cell(point));
+            chosen.insert(remap[v as usize]);
+        }
+    }
+    for &v in indices {
+        if chosen.contains(&remap[v as usize]) {
+            flags[v as usize] = 1; // meshopt_SimplifyVertex_Lock
+        }
+    }
+    !chosen.is_empty()
 }
 
 /// Simplifies a group of a solid mesh to about half its triangles, across UV seams and hard edges.
@@ -1882,6 +1968,10 @@ impl Charts {
 /// that has none, the chart's UVs are drawn on from the triangle's first corner in it, within the
 /// chart's bounds. What such a triangle shows is only near to what was there, so it counts as an
 /// error: it is drawn where it covers about a pixel at most.
+///
+/// That error is the group's and that of every coarser one, so one large triangle of this kind would keep
+/// them all fine. They come where a flat part collapses at no distance at all. Where one is larger than
+/// [`GUESSED_SIDE`] asks, vertices under it are locked and the group is simplified again.
 ///
 /// `None` if too much is left.
 fn simplify_across_charts(
@@ -1902,63 +1992,89 @@ fn simplify_across_charts(
             Vec2::from_slice(&vertex[6..8]),
         )
     };
-    let at = |v: u32| position_only_vertex_remap[v as usize];
 
-    let flags: Vec<u8> = vertex_locks.iter().map(|&lock| u8::from(lock)).collect();
-    let (mut simplified, error) =
-        simplify_across_splits(indices, vertex_buffer, vertex_stride, &flags);
-    if simplified.len() as f32 / indices.len() as f32 > SIMPLIFICATION_FAILURE_PERCENTAGE {
-        return None;
-    }
+    let mut flags: Vec<u8> = vertex_locks.iter().map(|&lock| u8::from(lock)).collect();
     let before = triangle_area(indices, vertex_buffer, vertex_stride);
-    let after = triangle_area(&simplified, vertex_buffer, vertex_stride);
-    let error = error.max(lost_area_error(before, after));
-
     let charts = Charts::new(indices, position, surface, position_only_vertex_remap);
-    let mut vertices = Vec::new();
-    let mut new_ids = HashMap::<(u32, u32), u32>::default();
-    let mut largest_over_edge = 0.0f32;
-    for t in simplified.as_chunks_mut::<3>().0 {
-        let corners = *t;
-        let of_corner = corners.map(|v| charts.of[&v]);
-        let in_chart = |chart: u32| corners.map(|v| charts.vertex_at.get(&(at(v), chart)).copied());
-        // The first of the charts with the most corners.
-        let mut chart = of_corner[0];
-        let mut found = in_chart(chart);
-        for other in [of_corner[1], of_corner[2]] {
-            let of_other = in_chart(other);
-            if of_other.iter().flatten().count() > found.iter().flatten().count() {
-                (chart, found) = (other, of_other);
+    // The triangles, the error of their surface, and the side of the largest one with a guessed texture.
+    let mut best: Option<(Vec<u32>, f32, f32)> = None;
+    for _ in 0..=ANCHOR_ROUNDS {
+        let (simplified, error) =
+            simplify_across_splits(indices, vertex_buffer, vertex_stride, &flags);
+        if simplified.len() as f32 / indices.len() as f32 > SIMPLIFICATION_FAILURE_PERCENTAGE {
+            break;
+        }
+        let after = triangle_area(&simplified, vertex_buffer, vertex_stride);
+        let error = error.max(lost_area_error(before, after));
+        let mean_side = (after / (simplified.len() / 3).max(1) as f32).sqrt();
+        let limit = error.max(GUESSED_SIDE * mean_side);
+        let (mut large, mut guessed) = (Vec::new(), 0.0f32);
+        for &corners in simplified.as_chunks::<3>().0 {
+            let (_, found) = charts.of_triangle(corners, position_only_vertex_remap);
+            if found.iter().all(Option::is_some) {
+                continue;
+            }
+            let [a, b, c] = corners.map(position);
+            let side = ((b - a).cross(c - a).length() * 0.5).sqrt();
+            guessed = guessed.max(side);
+            if side > limit {
+                large.push([a, b, c]);
             }
         }
-        let base = found.iter().flatten().next().copied().unwrap_or(corners[0]);
-        if found.iter().any(Option::is_none) {
-            let [a, b, c] = corners.map(position);
-            largest_over_edge = largest_over_edge.max((b - a).cross(c - a).length() * 0.5);
+        if best
+            .as_ref()
+            .is_none_or(|&(_, error_before, guessed_before)| {
+                error.max(guessed) < error_before.max(guessed_before)
+            })
+        {
+            best = Some((simplified, error, guessed));
         }
+        let anchored = !large.is_empty()
+            && anchor(
+                &mut flags,
+                indices,
+                position,
+                position_only_vertex_remap,
+                &large,
+                limit,
+            );
+        if !anchored {
+            break;
+        }
+    }
+    let (mut simplified, error, guessed) = best?;
+
+    let mut vertices = Vec::new();
+    let mut new_ids = HashMap::<(u32, u32), u32>::default();
+    for t in simplified.as_chunks_mut::<3>().0 {
+        let corners = *t;
+        let (chart, found) = charts.of_triangle(corners, position_only_vertex_remap);
+        let base = found.iter().flatten().next().copied().unwrap_or(corners[0]);
         for ((corner, vertex), found) in corners.into_iter().zip(t).zip(found) {
             *vertex = found.unwrap_or_else(|| {
-                *new_ids.entry((at(corner), chart)).or_insert_with(|| {
-                    let (min, max) = charts.bounds[chart as usize];
-                    let uv = drawn_on_uv(
-                        charts.largest[&base].1.map(|v| (position(v), surface(v).1)),
-                        (position(base), surface(base).1),
-                        position(corner),
-                    );
-                    vertices.push(ChartVertex {
-                        position_of: corner,
-                        normal: surface(base).0,
-                        uv: uv.clamp(min, max),
-                    });
-                    NEW_VERTEX + vertices.len() as u32 - 1
-                })
+                *new_ids
+                    .entry((position_only_vertex_remap[corner as usize], chart))
+                    .or_insert_with(|| {
+                        let (min, max) = charts.bounds[chart as usize];
+                        let uv = drawn_on_uv(
+                            charts.largest[&base].1.map(|v| (position(v), surface(v).1)),
+                            (position(base), surface(base).1),
+                            position(corner),
+                        );
+                        vertices.push(ChartVertex {
+                            position_of: corner,
+                            normal: surface(base).0,
+                            uv: uv.clamp(min, max),
+                        });
+                        NEW_VERTEX + vertices.len() as u32 - 1
+                    })
             });
         }
     }
     Some(JoinedCharts {
         indices: simplified,
         vertices,
-        error: error.max(largest_over_edge.sqrt()),
+        error: error.max(guessed),
     })
 }
 
@@ -4163,9 +4279,33 @@ mod tests {
     /// The grid with a texture atlas of charts of `cell` x `cell` quads: chart `k` has the UVs around
     /// `chart_center(k)`, 0.0002 per step.
     fn atlas_grid(cell: usize) -> Mesh {
-        let source = grid();
-        let positions = attribute3(&source, Mesh::ATTRIBUTE_POSITION);
-        let normals = attribute3(&source, Mesh::ATTRIBUTE_NORMAL);
+        atlas(&grid(), cell)
+    }
+
+    /// [`grid`] flat on one side of its middle and with low bumps on the other.
+    fn half_flat_grid() -> Mesh {
+        let mut mesh = grid();
+        let positions: Vec<[f32; 3]> = attribute3(&mesh, Mesh::ATTRIBUTE_POSITION)
+            .into_iter()
+            .enumerate()
+            .map(|(v, p)| {
+                let (i, j) = (v % SIDE, v / SIDE);
+                let bump = if i > SIDE / 4 {
+                    ((i + j) % 2) as f32 * 0.2
+                } else {
+                    0.0
+                };
+                [p.x, bump, p.z]
+            })
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh
+    }
+
+    /// `source`, made by [`grid`], with its texture cut into charts of `cell` by `cell` squares.
+    fn atlas(source: &Mesh, cell: usize) -> Mesh {
+        let positions = attribute3(source, Mesh::ATTRIBUTE_POSITION);
+        let normals = attribute3(source, Mesh::ATTRIBUTE_NORMAL);
         let side = (SIDE - 1).div_ceil(cell);
         let mut ids = HashMap::<(usize, usize), u32>::default();
         let (mut at, mut normal, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
@@ -4268,6 +4408,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A flat part collapses at no distance at all, into triangles far larger than the rest of its group.
+    /// Where such a triangle reaches over charts its size is the error of the group and of all coarser
+    /// ones, so it has to stay near the size of the others.
+    #[test]
+    fn a_flat_part_of_many_charts_gets_no_guessed_triangle_far_larger_than_the_rest() {
+        let (buffer, stride, remap, indices) = builder_input(&atlas(&half_flat_grid(), 2));
+        let mut positions_locked = vec![false; remap.len()];
+        lock_outline(&indices, &remap, &mut positions_locked);
+        let locks: Vec<bool> = remap
+            .iter()
+            .map(|&p| positions_locked[p as usize])
+            .collect();
+        let joined = simplify_across_charts(&indices, &buffer, stride, &remap, &locks).unwrap();
+        let mut simplified = joined.indices.clone();
+        for index in &mut simplified {
+            if let Some(new) = index.checked_sub(NEW_VERTEX) {
+                *index = joined.vertices[new as usize].position_of;
+            }
+        }
+        let area = triangle_area(&simplified, &buffer, stride);
+        let mean_side = (area / (simplified.len() / 3) as f32).sqrt();
+        assert!(
+            joined.error <= 4.0 * mean_side,
+            "error {}, mean triangle side {mean_side} of {} triangles",
+            joined.error,
+            simplified.len() / 3
+        );
     }
 
     #[test]
