@@ -245,6 +245,18 @@ impl PipelineCache {
 
     /// Create a new pipeline cache associated with the given render device.
     pub fn new(device: RenderDevice, synchronous_pipeline_compilation: bool) -> Self {
+        let synchronous_pipeline_compilation = synchronous_pipeline_compilation
+            || on_render_thread(std::env::var(COMPILE_ENV).ok().as_deref());
+        #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+        if synchronous_pipeline_compilation {
+            bevy_log::info!("Pipelines compile on the render thread, one after another");
+        } else {
+            let threads = compile_threads(
+                bevy_tasks::available_parallelism(),
+                std::env::var(THREADS_ENV).ok().as_deref(),
+            );
+            bevy_log::info!("Pipelines compile in tasks, {threads} at a time");
+        }
         let mut global_shader_defs = Vec::new();
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         {
@@ -1064,39 +1076,46 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
     }
 }
 
-/// Threads that compile pipelines: half of the cores, so a start that compiles hundreds is quick
-/// and a compile during play leaves cores to the frame.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
-fn compile_threads(cores: usize) -> usize {
-    (cores / 2).max(1)
+/// The environment variable that says where pipelines compile: `render` for the render thread, one
+/// after another, so that a frame waits for the pipelines it needs and leaves nothing out; anything
+/// else for tasks, where a draw is left out until its pipeline is ready.
+const COMPILE_ENV: &str = "BLUEFOX_PIPELINE_COMPILE";
+
+/// The environment variable that sets how many pipelines compile at once in tasks.
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+const THREADS_ENV: &str = "BLUEFOX_PIPELINE_TASKS";
+
+fn on_render_thread(wanted: Option<&str>) -> bool {
+    wanted == Some("render")
+}
+
+/// Threads that compile pipelines: as [`THREADS_ENV`] says, else half of the cores, so a start that
+/// compiles hundreds is quick and a compile during play leaves cores to the frame.
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+fn compile_threads(cores: usize, wanted: Option<&str>) -> usize {
+    wanted
+        .and_then(|wanted| wanted.parse().ok())
+        .filter(|&threads| threads > 0)
+        .unwrap_or((cores / 2).max(1))
 }
 
 /// The pool pipelines compile on. Its own: the few threads of
 /// [`AsyncComputeTaskPool`](bevy_tasks::AsyncComputeTaskPool) also build what a scene loads.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 fn compile_pool() -> &'static bevy_tasks::TaskPool {
     static POOL: std::sync::OnceLock<bevy_tasks::TaskPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         bevy_tasks::TaskPoolBuilder::new()
-            .num_threads(compile_threads(bevy_tasks::available_parallelism()))
+            .num_threads(compile_threads(
+                bevy_tasks::available_parallelism(),
+                std::env::var(THREADS_ENV).ok().as_deref(),
+            ))
             .thread_name("Pipeline Compile".into())
             .build()
     })
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     sync: bool,
@@ -1111,11 +1130,7 @@ fn create_pipeline_task(
     }
 }
 
-#[cfg(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    not(feature = "multi_threaded")
-))]
+#[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
 fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     _sync: bool,
@@ -1126,21 +1141,44 @@ fn create_pipeline_task(
     }
 }
 
-#[cfg(all(
-    test,
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "multi_threaded"))]
 mod tests {
     use super::*;
 
+    async fn failing() -> Result<Pipeline, ShaderCacheError> {
+        Err(ShaderCacheError::ShaderImportNotYetAvailable)
+    }
+
+    // On every native platform, macOS included: a start must not compile its pipelines one after
+    // another on the render thread.
+    #[test]
+    fn pipelines_compile_in_tasks_unless_asked_not_to() {
+        assert!(matches!(
+            create_pipeline_task(failing(), false),
+            CachedPipelineState::Creating(_)
+        ));
+        assert!(matches!(
+            create_pipeline_task(failing(), true),
+            CachedPipelineState::Err(ShaderCacheError::ShaderImportNotYetAvailable)
+        ));
+    }
+
+    #[test]
+    fn the_environment_picks_the_render_thread_by_name() {
+        assert!(on_render_thread(Some("render")));
+        assert!(!on_render_thread(Some("tasks")));
+        assert!(!on_render_thread(None));
+    }
+
     #[test]
     fn a_start_compiles_on_half_of_the_cores() {
-        assert_eq!(compile_threads(1), 1);
-        assert_eq!(compile_threads(2), 1);
-        assert_eq!(compile_threads(8), 4);
-        assert_eq!(compile_threads(18), 9);
+        assert_eq!(compile_threads(1, None), 1);
+        assert_eq!(compile_threads(2, None), 1);
+        assert_eq!(compile_threads(8, None), 4);
+        assert_eq!(compile_threads(18, None), 9);
+        assert_eq!(compile_threads(18, Some("12")), 12);
+        assert_eq!(compile_threads(18, Some("0")), 9);
+        assert_eq!(compile_threads(18, Some("all")), 9);
     }
 
     #[test]
