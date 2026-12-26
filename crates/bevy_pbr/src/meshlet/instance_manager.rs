@@ -617,6 +617,11 @@ impl InstanceManager {
         self.material_face_flags.insert(material_asset_id, flags);
     }
 
+    /// The entities whose meshlet mesh is still loading: they have no instance yet.
+    pub(crate) fn loading(&self) -> impl Iterator<Item = MainEntity> + '_ {
+        self.pending.iter().copied()
+    }
+
     /// The materials whose instances are in no view until the passes can shade them.
     pub(crate) fn set_unshadable(&mut self, materials: impl Iterator<Item = UntypedAssetId>) {
         self.unshadable.clear();

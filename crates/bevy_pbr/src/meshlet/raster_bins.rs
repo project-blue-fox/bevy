@@ -226,7 +226,9 @@ pub fn prepare_meshlet_raster_bins(
     let raster_bins = raster_bins.as_mut();
     raster_bins.bins.clear();
     raster_bins.material_bins.clear();
-    if instance_manager.scene_instance_count == 0 && on_their_way.0.is_empty() {
+    if instance_manager.scene_instance_count == 0
+        && on_their_way.and_loading(&instance_manager).next().is_none()
+    {
         return;
     }
 
@@ -248,7 +250,7 @@ pub fn prepare_meshlet_raster_bins(
     let in_scene: HashSet<UntypedAssetId> = instance_manager.materials().collect();
     let mut material_ids: Vec<UntypedAssetId> = meshlet_materials(
         in_scene.iter().copied(),
-        &on_their_way,
+        on_their_way.and_loading(&instance_manager),
         &render_material_instances,
     )
     .into_iter()
