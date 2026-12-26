@@ -2,7 +2,8 @@
 //! and casts its shadow, so it would show as a flat blank shape: the instances of a material that
 //! cannot be shaded yet are in no view instead, and a material that is on screen stays shadable.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use alloc::sync::Arc;
+use std::sync::{PoisonError, RwLock};
 
 use bevy_asset::UntypedAssetId;
 use bevy_ecs::{
