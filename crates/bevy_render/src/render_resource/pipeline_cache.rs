@@ -25,7 +25,7 @@ use bevy_shader::{
 use bevy_tasks::Task;
 use bevy_utils::default;
 use core::{future::Future, mem};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, RwLock};
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
 /// A pipeline defining the data layout and shader logic for a specific GPU task.
@@ -219,14 +219,14 @@ impl BindGroupLayoutCache {
 pub struct PipelineCache {
     layout_cache: Arc<Mutex<LayoutCache>>,
     bindgroup_layout_cache: Arc<Mutex<BindGroupLayoutCache>>,
-    shader_cache: Arc<Mutex<ShaderCache<WgpuShaderModule, RenderDevice>>>,
+    shader_cache: Arc<RwLock<ShaderCache<WgpuShaderModule, RenderDevice>>>,
     device: RenderDevice,
     pipelines: Vec<CachedPipeline>,
     waiting_pipelines: HashSet<CachedPipelineId>,
     new_pipelines: Mutex<Vec<CachedPipeline>>,
     global_shader_defs: Vec<ShaderDefVal>,
     /// If `true`, disables asynchronous pipeline compilation.
-    /// This has no effect on macOS, wasm, or without the `multi_threaded` feature.
+    /// This has no effect on wasm, or without the `multi_threaded` feature.
     pub(crate) synchronous_pipeline_compilation: bool,
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
@@ -274,7 +274,7 @@ impl PipelineCache {
         ));
 
         Self {
-            shader_cache: Arc::new(Mutex::new(ShaderCache::new(device.clone(), load_module))),
+            shader_cache: Arc::new(RwLock::new(ShaderCache::new(device.clone(), load_module))),
             device,
             layout_cache: default(),
             bindgroup_layout_cache: default(),
@@ -515,7 +515,7 @@ impl PipelineCache {
 
     /// Inserts a [`Shader`] into this cache with the provided [`AssetId`].
     pub fn set_shader(&mut self, id: AssetId<Shader>, shader: Shader) {
-        let mut shader_cache = self.shader_cache.lock().unwrap();
+        let mut shader_cache = self.shader_cache.write().unwrap();
         let pipelines_to_queue = shader_cache.set_shader(id, shader);
         for cached_pipeline in pipelines_to_queue {
             self.pipelines[cached_pipeline].state = CachedPipelineState::Queued;
@@ -525,7 +525,7 @@ impl PipelineCache {
 
     /// Removes a [`Shader`] from this cache if it exists.
     pub fn remove_shader(&mut self, shader: AssetId<Shader>) {
-        let mut shader_cache = self.shader_cache.lock().unwrap();
+        let mut shader_cache = self.shader_cache.write().unwrap();
         let pipelines_to_queue = shader_cache.remove(shader);
         for cached_pipeline in pipelines_to_queue {
             self.pipelines[cached_pipeline].state = CachedPipelineState::Queued;
@@ -552,8 +552,7 @@ impl PipelineCache {
 
         create_pipeline_task(
             async move {
-                let mut shader_cache = shader_cache.lock().unwrap();
-                let mut layout_cache = layout_cache.lock().unwrap();
+                let shader_cache = shader_cache.read().unwrap();
 
                 let vertex_module = match shader_cache.get(
                     id,
@@ -577,10 +576,14 @@ impl PipelineCache {
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
                 } else {
-                    Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
+                    Some(layout_cache.lock().unwrap().get(
+                        &device,
+                        &bind_group_layout,
+                        descriptor.immediate_size,
+                    ))
                 };
 
-                drop((shader_cache, layout_cache));
+                drop(shader_cache);
 
                 let vertex_buffer_layouts = descriptor
                     .vertex
@@ -674,8 +677,7 @@ impl PipelineCache {
 
         create_pipeline_task(
             async move {
-                let mut shader_cache = shader_cache.lock().unwrap();
-                let mut layout_cache = layout_cache.lock().unwrap();
+                let shader_cache = shader_cache.read().unwrap();
 
                 let compute_module =
                     match shader_cache.get(id, descriptor.shader.id(), &descriptor.shader_defs) {
@@ -686,10 +688,14 @@ impl PipelineCache {
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
                 } else {
-                    Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
+                    Some(layout_cache.lock().unwrap().get(
+                        &device,
+                        &bind_group_layout,
+                        descriptor.immediate_size,
+                    ))
                 };
 
-                drop((shader_cache, layout_cache));
+                drop(shader_cache);
 
                 let constants: Vec<(&str, f64)> = descriptor
                     .constants
@@ -736,8 +742,7 @@ impl PipelineCache {
 
         create_pipeline_task(
             async move {
-                let mut shader_cache = shader_cache.lock().unwrap();
-                let mut layout_cache = layout_cache.lock().unwrap();
+                let shader_cache = shader_cache.read().unwrap();
 
                 let mesh_module = match shader_cache.get(
                     id,
@@ -769,10 +774,14 @@ impl PipelineCache {
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
                 } else {
-                    Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
+                    Some(layout_cache.lock().unwrap().get(
+                        &device,
+                        &bind_group_layout,
+                        descriptor.immediate_size,
+                    ))
                 };
 
-                drop((shader_cache, layout_cache));
+                drop(shader_cache);
 
                 let fragment_data = descriptor.fragment.as_ref().map(|fragment| {
                     (
@@ -1055,6 +1064,34 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
     }
 }
 
+/// Threads that compile pipelines: half of the cores, so a start that compiles hundreds is quick
+/// and a compile during play leaves cores to the frame.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn compile_threads(cores: usize) -> usize {
+    (cores / 2).max(1)
+}
+
+/// The pool pipelines compile on. Its own: the few threads of
+/// [`AsyncComputeTaskPool`](bevy_tasks::AsyncComputeTaskPool) also build what a scene loads.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn compile_pool() -> &'static bevy_tasks::TaskPool {
+    static POOL: std::sync::OnceLock<bevy_tasks::TaskPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        bevy_tasks::TaskPoolBuilder::new()
+            .num_threads(compile_threads(bevy_tasks::available_parallelism()))
+            .thread_name("Pipeline Compile".into())
+            .build()
+    })
+}
+
 #[cfg(all(
     not(target_arch = "wasm32"),
     not(target_os = "macos"),
@@ -1065,7 +1102,7 @@ fn create_pipeline_task(
     sync: bool,
 ) -> CachedPipelineState {
     if !sync {
-        return CachedPipelineState::Creating(bevy_tasks::AsyncComputeTaskPool::get().spawn(task));
+        return CachedPipelineState::Creating(compile_pool().spawn(task));
     }
 
     match bevy_tasks::block_on(task) {
@@ -1086,5 +1123,72 @@ fn create_pipeline_task(
     match bevy_tasks::block_on(task) {
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),
         Err(err) => CachedPipelineState::Err(err),
+    }
+}
+
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_compiles_on_half_of_the_cores() {
+        assert_eq!(compile_threads(1), 1);
+        assert_eq!(compile_threads(2), 1);
+        assert_eq!(compile_threads(8), 4);
+        assert_eq!(compile_threads(18), 9);
+    }
+
+    #[test]
+    fn compiles_do_not_wait_for_the_other_async_tasks() {
+        let CachedPipelineState::Creating(task) = create_pipeline_task(
+            async {
+                let name = std::thread::current().name().map(str::to_string);
+                Err(ShaderCacheError::ProcessShaderError(
+                    name.unwrap_or_default(),
+                ))
+            },
+            false,
+        ) else {
+            panic!("not in a task");
+        };
+        let Err(ShaderCacheError::ProcessShaderError(thread)) = bevy_tasks::block_on(task) else {
+            panic!("the test future ran to another end");
+        };
+        assert!(
+            thread.starts_with("Pipeline Compile"),
+            "compiled on {thread:?}"
+        );
+    }
+
+    // Tasks build modules at the same time, each under its own error scope: a task is told of its
+    // own errors and of no others.
+    #[test]
+    fn modules_built_at_once_report_their_own_errors() {
+        let (device, _) = crate::test_utils::create_dummy_device();
+        std::thread::scope(|scope| {
+            for broken in [false, true, false, true] {
+                let device = &device;
+                scope.spawn(move || {
+                    let source = if broken {
+                        "fn broken( {"
+                    } else {
+                        "@compute @workgroup_size(1) fn main() {}"
+                    };
+                    for _ in 0..200 {
+                        let built = load_module(
+                            device,
+                            ShaderCacheSource::Wgsl(source.into()),
+                            &ValidateShader::Enabled,
+                        );
+                        assert_eq!(built.is_err(), broken);
+                    }
+                });
+            }
+        });
     }
 }
