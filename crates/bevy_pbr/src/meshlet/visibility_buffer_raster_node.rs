@@ -6,7 +6,10 @@ use super::{
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
     MeshletLodError,
 };
-use crate::{CachedShadowView, KeptShadowView, LightEntity, ShadowView, ViewLightEntities};
+use crate::{
+    CachedShadowView, ExtractedPointLight, KeptShadowView, LightEntity, ShadowView,
+    ViewLightEntities,
+};
 use bevy_camera::{MainPassResolutionOverride, Viewport};
 use bevy_color::LinearRgba;
 use bevy_core_pipeline::prepass::PreviousViewUniformOffset;
@@ -51,6 +54,8 @@ pub fn meshlet_visibility_buffer_raster(
         ),
         Without<CachedShadowView>,
     >,
+    // The point and spot lights of the views above, for their range.
+    lights: Query<&ExtractedPointLight>,
     frame: Res<FrameCount>,
     // The kept point shadow faces rasterized this frame: they are shared by all cameras, and one
     // draw is enough.
@@ -174,6 +179,7 @@ pub fn meshlet_visibility_buffer_raster(
         resource_manager
             .capacity
             .request_immediates(RequestClass::Camera),
+        NO_RANGE,
         None,
     );
 
@@ -314,6 +320,7 @@ pub fn meshlet_visibility_buffer_raster(
                     RequestClass::OtherShadows
                 },
             ),
+            shadow_range(light_type, &lights),
             timers.and_then(|t| t.span_begin_compute(cascade_span)),
         );
 
@@ -455,6 +462,20 @@ struct MaskedBin<'a> {
 /// nothing to a second pass, so it takes only passes 1 and 2 and then a compute
 /// `meshlet_fill_counts` pass: the next view's clusters must land after this view's in the shared
 /// raster cluster buffer.
+/// The range of a view that culls no instance by distance: a camera, or a directional light.
+const NO_RANGE: f32 = 0.0;
+
+/// How far the light of a shadow view reaches, in metres. Nothing farther from it can cast a shadow
+/// on what it lights: its projection has no far plane, so the instance cull needs the distance.
+fn shadow_range(light: &LightEntity, lights: &Query<&ExtractedPointLight>) -> f32 {
+    match light {
+        LightEntity::Point { light_entity, .. } | LightEntity::Spot { light_entity } => lights
+            .get(*light_entity)
+            .map_or(NO_RANGE, |light| light.range),
+        LightEntity::Directional { .. } => NO_RANGE,
+    }
+}
+
 fn cull_and_raster_view(
     ctx: &mut RenderContext,
     pipelines: &ViewChainPipelines,
@@ -466,6 +487,7 @@ fn cull_and_raster_view(
     max_compute_workgroups_per_dimension: u32,
     lod_error: u32,
     requests: [u32; 2],
+    range: f32,
     first_pass_timestamp_writes: Option<ComputePassTimestampWrites>,
 ) {
     ctx.command_encoder().push_debug_group("meshlet_first_pass");
@@ -492,6 +514,7 @@ fn cull_and_raster_view(
             max_compute_workgroups_per_dimension,
             lod_error,
             requests,
+            range,
         );
         reserve_and_scatter_raster_bins(
             &mut pass,
@@ -639,6 +662,7 @@ fn first_cull(
     max_compute_workgroups_per_dimension: u32,
     lod_error: u32,
     requests: [u32; 2],
+    range: f32,
 ) {
     pass.push_debug_group("meshlet_first_instance_cull");
     set_cull_state(
@@ -651,6 +675,7 @@ fn first_cull(
             meshlet_view_resources.scene_instance_count,
             max_compute_workgroups_per_dimension,
             0,
+            range.to_bits(),
         ],
     );
     let (x, y) = cull_dispatch_2d(
@@ -659,16 +684,17 @@ fn first_cull(
     );
     pass.dispatch_workgroups(x, y, 1);
     // The instances compute passes wrote (`instance_producers.rs`).
-    for range in &meshlet_view_resources.gpu_instances {
+    for gpu in &meshlet_view_resources.gpu_instances {
         pass.set_immediates(
             0,
             bytemuck::cast_slice(&[
-                range.slots,
+                gpu.slots,
                 max_compute_workgroups_per_dimension,
-                range.first_instance,
+                gpu.first_instance,
+                range.to_bits(),
             ]),
         );
-        pass.dispatch_workgroups_indirect(&range.dispatch_args, 0);
+        pass.dispatch_workgroups_indirect(&gpu.dispatch_args, 0);
     }
     pass.pop_debug_group();
 
@@ -756,6 +782,7 @@ fn second_cull(
             meshlet_view_resources.scene_instance_count,
             max_compute_workgroups_per_dimension,
             0,
+            NO_RANGE.to_bits(),
         ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.second_pass_dispatch, 0);

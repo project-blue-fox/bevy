@@ -166,8 +166,8 @@ pub fn init_meshlet_pipelines(
         first_instance_cull: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("meshlet_first_instance_cull_pipeline".into()),
             layout: vec![first_instance_cull_bind_group_layout.clone()],
-            // [scene_instance_count, dispatch_width, first_instance]
-            immediate_size: 12,
+            // [scene_instance_count, dispatch_width, first_instance, range]
+            immediate_size: 16,
             shader: cull_instances.clone(),
             shader_defs: vec![
                 "MESHLET_INSTANCE_CULLING_PASS".into(),
@@ -180,8 +180,8 @@ pub fn init_meshlet_pipelines(
             ComputePipelineDescriptor {
                 label: Some("meshlet_no_occlusion_instance_cull_pipeline".into()),
                 layout: vec![first_instance_cull_bind_group_layout.clone()],
-                // [scene_instance_count, dispatch_width, first_instance]
-                immediate_size: 12,
+                // [scene_instance_count, dispatch_width, first_instance, range]
+                immediate_size: 16,
                 shader: cull_instances.clone(),
                 shader_defs: vec![
                     "MESHLET_INSTANCE_CULLING_PASS".into(),
@@ -195,8 +195,8 @@ pub fn init_meshlet_pipelines(
         second_instance_cull: pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("meshlet_second_instance_cull_pipeline".into()),
             layout: vec![second_instance_cull_bind_group_layout.clone()],
-            // [scene_instance_count, dispatch_width, first_instance]
-            immediate_size: 12,
+            // [scene_instance_count, dispatch_width, first_instance, range]
+            immediate_size: 16,
             shader: cull_instances,
             shader_defs: vec![
                 "MESHLET_INSTANCE_CULLING_PASS".into(),

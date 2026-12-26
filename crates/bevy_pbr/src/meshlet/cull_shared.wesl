@@ -69,6 +69,17 @@ fn normalize_plane(p: vec4<f32>) -> vec4<f32> {
     return p / length(p.xyz);
 }
 
+/// Whether the instance's box comes within `range` metres of the view's position.
+fn aabb_within_range(aabb: MeshletAabb, instance_id: u32, range: f32) -> bool {
+    let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
+    let center = (world_from_local * vec4(aabb.center, 1.0)).xyz;
+    let half_extent = abs(world_from_local[0].xyz) * aabb.half_extent.x
+        + abs(world_from_local[1].xyz) * aabb.half_extent.y
+        + abs(world_from_local[2].xyz) * aabb.half_extent.z;
+    let gap = max(abs(view.world_position - center) - half_extent, vec3(0.0));
+    return dot(gap, gap) <= range * range;
+}
+
 /// https://fgiesen.wordpress.com/2012/08/31/frustum-planes-from-the-projection-matrix/
 /// https://fgiesen.wordpress.com/2010/10/17/view-frustum-culling/
 fn aabb_in_frustum(aabb: MeshletAabb, instance_id: u32) -> bool {
