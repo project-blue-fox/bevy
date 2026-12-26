@@ -26,6 +26,7 @@ use bevy_ecs::{
 use bevy_image::ToExtents;
 use bevy_math::{UVec2, Vec4Swizzles};
 use bevy_render::{
+    camera::ExtractedCamera,
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
     sync_world::MainEntity,
@@ -884,6 +885,7 @@ pub fn prepare_meshlet_per_frame_resources(
             Has<CachedShadowView>,
             Has<RequestStandInGroups>,
             Option<&MainPassResolutionOverride>,
+            Option<&ExtractedCamera>,
         ),
         Without<NoMeshletRendering>,
     >,
@@ -967,6 +969,7 @@ pub fn prepare_meshlet_per_frame_resources(
         cached,
         wants_stand_in_groups,
         resolution_override,
+        camera,
     ) in &views
     {
         if matches!(light_entity, Some(LightEntity::Directional { .. }))
@@ -1229,11 +1232,15 @@ pub fn prepare_meshlet_per_frame_resources(
             }
         };
 
-        // Full size: the material shading passes draw into the view's full-size targets with the main
-        // pass's viewport, and this is their depth attachment.
+        // As large as the whole render target, of which the view may cover a part (split screen): the
+        // material shading passes draw into the target with the main pass's viewport, and this is their
+        // depth attachment.
+        let target_size = camera
+            .and_then(|camera| camera.physical_target_size)
+            .unwrap_or(view.viewport.zw());
         let material_depth = TextureDescriptor {
             label: Some("meshlet_material_depth"),
-            size: view.viewport.zw().to_extents(),
+            size: target_size.to_extents(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -1249,7 +1256,7 @@ pub fn prepare_meshlet_per_frame_resources(
                 &render_device,
                 TextureDescriptor {
                     label: Some("meshlet_stand_in_groups"),
-                    size: view.viewport.zw().to_extents(),
+                    size: target_size.to_extents(),
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: TextureDimension::D2,

@@ -9,40 +9,47 @@ import package::virtual_shadows::projection_bindings as view_bindings;
 @else
 import package::render::mesh_view_bindings as view_bindings;
 import package::virtual_shadows::types::{
-    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_RENDER, ENTRY_DYNAMIC, VirtualShadowLevel, level_for_distance,
-    page_slot, entry_index, pool_page_origin, level_depth,
+    PAGE_SIZE, ENTRY_PHYS_MASK, ENTRY_MAPPED, ENTRY_RENDER, ENTRY_DYNAMIC, level_for_distance, pool_page_origin,
+    level_depth,
 };
 import package::render::utils::interleaved_gradient_noise;
 import bevy_render::color_operations::hsv_to_rgb;
 import bevy_render::maths::PI_2;
 
-/// The page-table entry of virtual texel `texel` of level `level_index`, 0 when outside the region.
-fn texel_entry(level_index: u32, level: VirtualShadowLevel, texel: vec2<i32>) -> u32 {
-    let n = view_bindings::virtual_shadow.pages_per_side;
-    let size = i32(view_bindings::virtual_shadow.virtual_size);
-    if any(texel < vec2(0)) || any(texel >= vec2(size)) { return 0u; }
-    let page = level.origin_page + texel / i32(PAGE_SIZE);
-    return view_bindings::virtual_shadow_page_table[entry_index(level_index, page_slot(page, n), n)];
+// These functions run up to some dozens of times per pixel. They read single fields of a level through the
+// uniform: a level copied into a variable (with its matrix), or handed on as one, makes them several times
+// slower on Apple GPUs.
+
+/// The texel of level `level_index` at light-space position `xy`, counted from the light-space origin.
+fn texel_at(level_index: u32, xy: vec2<f32>) -> vec2<i32> {
+    return vec2<i32>(floor(xy / view_bindings::virtual_shadow.levels[level_index].texel_size));
 }
 
-/// The stored depth at virtual texel `texel`, from its page-table entry; -1 when unmapped.
+/// The page-table entry over texel `texel` (`texel_at`) of level `level_index`, 0 when outside its region.
+fn texel_entry(level_index: u32, texel: vec2<i32>) -> u32 {
+    let vsm = &view_bindings::virtual_shadow;
+    let n = (*vsm).pages_per_side;
+    let page = texel >> vec2(firstTrailingBit(PAGE_SIZE));
+    // A page before the region wraps to a large number.
+    let in_region = vec2<u32>(page - (*vsm).levels[level_index].origin_page);
+    if in_region.x >= n || in_region.y >= n { return 0u; }
+    // `page_slot` and `entry_index`, for a power of two.
+    let slot = vec2<u32>(page) & vec2(n - 1u);
+    return view_bindings::virtual_shadow_page_table[(level_index * n + slot.y) * n + slot.x];
+}
+
+/// The stored depth at texel `texel`, from its page-table entry; -1 when unmapped.
 fn texel_depth(entry: u32, texel: vec2<i32>) -> f32 {
     if (entry & ENTRY_MAPPED) == 0u { return -1.0; }
-    let in_page = vec2<u32>(texel % i32(PAGE_SIZE));
+    let in_page = vec2<u32>(texel) & vec2(PAGE_SIZE - 1u);
     let pool_texel = pool_page_origin(entry & ENTRY_PHYS_MASK, view_bindings::virtual_shadow.pool_columns) + in_page;
     return bitcast<f32>(textureLoad(view_bindings::virtual_shadow_pool, pool_texel, 0).r);
 }
 
-/// One comparison of the hard filter at virtual texel `texel`: 1 lit, 0 shadowed.
-fn tap_lit(
-    level_index: u32,
-    level: VirtualShadowLevel,
-    center: u32,
-    own: vec2<i32>,
-    texel: vec2<i32>,
-    receiver: f32,
-) -> f32 {
-    var stored = texel_depth(texel_entry(level_index, level, texel), texel);
+/// One comparison of the hard filter at texel `texel`: 1 lit, 0 shadowed. `center` is the page-table entry
+/// of the receiver's own texel `own`.
+fn tap_lit(level_index: u32, center: u32, own: vec2<i32>, texel: vec2<i32>, receiver: f32) -> f32 {
+    var stored = texel_depth(texel_entry(level_index, texel), texel);
     if stored < 0.0 {
         // A neighbour page without memory: use the receiver's own texel.
         stored = texel_depth(center, own);
@@ -50,22 +57,24 @@ fn tap_lit(
     return select(0.0, 1.0, receiver >= stored);
 }
 
-/// Hard shadow from one level: bilinear 2 x 2 comparison at virtual texel position `position`
-/// (fractional). -1 when the receiver's own page is not mapped, so the caller reads a coarser level.
-fn sample_level_hard(level_index: u32, level: VirtualShadowLevel, position: vec2<f32>, receiver: f32) -> f32 {
-    let center = texel_entry(level_index, level, vec2<i32>(floor(position)));
-    if (center & ENTRY_MAPPED) == 0u { return -1.0; }
-    let t = position - 0.5;
-    let base = vec2<i32>(floor(t));
+/// Hard shadow from one level: bilinear 2 x 2 comparison at light-space position `position`, whose page is
+/// mapped.
+fn sample_level_hard(level_index: u32, position: vec3<f32>) -> f32 {
+    let level = &view_bindings::virtual_shadow.levels[level_index];
+    let receiver = level_depth((*level).depth_anchor, (*level).depth_half_range, position.z);
+    let own = texel_at(level_index, position.xy);
+    let center = texel_entry(level_index, own);
+    // From the region's corner: far from the origin a large number would swallow the fraction.
+    let t = (position.xy - (*level).origin) / (*level).texel_size - 0.5;
+    let base = (*level).origin_page * i32(PAGE_SIZE) + vec2<i32>(floor(t));
     let f = fract(t);
     // Written out: FXC (DX12) cannot write a vector component by a loop counter without unrolling
     // this loop and the level loop around the call, which it then refuses (X3511).
-    let own = vec2<i32>(floor(position));
     let lit = vec4(
-        tap_lit(level_index, level, center, own, base, receiver),
-        tap_lit(level_index, level, center, own, base + vec2(1, 0), receiver),
-        tap_lit(level_index, level, center, own, base + vec2(0, 1), receiver),
-        tap_lit(level_index, level, center, own, base + vec2(1, 1), receiver),
+        tap_lit(level_index, center, own, base, receiver),
+        tap_lit(level_index, center, own, base + vec2(1, 0), receiver),
+        tap_lit(level_index, center, own, base + vec2(0, 1), receiver),
+        tap_lit(level_index, center, own, base + vec2(1, 1), receiver),
     );
     return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);
 }
@@ -80,12 +89,11 @@ const BASE_TEXELS: f32 = 2.0;
 fn occluder_height(level_index: u32, xy: vec2<f32>) -> f32 {
     let vsm = &view_bindings::virtual_shadow;
     for (var i = level_index; i < (*vsm).level_count; i += 1u) {
-        let level = (*vsm).levels[i];
-        let texel = vec2<i32>(floor((xy - level.origin) / level.texel_size));
-        let entry = texel_entry(i, level, texel);
+        let texel = texel_at(i, xy);
+        let entry = texel_entry(i, texel);
         if (entry & ENTRY_MAPPED) == 0u { continue; }
         let depth = texel_depth(entry, texel);
-        return level.depth_anchor + (depth - 0.5) * 2.0 * level.depth_half_range;
+        return (*vsm).levels[i].depth_anchor + (depth - 0.5) * 2.0 * (*vsm).levels[i].depth_half_range;
     }
     return -1e30;
 }
@@ -94,11 +102,10 @@ fn occluder_height(level_index: u32, xy: vec2<f32>) -> f32 {
 /// far from the receiver read coarser levels (as the ray probes do).
 fn level_for_reach(level_index: u32, reach: f32) -> u32 {
     let vsm = &view_bindings::virtual_shadow;
-    var level = level_index;
-    while level + 1u < (*vsm).level_count && (*vsm).levels[level].texel_size * 8.0 < reach {
-        level += 1u;
-    }
-    return level;
+    // Every level's texels are twice as large as those of the one before.
+    let ratio = reach / (8.0 * (*vsm).levels[level_index].texel_size);
+    if ratio <= 1.0 { return level_index; }
+    return min(level_index + u32(ceil(log2(ratio))), (*vsm).level_count - 1u);
 }
 
 /// What a ray finds at one height over the receiver.
@@ -161,12 +168,18 @@ fn ray_traced_visibility(
     var lit = 0u;
     // Pairs of opposite rays, each pair in a ring of its own of equal area, the outermost first.
     let pairs = (rays + 1u) / 2u;
+    var radius = 0.0;
+    var direction = vec2(0.0);
     for (var r = 0u; r < rays; r += 1u) {
-        let pair = r / 2u;
-        let ring = fract(noise * 7.0 + f32(pair) * 0.618034);
-        let radius = sqrt(1.0 - (f32(pair) + ring) / f32(pairs));
-        let angle = PI_2 * (noise + 0.5 * f32(r % 2u) + 0.5 * f32(pair) / f32(pairs));
-        let direction = radius * vec2(cos(angle), sin(angle));
+        if r % 2u == 0u {
+            let pair = r / 2u;
+            let ring = fract(noise * 7.0 + f32(pair) * 0.618034);
+            radius = sqrt(1.0 - (f32(pair) + ring) / f32(pairs));
+            let angle = PI_2 * (noise + 0.5 * f32(pair) / f32(pairs));
+            direction = radius * vec2(cos(angle), sin(angle));
+        } else {
+            direction = -direction;
+        }
         let shift = fract(noise * 13.0 + f32(r) * 0.5698);
         var hit = false;
         for (var k = 0u; k <= samples && !hit; k += 1u) {
@@ -277,35 +290,29 @@ fn fetch_virtual_shadow(
         (*vsm).virtual_size,
     );
     if first < 0 { return 1.0; }
-    for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
-        let level = (*vsm).levels[i];
-        let offset = shadow_normal_bias * level.texel_size * surface_normal
-            + shadow_depth_bias * direction_to_light;
-        let p = ((*vsm).light_from_world * vec4(frag_position.xyz + offset, 1.0)).xyz;
-        let position = (p.xy - level.origin) / level.texel_size;
-        // A penumbra narrower than the level's texels needs no rays (far receivers read coarse levels).
-        @if(!VIRTUAL_SHADOW_MASK)
-        if (*vsm).filter_rays > 0u
-                && (*vsm).tan_source_radius * (*vsm).ray_length >= 2.0 * level.texel_size {
-            // The receiver's own page decides the level; the rays fall back per probe.
-            if (texel_entry(i, level, vec2<i32>(floor(position))) & ENTRY_MAPPED) == 0u { continue; }
-            let light_normal = ((*vsm).light_from_world * vec4(surface_normal, 0.0)).xyz;
-            return ray_traced_visibility(i, p, light_normal, frag_coord_xy);
+    let light_normal = ((*vsm).light_from_world * vec4(surface_normal, 0.0)).xyz;
+    let towards_light = ((*vsm).light_from_world * vec4(shadow_depth_bias * direction_to_light, 0.0)).xyz;
+    // The finest level that holds the receiver's own page; the rays fall back per probe. The filters stay
+    // outside of this loop.
+    var level = u32(first);
+    var receiver = light;
+    for (; level < (*vsm).level_count; level += 1u) {
+        receiver = light + shadow_normal_bias * (*vsm).levels[level].texel_size * light_normal + towards_light;
+        if (texel_entry(level, texel_at(level, receiver.xy)) & ENTRY_MAPPED) != 0u { break; }
+    }
+    if level >= (*vsm).level_count { return 1.0; }
+@if(!VIRTUAL_SHADOW_MASK) {
+    // A penumbra narrower than the level's texels needs no rays (far receivers read coarse levels).
+    if (*vsm).tan_source_radius * (*vsm).ray_length >= 2.0 * (*vsm).levels[level].texel_size {
+        if (*vsm).filter_rays > 0u {
+            return ray_traced_visibility(level, receiver, light_normal, frag_coord_xy);
         }
-        @if(!VIRTUAL_SHADOW_MASK)
-        if (*vsm).filter_rays == 0u && (*vsm).filter_samples > 0u
-                && (*vsm).tan_source_radius * (*vsm).ray_length >= 2.0 * level.texel_size {
-            if (texel_entry(i, level, vec2<i32>(floor(position))) & ENTRY_MAPPED) == 0u { continue; }
-            let light_normal = ((*vsm).light_from_world * vec4(surface_normal, 0.0)).xyz;
-            return soft_visibility(i, p, light_normal, frag_coord_xy);
-        }
-        let receiver = level_depth(level.depth_anchor, level.depth_half_range, p.z);
-        let visibility = sample_level_hard(i, level, position, receiver);
-        if visibility >= 0.0 {
-            return visibility;
+        if (*vsm).filter_samples > 0u {
+            return soft_visibility(level, receiver, light_normal, frag_coord_xy);
         }
     }
-    return 1.0;
+}
+    return sample_level_hard(level, receiver);
 }
 
 /// The visibility of the light at the fragment `frag_coord_xy` (`@builtin(position).xy`) of an opaque
@@ -354,9 +361,9 @@ fn virtual_shadow_debug(output_color: vec3<f32>, light_color: vec3<f32>, frag_po
     if first >= 0 {
         color = vec3(1.0, 0.0, 1.0);
         for (var i = u32(first); i < (*vsm).level_count; i += 1u) {
-            let level = (*vsm).levels[i];
-            let texel = vec2<i32>(floor((light.xy - level.origin) / level.texel_size));
-            let entry = texel_entry(i, level, texel);
+            let level = &(*vsm).levels[i];
+            let texel = texel_at(i, light.xy);
+            let entry = texel_entry(i, texel);
             if (entry & ENTRY_MAPPED) == 0u { continue; }
             if mode == 1u {
                 // The level read; darker when a coarser level than the first stands in.
@@ -371,7 +378,7 @@ fn virtual_shadow_debug(output_color: vec3<f32>, light_color: vec3<f32>, frag_po
                 color = select(vec3(0.1, 0.9, 0.1), vec3(1.0, 0.1, 0.1), (entry & ENTRY_DYNAMIC) != 0u);
             } else {
                 let stored = texel_depth(entry, texel);
-                let receiver = level_depth(level.depth_anchor, level.depth_half_range, light.z);
+                let receiver = level_depth((*level).depth_anchor, (*level).depth_half_range, light.z);
                 if stored <= 0.0 {
                     color = vec3(0.1, 0.2, 1.0);
                 } else {

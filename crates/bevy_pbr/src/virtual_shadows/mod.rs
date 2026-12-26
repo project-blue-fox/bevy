@@ -58,7 +58,7 @@ use bevy_light::{
     DirectionalLight, ShadowCasterChanges, VirtualShadowFilter, VirtualShadowMap,
 };
 use bevy_log::{info_once, warn_once};
-use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3};
+use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec4Swizzles};
 use bevy_render::{
     render_resource::{binding_types::*, *},
     renderer::{
@@ -80,6 +80,8 @@ pub(crate) mod material_changes;
 #[cfg(test)]
 mod model;
 mod projection;
+#[cfg(test)]
+mod shader_tests;
 mod standard;
 mod timers;
 
@@ -204,6 +206,11 @@ impl Plugin for VirtualShadowMapPlugin {
             );
     }
 }
+
+/// Pixels per side of the tile of a `mark_depth` workgroup (`management.wesl`).
+const MARK_TILE: u32 = 16;
+/// Pages per side of the block of a `build_mask_blocks` workgroup (`management.wesl`).
+const MASK_BLOCK: u32 = 16;
 
 /// The timer label of the page management's depth marking (with the entry update before it).
 const MARK_DEPTH_LABEL: &str = "virtual_shadow_mark_depth";
@@ -597,7 +604,7 @@ pub struct VirtualShadowPipelines {
     allocate: CachedComputePipelineId,
     prepare_clear: CachedComputePipelineId,
     clear_pages: CachedComputePipelineId,
-    build_mask_base: CachedComputePipelineId,
+    build_mask_blocks: CachedComputePipelineId,
     build_mask_mip: CachedComputePipelineId,
 }
 
@@ -702,7 +709,7 @@ fn init_virtual_shadow_pipelines(
             vec![management_layout.clone(), clear_layout.clone()],
             vec!["CLEAR_PAGES".into()],
         ),
-        build_mask_base: pipeline("build_mask_base", m(), vec![]),
+        build_mask_blocks: pipeline("build_mask_blocks", m(), vec![]),
         build_mask_mip: pipeline("build_mask_mip", m(), vec!["BUILD_MASK_MIP".into()]),
         management_layout,
         mark_layout: mark_layout_single,
@@ -1248,13 +1255,20 @@ fn prepare_virtual_shadow_bind_groups(
     }
 }
 
+/// The pixels the main pass renders of a view: with a resolution override the prepass textures are larger, and
+/// a dispatch over them would start threads for pixels nobody drew.
+fn main_pass_size(view: &ExtractedView, resolution: Option<&MainPassResolutionOverride>) -> UVec2 {
+    resolution.map_or(view.viewport.zw(), |resolution| resolution.0)
+}
+
 /// Core3d: the page management passes of the camera's virtual shadow map.
 pub fn virtual_shadow_page_management(
     view: ViewQuery<(
         &VirtualShadowMapState,
         &VirtualShadowBindGroups,
         &ViewUniformOffset,
-        &ViewPrepassTextures,
+        &ExtractedView,
+        Option<&MainPassResolutionOverride>,
         &Msaa,
     )>,
     pipelines: Option<Res<VirtualShadowPipelines>>,
@@ -1266,7 +1280,8 @@ pub fn virtual_shadow_page_management(
         return;
     };
     let timers = timers.as_deref();
-    let (state, bind_groups, view_offset, prepass, msaa) = view.into_inner();
+    let (state, bind_groups, view_offset, extracted_view, resolution_override, msaa) =
+        view.into_inner();
     let get = |id| pipeline_cache.get_compute_pipeline(id);
     let (
         Some(update_entries),
@@ -1279,7 +1294,7 @@ pub fn virtual_shadow_page_management(
         Some(allocate),
         Some(prepare_clear),
         Some(clear_pages),
-        Some(build_mask_base),
+        Some(build_mask_blocks),
         Some(build_mask_mip),
     ) = (
         get(pipelines.update_entries),
@@ -1296,7 +1311,7 @@ pub fn virtual_shadow_page_management(
         get(pipelines.allocate),
         get(pipelines.prepare_clear),
         get(pipelines.clear_pages),
-        get(pipelines.build_mask_base),
+        get(pipelines.build_mask_blocks),
         get(pipelines.build_mask_mip),
     )
     else {
@@ -1305,7 +1320,8 @@ pub fn virtual_shadow_page_management(
     let gpu = &state.gpu;
     let entry_groups = state.entry_count.div_ceil(64);
     let pool_groups = state.settings.pool_pages.min(65535).div_ceil(64);
-    let depth_size = UVec2::new(prepass.size.width, prepass.size.height);
+    let mark_groups =
+        main_pass_size(extracted_view, resolution_override).map(|side| side.div_ceil(MARK_TILE));
 
     let encoder = ctx.command_encoder();
     encoder.push_debug_group("virtual_shadow_page_management");
@@ -1327,7 +1343,7 @@ pub fn virtual_shadow_page_management(
     steps.push((
         MARK_DEPTH_LABEL,
         mark_depth,
-        [depth_size.x.div_ceil(16), depth_size.y.div_ceil(16), 1],
+        [mark_groups.x, mark_groups.y, 1],
     ));
     steps.push((
         "virtual_shadow_collect_requests",
@@ -1398,11 +1414,12 @@ pub fn virtual_shadow_page_management(
             timestamp_writes: timed_compute_pass(timers, "virtual_shadow_render_mask"),
         });
         pass.set_bind_group(0, &bind_groups.management, &[]);
-        pass.set_pipeline(build_mask_base);
-        pass.dispatch_workgroups(entry_groups, 1, 1);
-        pass.set_pipeline(build_mask_mip);
         let n = state.settings.pages_per_side();
-        for mip in 1..=n.trailing_zeros() {
+        let blocks = n.div_ceil(MASK_BLOCK);
+        pass.set_pipeline(build_mask_blocks);
+        pass.dispatch_workgroups(blocks, blocks, state.settings.level_count);
+        pass.set_pipeline(build_mask_mip);
+        for mip in MASK_BLOCK.trailing_zeros() + 1..=n.trailing_zeros() {
             let cells = (n >> mip) * (n >> mip) * state.settings.level_count;
             pass.set_immediates(0, &mip.to_le_bytes());
             pass.dispatch_workgroups(cells.div_ceil(64), 1, 1);
@@ -1489,6 +1506,8 @@ fn map_virtual_shadow_stats(views: Query<&VirtualShadowMapState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_math::UVec4;
+    use bevy_render::view::RetainedViewEntity;
     use encase::ShaderType as _;
 
     /// A frame between two readbacks must not get lost: the numbers are those of the window since the
@@ -1502,6 +1521,26 @@ mod tests {
         state[24] = 5; // dropped since the last readback
         state[25] = 900; // most slots needed by one frame since the last readback
         assert_eq!(meshlet_numbers(&state), (900, 5, 2.0));
+    }
+
+    #[test]
+    fn the_screen_passes_cover_the_pixels_the_main_pass_renders() {
+        let view = ExtractedView {
+            retained_view_entity: RetainedViewEntity::new(Entity::PLACEHOLDER.into(), None, 0),
+            viewport: UVec4::new(8, 16, 3024, 1800),
+            world_from_view: Default::default(),
+            clip_from_view: Mat4::IDENTITY,
+            clip_from_world: None,
+            target_format: TextureFormat::Rgba16Float,
+            color_grading: Default::default(),
+            invert_culling: false,
+        };
+        assert_eq!(main_pass_size(&view, None), UVec2::new(3024, 1800));
+        let resolution = MainPassResolutionOverride(UVec2::new(2016, 1200));
+        assert_eq!(
+            main_pass_size(&view, Some(&resolution)),
+            UVec2::new(2016, 1200)
+        );
     }
 
     #[test]
