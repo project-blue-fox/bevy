@@ -53,8 +53,8 @@ use tracing::{error, warn};
 
 #[cfg(feature = "meshlet")]
 use crate::meshlet::{
-    prepare_material_meshlet_meshes_prepass, queue_material_meshlet_meshes, InstanceManager,
-    MeshletMesh3d,
+    prepare_material_meshlet_meshes_prepass, queue_material_meshlet_meshes,
+    track_meshlet_instance_materials, InstanceManager, MeshletMesh3d,
 };
 
 use alloc::sync::Arc;
@@ -184,6 +184,7 @@ impl Plugin for PrepassPlugin {
             Render,
             prepare_material_meshlet_meshes_prepass
                 .in_set(RenderSystems::QueueMeshes)
+                .after(track_meshlet_instance_materials)
                 .before(queue_material_meshlet_meshes)
                 .run_if(resource_exists::<InstanceManager>),
         );

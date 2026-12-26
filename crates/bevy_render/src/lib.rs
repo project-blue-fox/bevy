@@ -160,7 +160,11 @@ use std::sync::Mutex;
 pub struct RenderPlugin {
     pub render_creation: RenderCreation,
     /// If `true`, disables asynchronous pipeline compilation.
-    /// This has no effect on macOS, Wasm, iOS, or without the `multi_threaded` feature.
+    /// This has no effect on Wasm, or without the `multi_threaded` feature.
+    ///
+    /// The environment variable `BLUEFOX_PIPELINE_COMPILE=render` does the same, and
+    /// `BLUEFOX_PIPELINE_TASKS` sets how many pipelines compile at once in tasks (half of the cores
+    /// without it).
     pub synchronous_pipeline_compilation: bool,
     /// Debugging flags that can optionally be set when constructing the renderer.
     pub debug_flags: RenderDebugFlags,

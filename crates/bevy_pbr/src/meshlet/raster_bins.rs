@@ -18,11 +18,16 @@
 //! with one more pair of rasters, which place each cluster in the clipmap level it carries and write the
 //! pages under it (`MESHLET_VIRTUAL_SHADOW_RASTER`). A bin is ready when all seven pipelines and its
 //! bind group are; an instance whose bin is not ready is not drawn at all (in no view), rather than
-//! drawn without its mask.
+//! drawn without its mask. A changed material keeps the rasters it was drawn with until the new ones
+//! are compiled.
 
 use super::{
-    pipelines::MeshletPipelines, resource_manager::ResourceManager,
-    virtual_shadow::MeshletVirtualShadowPipelines, InstanceManager,
+    material_pipeline_prepare::{meshlet_materials, MeshletMaterialEntities},
+    material_readiness::{has_failed, MeshletMaterialVerdicts},
+    pipelines::MeshletPipelines,
+    resource_manager::ResourceManager,
+    virtual_shadow::MeshletVirtualShadowPipelines,
+    InstanceManager,
 };
 use crate::*;
 use bevy_asset::UntypedAssetId;
@@ -35,7 +40,7 @@ use bevy_material::{
     MaterialProperties,
 };
 use bevy_mesh::MeshVertexBufferLayouts;
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     erased_render_asset::ErasedRenderAssets, material_bind_groups::MaterialBindGroupAllocators,
     render_resource::*,
@@ -107,6 +112,25 @@ impl MaskedRasterPipelines {
             ]
             .into_iter()
             .all(|id| cache.get_compute_pipeline(id).is_some())
+    }
+
+    /// Whether one of the pipelines will not compile.
+    fn failed(&self, cache: &PipelineCache) -> bool {
+        [
+            self.hardware,
+            self.shadow_hardware,
+            self.shadow_hardware_unclipped,
+            self.virtual_shadow_hardware,
+        ]
+        .into_iter()
+        .any(|id| has_failed(cache.get_render_pipeline_state(id)))
+            || [
+                self.software,
+                self.shadow_software,
+                self.virtual_shadow_software,
+            ]
+            .into_iter()
+            .any(|id| has_failed(cache.get_compute_pipeline_state(id)))
     }
 }
 
@@ -192,12 +216,17 @@ pub fn prepare_meshlet_raster_bins(
     meshlet_pipelines: Res<MeshletPipelines>,
     virtual_shadow_pipelines: Res<MeshletVirtualShadowPipelines>,
     instance_manager: Res<InstanceManager>,
+    on_their_way: Res<MeshletMaterialEntities>,
+    render_material_instances: Res<RenderMaterialInstances>,
+    mut verdicts: ResMut<MeshletMaterialVerdicts>,
+    // The rasters each material drew its mask with last.
+    mut drawn: Local<HashMap<UntypedAssetId, MaskedRasterPipelines>>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
 ) {
     let raster_bins = raster_bins.as_mut();
     raster_bins.bins.clear();
     raster_bins.material_bins.clear();
-    if instance_manager.scene_instance_count == 0 {
+    if instance_manager.scene_instance_count == 0 && on_their_way.0.is_empty() {
         return;
     }
 
@@ -214,9 +243,16 @@ pub fn prepare_meshlet_raster_bins(
         );
 
     let mut table = RasterBinTable::default();
-    // The materials of the meshlet instances (standard meshes need no bins), in a fixed order so the
-    // bins keep their numbers from frame to frame.
-    let mut material_ids: Vec<UntypedAssetId> = instance_manager.materials().collect();
+    // The materials of the meshlet instances and of the meshes on their way there (standard meshes
+    // need no bins), in a fixed order so the bins keep their numbers from frame to frame.
+    let in_scene: HashSet<UntypedAssetId> = instance_manager.materials().collect();
+    let mut material_ids: Vec<UntypedAssetId> = meshlet_materials(
+        in_scene.iter().copied(),
+        &on_their_way,
+        &render_material_instances,
+    )
+    .into_iter()
+    .collect();
     material_ids.sort_unstable();
 
     for material_id in material_ids {
@@ -250,8 +286,16 @@ pub fn prepare_meshlet_raster_bins(
             .and_then(|allocator| allocator.get(material.binding.group))
             .and_then(|group| group.bind_group().map(|bind_group| (*bind_group).clone()));
         // Every raster must be ready: the cull sends a bin's clusters to either, in every view.
+        // While the pipelines of a changed material compile, it keeps the ones it was drawn with:
+        // the rasters do not depend on the view, so their bindings are the same.
+        let wanted = pipelines;
+        let pipelines = wanted
+            .filter(|pipelines| pipelines.ready(&pipeline_cache))
+            .or_else(|| drawn.get(&material_id).copied())
+            .filter(|pipelines| pipelines.ready(&pipeline_cache));
         let bin = match (pipelines, bind_group) {
-            (Some(pipelines), Some(bind_group)) if pipelines.ready(&pipeline_cache) => {
+            (Some(pipelines), Some(bind_group)) if in_scene.contains(&material_id) => {
+                drawn.insert(material_id, pipelines);
                 let (bin, new) = table.bin((pipelines.hardware, bind_group.id()));
                 if new {
                     raster_bins.bins.push(MeshletRasterBin {
@@ -261,7 +305,16 @@ pub fn prepare_meshlet_raster_bins(
                 }
                 Some(bin)
             }
-            _ => None,
+            // On its way: the rasters are built, no bin is needed yet.
+            (Some(_), Some(_)) => continue,
+            (None, Some(_)) if wanted.is_none_or(|wanted| wanted.failed(&pipeline_cache)) => {
+                verdicts.failed.insert(material_id);
+                None
+            }
+            _ => {
+                verdicts.waiting.insert(material_id);
+                None
+            }
         };
         raster_bins.material_bins.insert(material_id, bin);
     }
