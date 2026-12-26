@@ -82,6 +82,16 @@ fn rasterize_cluster(
     var vertex_2 = viewport_vertices[vertex_ids[0]];
     let packed_ids = (cluster_id << 7u) | triangle_id;
 
+    // The pixels whose centres lie in the triangle's bounding box. Most triangles of a fine cut are smaller
+    // than a pixel and have none, so this comes before all other setup.
+    let min_pixel = max(ceil(min(vertex_0.xy, min(vertex_1.xy, vertex_2.xy)) - 0.5), vec2(0.0));
+    let max_pixel = min(floor(max(vertex_0.xy, max(vertex_1.xy, vertex_2.xy)) - 0.5), view.main_pass_viewport.zw - 1.0);
+    if any(min_pixel > max_pixel) { return; }
+    let min_x = min_pixel.x;
+    let min_y = min_pixel.y;
+    let max_x = max_pixel.x;
+    let max_y = max_pixel.y;
+
     // Face culling as the material's pipeline would cull on the standard path: a positive area is
     // a counter-clockwise (front) face (`viewport_vertices` has y down and the vertices are taken in
     // reverse order). Back faces are dropped, front faces for `Face::Front` materials, none for
@@ -107,18 +117,8 @@ fn rasterize_cluster(
     let z_x = dot(vertices_z, w_x);
     let z_y = dot(vertices_z, w_y);
 
-    // Compute triangle bounding box
-    var min_x = floor(min3(vertex_0.x, vertex_1.x, vertex_2.x));
-    var min_y = floor(min3(vertex_0.y, vertex_1.y, vertex_2.y));
-    var max_x = ceil(max3(vertex_0.x, vertex_1.x, vertex_2.x));
-    var max_y = ceil(max3(vertex_0.y, vertex_1.y, vertex_2.y));
-    min_x = max(min_x, 0.0);
-    min_y = max(min_y, 0.0);
-    max_x = min(max_x, view.main_pass_viewport.z - 1.0);
-    max_y = min(max_y, view.main_pass_viewport.w - 1.0);
-
     // Setup initial triangle equations
-    let starting_pixel = vec2(min_x, min_y) + 0.5;
+    let starting_pixel = min_pixel + 0.5;
     var w_row = vec3(
         edge_function(vertex_1.xy, vertex_2.xy, starting_pixel),
         edge_function(vertex_2.xy, vertex_0.xy, starting_pixel),

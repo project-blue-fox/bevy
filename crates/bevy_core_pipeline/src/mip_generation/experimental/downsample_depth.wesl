@@ -349,15 +349,19 @@ fn load_mip_0(x: u32, y: u32) -> f32 {
 ///
 /// `st` should be in texels, not in the [0, 1] range like UVs. That is, `st` is
 /// `uv * textureDimensions(mip_0).xy`.
+///
+/// `shift` is where the depth starts in a texel: the visibility buffer of a camera is 64 bits wide with the
+/// depth in the high word, so the shift comes before the cut to 32 bits.
 @if(MESHLET)
 fn load_mip_0_meshlet(st: vec2<f32>, shift: u32) -> vec4<f32> {
     let st0 = vec2<u32>(floor(st - 0.5));
-    let st1 = st0 + 1u;
+    // The last texel of an odd size has no neighbour, and the pipeline runs without bounds checks.
+    let st1 = min(st0 + 1u, textureDimensions(mip_0).xy - 1u);
     return vec4<f32>(
-        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st0.x, st0.y)).r) >> shift),
-        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st0.x, st1.y)).r) >> shift),
-        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st1.x, st0.y)).r) >> shift),
-        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st1.x, st1.y)).r) >> shift)
+        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st0.x, st0.y)).r >> shift)),
+        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st0.x, st1.y)).r >> shift)),
+        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st1.x, st0.y)).r >> shift)),
+        bitcast<f32>(u32(textureLoad(mip_0, vec2<u32>(st1.x, st1.y)).r >> shift))
     );
 }
 

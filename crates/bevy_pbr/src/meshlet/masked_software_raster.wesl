@@ -173,6 +173,12 @@ fn begin_masked_triangle(
     let vertex_0 = masked_viewport_vertices[vertex_ids[2]];
     var vertex_1 = masked_viewport_vertices[vertex_ids[1]];
     var vertex_2 = masked_viewport_vertices[vertex_ids[0]];
+
+    // The pixels whose centres lie in the bounding box, first as in the opaque software raster.
+    let min_pixel = max(ceil(min(vertex_0.xy, min(vertex_1.xy, vertex_2.xy)) - 0.5), vec2(0.0));
+    let max_pixel = min(floor(max(vertex_0.xy, max(vertex_1.xy, vertex_2.xy)) - 0.5), viewport_size - 1.0);
+    if any(min_pixel > max_pixel) { return false; }
+
     let uv_0 = masked_vertex_uvs[vertex_ids[2]];
     var uv_1 = masked_vertex_uvs[vertex_ids[1]];
     var uv_2 = masked_vertex_uvs[vertex_ids[0]];
@@ -215,31 +221,22 @@ fn begin_masked_triangle(
     (*triangle).z_x = dot(vertices_z, w_x);
     (*triangle).z_y = dot(vertices_z, w_y);
 
-    // Bounding box
-    var min_x = floor(min3(vertex_0.x, vertex_1.x, vertex_2.x));
-    var min_y = floor(min3(vertex_0.y, vertex_1.y, vertex_2.y));
-    var max_x = ceil(max3(vertex_0.x, vertex_1.x, vertex_2.x));
-    var max_y = ceil(max3(vertex_0.y, vertex_1.y, vertex_2.y));
-    min_x = max(min_x, 0.0);
-    min_y = max(min_y, 0.0);
-    max_x = min(max_x, viewport_size.x - 1.0);
-    max_y = min(max_y, viewport_size.y - 1.0);
-    (*triangle).min_x = min_x;
-    (*triangle).max_x = max_x;
-    (*triangle).max_y = max_y;
+    (*triangle).min_x = min_pixel.x;
+    (*triangle).max_x = max_pixel.x;
+    (*triangle).max_y = max_pixel.y;
 
     // Scanline setup (each row's x interval from the edges, as the opaque raster's wide triangles)
     let edge_012 = -w_x;
     (*triangle).open_edge = edge_012 < vec3(0.0);
     (*triangle).inverse_edge = select(1.0 / edge_012, vec3(1e8), edge_012 == vec3(0.0));
 
-    let starting_pixel = vec2(min_x, min_y) + 0.5;
+    let starting_pixel = min_pixel + 0.5;
     (*triangle).w_row = vec3(
         edge_function(vertex_1.xy, vertex_2.xy, starting_pixel),
         edge_function(vertex_2.xy, vertex_0.xy, starting_pixel),
         edge_function(vertex_0.xy, vertex_1.xy, starting_pixel),
     );
-    (*triangle).y = min_y;
+    (*triangle).y = min_pixel.y;
     begin_row(triangle);
     return true;
 }
