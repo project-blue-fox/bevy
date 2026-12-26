@@ -367,11 +367,15 @@ fn light_bounds(aabb: MeshletAabb, world_from_local: mat4x4<f32>) -> vec4<f32> {
 
 /// Whether a box touches a page of `level_index` with one of `class_bits`.
 fn box_needs_render(aabb: MeshletAabb, world_from_local: mat4x4<f32>, level_index: u32, class_bits: u32) -> bool {
-    let level = vsm.levels[level_index];
-    let bounds = light_bounds(aabb, world_from_local);
-    let page_size = level.texel_size * f32(PAGE_SIZE);
-    let lo = vec2<i32>(floor(bounds.xy / page_size)) - level.origin_page;
-    let hi = vec2<i32>(floor(bounds.zw / page_size)) - level.origin_page;
+    return bounds_need_render(light_bounds(aabb, world_from_local), level_index, class_bits);
+}
+
+/// `box_needs_render` for the light-space bounds of a box (`light_bounds`).
+fn bounds_need_render(bounds: vec4<f32>, level_index: u32, class_bits: u32) -> bool {
+    let level = &vsm.levels[level_index];
+    let page_size = (*level).texel_size * f32(PAGE_SIZE);
+    let lo = vec2<i32>(floor(bounds.xy / page_size)) - (*level).origin_page;
+    let hi = vec2<i32>(floor(bounds.zw / page_size)) - (*level).origin_page;
     let last = i32(vsm.pages_per_side) - 1;
     if any(hi < vec2(0)) || any(lo > vec2(last)) {
         return false;
@@ -523,7 +527,9 @@ fn cull_instances(
     var travel = 0.0;
     if sways { travel = box_travel(aabb, instance_id); }
     for (var level = 0u; level < vsm.level_count; level += 1u) {
-        if dynamic {
+        // The rectangles of the pages to mark cost more than this look at a few cells of the mask, which
+        // leaves out most levels.
+        if dynamic && bounds_need_render(bounds, level, MASK_REQUESTED) {
             var interval = 1u;
             if sways {
                 interval = redraw_interval(travel, vsm.levels[level].texel_size, vsm.animated_caster_texels);
@@ -532,7 +538,7 @@ fn cull_instances(
             mark_dynamic(level, pages.a, interval);
             mark_dynamic(level, pages.b, interval);
         }
-        if box_needs_render(aabb, transform, level, class_bits) {
+        if bounds_need_render(bounds, level, class_bits) {
             atomicAdd(&state.instance_entries, 1u);
             push_bvh_node(true, InstancedOffset(instance_id | (level << LEVEL_SHIFT), root));
         }
