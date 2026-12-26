@@ -19,13 +19,33 @@ use bevy_mesh::{
     Mesh, MeshAttributeCompressionFlags, MeshVertexBufferLayout, MeshVertexBufferLayoutRef,
     MeshVertexBufferLayouts,
 };
-use bevy_platform::collections::{HashMap, HashSet};
+use bevy_platform::collections::HashMap;
 use bevy_render::{camera::ExtractedCamera, erased_render_asset::ErasedRenderAssets};
 use bevy_render::{
     camera::TemporalJitter, material_bind_groups::MaterialBindGroupAllocators, render_resource::*,
     view::ExtractedView,
 };
 use bevy_utils::default;
+
+/// The pipelines queued so far. Material keys that differ can specialize to the same pipeline,
+/// which is compiled once.
+#[derive(Default)]
+pub struct DistinctPipelines(Vec<(RenderPipelineDescriptor, CachedRenderPipelineId)>);
+
+impl DistinctPipelines {
+    fn queue(
+        &mut self,
+        descriptor: RenderPipelineDescriptor,
+        queue: impl FnOnce(RenderPipelineDescriptor) -> CachedRenderPipelineId,
+    ) -> CachedRenderPipelineId {
+        if let Some((_, id)) = self.0.iter().find(|(known, _)| *known == descriptor) {
+            return *id;
+        }
+        let id = queue(descriptor.clone());
+        self.0.push((descriptor, id));
+        id
+    }
+}
 
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_main_opaque_pass`](`super::meshlet_main_opaque_pass`).
 #[derive(Component, Deref, DerefMut, Default)]
@@ -40,12 +60,12 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     // (e.g. `StandardMaterial` with and without a normal map), so the first material of a type must not
     // decide the pipeline for all others.
     mut cache: Local<HashMap<ErasedMaterialPipelineKey, (CachedRenderPipelineId, Option<Face>)>>,
+    mut distinct: Local<DistinctPipelines>,
     pipeline_cache: Res<PipelineCache>,
     material_pipeline: Res<MaterialPipeline>,
     mesh_pipeline: Res<MeshPipeline>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     meshlet_pipelines: Res<MeshletPipelines>,
-    render_material_instances: Res<RenderMaterialInstances>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
     sun_transmittance: Option<Res<SunTransmittance>>,
@@ -178,12 +198,10 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             None,
         );
 
-        for material_id in render_material_instances
-            .instances
-            .values()
-            .map(|instance| instance.asset_id)
-            .collect::<HashSet<_>>()
-        {
+        // Those of the meshlet instances: nothing else is drawn with these pipelines, and a
+        // standard mesh's material would compile one for nobody. So a mesh swapped to meshlets while
+        // it is on screen is left out for the frames its first such pipeline compiles.
+        for material_id in instance_manager.materials().collect::<Vec<_>>() {
             let Some(material) = render_materials.get(material_id) else {
                 continue;
             };
@@ -270,7 +288,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                     zero_initialize_workgroup_memory: false,
                 };
 
-                let pipeline_id = pipeline_cache.queue_render_pipeline(pipeline_descriptor);
+                let pipeline_id = distinct.queue(pipeline_descriptor, |descriptor| {
+                    pipeline_cache.queue_render_pipeline(descriptor)
+                });
                 cache.insert(erased_key, (pipeline_id, cull_mode));
                 (pipeline_id, cull_mode)
             };
@@ -310,12 +330,12 @@ pub fn prepare_material_meshlet_meshes_prepass(
     // (e.g. `StandardMaterial` with and without a normal map), so the first material of a type must not
     // decide the pipeline for all others.
     mut cache: Local<HashMap<ErasedMaterialPipelineKey, (CachedRenderPipelineId, Option<Face>)>>,
+    mut distinct: Local<DistinctPipelines>,
     pipeline_cache: Res<PipelineCache>,
     prepass_pipeline: Res<PrepassPipeline>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     meshlet_pipelines: Res<MeshletPipelines>,
-    render_material_instances: Res<RenderMaterialInstances>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
     mut views: Query<
         (
@@ -351,12 +371,10 @@ pub fn prepare_material_meshlet_meshes_prepass(
             None,
         );
 
-        for material_id in render_material_instances
-            .instances
-            .values()
-            .map(|instance| instance.asset_id)
-            .collect::<HashSet<_>>()
-        {
+        // Those of the meshlet instances: nothing else is drawn with these pipelines, and a
+        // standard mesh's material would compile one for nobody. So a mesh swapped to meshlets while
+        // it is on screen is left out for the frames its first such pipeline compiles.
+        for material_id in instance_manager.materials().collect::<Vec<_>>() {
             let Some(material) = render_materials.get(material_id) else {
                 continue;
             };
@@ -471,7 +489,9 @@ pub fn prepare_material_meshlet_meshes_prepass(
                     ..default()
                 };
 
-                let pipeline_id = pipeline_cache.queue_render_pipeline(pipeline_descriptor);
+                let pipeline_id = distinct.queue(pipeline_descriptor, |descriptor| {
+                    pipeline_cache.queue_render_pipeline(descriptor)
+                });
                 cache.insert(erased_key, (pipeline_id, cull_mode));
                 (pipeline_id, cull_mode)
             };
@@ -536,4 +556,29 @@ pub(super) fn fake_vertex_buffer_layout(
         },
         MeshAttributeCompressionFlags::empty(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_descriptors_are_queued_once() {
+        let mut distinct = DistinctPipelines::default();
+        let mut queued = 0;
+        let mut queue = |label: &'static str| {
+            let descriptor = RenderPipelineDescriptor {
+                label: Some(label.into()),
+                ..default()
+            };
+            distinct.queue(descriptor, |_| {
+                queued += 1;
+                CachedRenderPipelineId::new(queued)
+            })
+        };
+        let (first, same, other) = (queue("a"), queue("a"), queue("b"));
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        assert_eq!(queued, 2);
+    }
 }

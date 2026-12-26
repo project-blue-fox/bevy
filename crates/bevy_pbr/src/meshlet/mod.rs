@@ -1,10 +1,10 @@
 //! Render high-poly 3d meshes using an efficient GPU-driven method. See [`MeshletPlugin`] and [`MeshletMesh`] for details.
 
+#[cfg(feature = "meshlet_processor")]
+mod aggregate;
 mod assembly;
 mod assembly_manager;
 mod assembly_wind;
-#[cfg(feature = "meshlet_processor")]
-mod aggregate;
 mod asset;
 mod capacity;
 #[cfg(feature = "meshlet_processor")]
@@ -419,6 +419,7 @@ impl Plugin for MeshletPlugin {
                         .before(queue_material_meshlet_meshes),
                     prepare_material_meshlet_meshes_main_opaque_pass
                         .in_set(RenderSystems::QueueMeshes)
+                        .after(track_meshlet_instance_materials)
                         .before(queue_material_meshlet_meshes),
                 ),
             )
