@@ -836,6 +836,8 @@ pub fn early_gpu_preprocess(
     let all_views =
         gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
 
+    let can_cull = preprocess_pipelines.bin_pipelines_are_loaded(&pipeline_cache);
+
     // Run the compute passes.
     for view_entity in all_views {
         let Ok((view, bind_groups, view_uniform_offset, no_indirect_drawing, occlusion_culling)) =
@@ -843,6 +845,11 @@ pub fn early_gpu_preprocess(
         else {
             continue;
         };
+
+        if !no_indirect_drawing && !can_cull {
+            // This will happen while the pipelines are being compiled and is fine.
+            continue;
+        }
 
         let Some(bind_groups) = bind_groups else {
             continue;
@@ -1052,6 +1059,10 @@ pub fn late_gpu_preprocess(
         // This will happen while the pipeline is being compiled and is fine.
         return;
     };
+
+    if !preprocess_pipelines.bin_pipelines_are_loaded(&pipeline_cache) {
+        return;
+    }
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -1392,6 +1403,22 @@ pub(crate) fn run_build_indirect_parameters(
 }
 
 impl PreprocessPipelines {
+    /// Whether bin unpacking and uniform allocation are compiled.
+    ///
+    /// GPU culling must not run without them: uniform allocation resets the instance counts that
+    /// culling increments, so the counts would grow from frame to frame and culling would write past
+    /// the end of the output buffer.
+    pub(crate) fn bin_pipelines_are_loaded(&self, pipeline_cache: &PipelineCache) -> bool {
+        [
+            self.bin_unpacking.pipeline_id,
+            self.uniform_allocation.local_scan.pipeline_id_local_scan,
+            self.uniform_allocation.global_scan.pipeline_id_global_scan,
+            self.uniform_allocation.fan.pipeline_id_fan,
+        ]
+        .into_iter()
+        .all(|id| id.is_some_and(|id| pipeline_cache.get_compute_pipeline(id).is_some()))
+    }
+
     /// Returns true if the preprocessing and indirect parameters pipelines have
     /// been loaded or false otherwise.
     pub(crate) fn pipelines_are_loaded(
@@ -1411,13 +1438,7 @@ impl PreprocessPipelines {
                 // Without bin unpacking and uniform allocation the bins never reach the mesh
                 // preprocessing shaders, and a draw that runs before they are compiled draws
                 // nothing. Both exist only with culling.
-                let compiled = |id: Option<CachedComputePipelineId>| {
-                    id.is_some_and(|id| pipeline_cache.get_compute_pipeline(id).is_some())
-                };
-                compiled(self.bin_unpacking.pipeline_id)
-                    && compiled(self.uniform_allocation.local_scan.pipeline_id_local_scan)
-                    && compiled(self.uniform_allocation.global_scan.pipeline_id_global_scan)
-                    && compiled(self.uniform_allocation.fan.pipeline_id_fan)
+                self.bin_pipelines_are_loaded(pipeline_cache)
                     && self
                         .early_gpu_occlusion_culling_preprocess
                         .is_loaded(pipeline_cache)

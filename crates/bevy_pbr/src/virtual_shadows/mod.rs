@@ -62,8 +62,8 @@ use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec4Swizzles};
 use bevy_render::{
     render_resource::{binding_types::*, *},
     renderer::{
-        PendingCommandBuffers, RenderContext, RenderDevice, RenderGraph, RenderGraphSystems,
-        RenderQueue, ViewQuery,
+        PendingCommandBuffers, RenderAdapter, RenderContext, RenderDevice, RenderGraph,
+        RenderGraphSystems, RenderQueue, ViewQuery,
     },
     settings::WgpuFeatures,
     sync_world::RenderEntity,
@@ -611,15 +611,23 @@ pub struct VirtualShadowPipelines {
 fn init_virtual_shadow_pipelines(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
+    render_adapter: Res<RenderAdapter>,
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    if !render_device
-        .features()
-        .contains(WgpuFeatures::TEXTURE_ATOMIC)
+    // The pages are cleared through a read-write `R32Uint` texture, which some devices with texture
+    // atomics lack (the iOS simulator).
+    let clears_pages = render_adapter
+        .get_texture_format_features(TextureFormat::R32Uint)
+        .flags
+        .contains(TextureFormatFeatureFlags::STORAGE_READ_WRITE);
+    if !clears_pages
+        || !render_device
+            .features()
+            .contains(WgpuFeatures::TEXTURE_ATOMIC)
     {
         warn_once!(
-            "Virtual shadow maps need 32-bit texture atomics, which this device lacks: \
+            "Virtual shadow maps need 32-bit texture atomics and read-write storage textures, which this device lacks: \
              directional lights keep their shadow cascades"
         );
         return;
