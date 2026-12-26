@@ -140,6 +140,13 @@ impl<const FACES: u8> KeptArray<FACES> {
         FACES & !record.valid
     }
 
+    /// The views of `light` are gone: none of its faces runs any more. Their maps stay.
+    fn forget_views(&mut self, light: MainEntity) {
+        if let Some(record) = self.lights.get_mut(&light) {
+            record.rooted = 0;
+        }
+    }
+
     /// Whether every face of `light` holds a map.
     pub(crate) fn complete(&self, light: MainEntity) -> bool {
         self.lights
@@ -153,6 +160,14 @@ impl<const FACES: u8> KeptArray<FACES> {
 pub struct KeptShadowLayers {
     pub(crate) cubes: KeptArray<ALL_FACES>,
     pub(crate) spots: KeptArray<1>,
+}
+
+impl KeptShadowLayers {
+    /// [`KeptArray::forget_views`], for a light of either kind.
+    pub(crate) fn forget_views(&mut self, light: MainEntity) {
+        self.cubes.forget_views(light);
+        self.spots.forget_views(light);
+    }
 }
 
 fn is_compiling(state: &CachedPipelineState) -> bool {
@@ -366,6 +381,17 @@ mod tests {
         layers.draw(light(2), 0, 0);
         layers.draw(light(1), 0, 0);
         assert!(layers.complete(light(1)));
+    }
+
+    #[test]
+    fn a_light_that_loses_its_views_runs_no_face_and_keeps_its_maps() {
+        let mut layers = KeptShadowLayers::default();
+        layers.cubes.begin_frame(TextureId::new());
+        layers.cubes.draw(light(1), 0, ALL_FACES);
+        layers.cubes.lights.get_mut(&light(1)).unwrap().rooted = 0b11;
+        layers.forget_views(light(1));
+        assert_eq!(layers.cubes.lights[&light(1)].rooted, 0);
+        assert!(layers.cubes.complete(light(1)));
     }
 
     #[test]

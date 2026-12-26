@@ -18,6 +18,7 @@ import package::meshlet::bindings::{
 };
 import package::meshlet::cull_shared::{
     aabb_in_frustum,
+    aabb_within_range,
     dispatch_x,
     dispatch_rows,
     linear_workgroup,
@@ -66,6 +67,8 @@ fn cull_instances(
     // Visibility and frustum cull, but only in the first pass
     @if(MESHLET_FIRST_CULLING_PASS)
     if should_cull_instance(instance_aabb.visibility_slot) || !aabb_in_frustum(aabb, instance_id) { return; }
+    @if(MESHLET_FIRST_CULLING_PASS)
+    if constants.range > 0.0 && !aabb_within_range(aabb, instance_id, constants.range) { return; }
 
     // If we pass, try occlusion culling
     // If this instance was occluded, push it to the second pass to check against this frame's HZB

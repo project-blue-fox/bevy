@@ -8,8 +8,9 @@
 //! left, moved or changed ([`ShadowCasterChanges`]). Colour and intensity do not count, so a
 //! flickering flame redraws nothing.
 //!
-//! [`PointShadowFaceBudget`] bounds the faces drawn in one frame; a stale face that has to wait shows
-//! its old map.
+//! [`PointShadowFaceBudget`] bounds the faces of still casters drawn in one frame; a stale face that
+//! has to wait shows its old map. A face with a moving caster never waits: its shadow would lag
+//! behind it.
 //!
 //! Casters that deform without moving (skinned, morphed, [`DynamicShadowCaster`]) count as changed
 //! in every frame. Casters animated only in a shader (wind) count as still and keep the pose of the
@@ -62,6 +63,10 @@ impl Default for PointShadowSlots {
 /// and waits: the lights that look largest from the camera go first, and a face that has waited
 /// [`Self::PATIENCE`] frames goes before all others. Without a limit (the default) every stale face
 /// of a light in view is drawn at once.
+///
+/// Faces that a moving caster touches this frame (skinned, morphed, [`DynamicShadowCaster`]) are
+/// drawn whatever the budget says, so their number can exceed it. They count against it, but one
+/// other stale face is drawn beside them in every frame. A budget of 0 draws nothing.
 #[derive(Resource, Reflect, Clone, Copy, Debug, PartialEq)]
 #[reflect(Resource, Default, Clone, PartialEq)]
 pub struct PointShadowFaceBudget(pub u32);
@@ -199,6 +204,8 @@ pub fn faces_touched(
 struct Candidate {
     light: Entity,
     face: usize,
+    /// A moving caster touches it this frame: it does not wait.
+    moving: bool,
     /// Frames it has waited, if it has waited long enough to go first; else 0.
     overdue: u32,
     /// How large the light looks from the camera.
@@ -377,19 +384,28 @@ pub fn update_kept_point_shadows(
             light.state = Some(state);
             light.dirty = all;
         }
-        for world_box in changes.all().chain(&deforming) {
+        let touched = |world_box: &WorldBox| match (frusta, frustum) {
+            (Some(frusta), _) if !light.spot => {
+                faces_touched(frusta, position, state.range, world_box)
+            }
+            (_, Some(frustum)) if light.spot => {
+                u8::from(map_touched(frustum, position, state.range, world_box))
+            }
+            _ => 0,
+        };
+        let mut moving = 0;
+        for world_box in changes.dynamic_boxes.iter().chain(&deforming) {
+            if moving == all {
+                break;
+            }
+            moving |= touched(world_box);
+        }
+        light.dirty |= moving;
+        for world_box in &changes.boxes {
             if light.dirty == all {
                 break;
             }
-            light.dirty |= match (frusta, frustum) {
-                (Some(frusta), _) if !light.spot => {
-                    faces_touched(frusta, position, state.range, world_box)
-                }
-                (_, Some(frustum)) if light.spot => {
-                    u8::from(map_touched(frustum, position, state.range, world_box))
-                }
-                _ => 0,
-            };
+            light.dirty |= touched(world_box);
         }
 
         if light.slot != PointShadowFaces::NO_SLOT && in_view.contains(&entity) {
@@ -400,6 +416,7 @@ pub fn update_kept_point_shadows(
                     candidates.push(Candidate {
                         light: entity,
                         face,
+                        moving: moving & (1 << face) != 0,
                         overdue: if waited >= PointShadowFaceBudget::PATIENCE {
                             waited
                         } else {
@@ -412,21 +429,29 @@ pub fn update_kept_point_shadows(
         }
     }
 
-    // Those that have waited longest first, then those of the lights that look largest. Faces of
-    // one light stay together: a map is shown only once all six are drawn.
+    // Those with a moving caster first, then those that have waited longest, then those of the
+    // lights that look largest. Faces of one light stay together: a map is shown only once all six
+    // are drawn.
     candidates.sort_unstable_by(|a, b| {
-        b.overdue
-            .cmp(&a.overdue)
+        b.moving
+            .cmp(&a.moving)
+            .then(b.overdue.cmp(&a.overdue))
             .then(b.score.total_cmp(&a.score))
             .then(a.light.cmp(&b.light))
             .then(a.face.cmp(&b.face))
     });
+    // All moving ones, and at least one other so that they cannot starve the still ones.
+    let moving = candidates.iter().filter(|c| c.moving).count();
+    let allowed = match budget.0 {
+        0 => 0,
+        budget => moving.saturating_add((budget as usize).saturating_sub(moving).max(1)),
+    };
     let mut drawn = EntityHashMap::<u8>::default();
     for (index, candidate) in candidates.iter().enumerate() {
         let Some(light) = kept.0.get_mut(&candidate.light) else {
             continue;
         };
-        if index < budget.0 as usize {
+        if index < allowed {
             *drawn.entry(candidate.light).or_default() |= 1 << candidate.face;
             light.dirty &= !(1 << candidate.face);
             light.waited[candidate.face] = 0;

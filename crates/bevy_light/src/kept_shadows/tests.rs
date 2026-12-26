@@ -1,5 +1,8 @@
 use super::*;
-use crate::{collect_shadow_caster_changes, update_point_light_frusta, update_spot_light_frusta};
+use crate::{
+    collect_shadow_caster_changes, update_point_light_frusta, update_spot_light_frusta,
+    NotShadowCaster,
+};
 use bevy_app::{App, Update};
 use bevy_camera::visibility::{SetViewVisibility, ViewVisibility, VisibleEntities};
 use bevy_math::Vec3;
@@ -344,6 +347,114 @@ fn the_nearest_and_largest_light_is_drawn_first() {
     assert_eq!(scene.frame(), [0, 0, 0]);
 }
 
+impl Scene {
+    /// A moving caster on a diagonal from `light`: it reaches three faces of that cube.
+    fn add_hero(&mut self, light: Vec3) -> Entity {
+        let hero = self.add_crate(light + Vec3::splat(3.0));
+        self.app
+            .world_mut()
+            .entity_mut(hero)
+            .insert(DynamicShadowCaster);
+        hero
+    }
+}
+
+#[test]
+fn the_faces_of_a_moving_caster_never_wait_for_the_budget() {
+    let mut scene = Scene::new(&[Vec3::ZERO]);
+    scene.add_hero(Vec3::ZERO);
+    scene.budget(1);
+    scene.frame();
+    for _ in 0..6 {
+        scene.frame();
+    }
+    for _ in 0..3 {
+        assert_eq!(faces_in(&scene.frame()), 3);
+        assert_eq!(scene.stats().faces_waiting, 0);
+    }
+}
+
+#[test]
+fn a_still_change_is_drawn_in_the_same_frame_beside_a_moving_caster() {
+    let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0]);
+    scene.add_hero(Vec3::X * 5.0);
+    let door = scene.add_crate(Vec3::X * 44.0);
+    scene.budget(2);
+    for _ in 0..12 {
+        scene.frame();
+    }
+    scene
+        .app
+        .world_mut()
+        .entity_mut(door)
+        .insert(GlobalTransform::from_xyz(44.0, 0.5, 0.0));
+    let frame = scene.frame();
+    assert_eq!((frame[0].count_ones(), frame[1]), (3, mask(&[POS_X])));
+}
+
+#[test]
+fn what_changes_a_shadow_draws_its_face_again() {
+    let mut scene = Scene::new(&[Vec3::ZERO]);
+    scene.frame();
+    let here = Vec3::new(4.0, 0.0, 0.0);
+    let face = [mask(&[POS_X])];
+    // A model streams in.
+    let model = scene.add_crate(here);
+    assert_eq!(scene.frame(), face);
+    assert_eq!(scene.frame(), [0]);
+    // Its level changes: other bounds.
+    scene
+        .app
+        .world_mut()
+        .get_mut::<Aabb>(model)
+        .unwrap()
+        .half_extents = Vec3A::splat(0.3);
+    assert_eq!(scene.frame(), face);
+    // It is hidden, and shown again.
+    for visibility in [InheritedVisibility::HIDDEN, InheritedVisibility::VISIBLE] {
+        scene.app.world_mut().entity_mut(model).insert(visibility);
+        assert_eq!(scene.frame(), face);
+        assert_eq!(scene.frame(), [0]);
+    }
+    // It stops casting.
+    scene
+        .app
+        .world_mut()
+        .entity_mut(model)
+        .insert(NotShadowCaster);
+    assert_eq!(scene.frame(), face);
+    // The light's own settings.
+    let light = scene.lights[0];
+    scene
+        .app
+        .world_mut()
+        .get_mut::<PointLight>(light)
+        .unwrap()
+        .shadow_map_near_z = 0.3;
+    assert_eq!(scene.frame(), [ALL_FACES]);
+    scene
+        .app
+        .world_mut()
+        .get_mut::<PointLight>(light)
+        .unwrap()
+        .range += 1.0;
+    assert_eq!(scene.frame(), [ALL_FACES]);
+    // The size of the maps.
+    scene
+        .app
+        .world_mut()
+        .resource_mut::<PointLightShadowMap>()
+        .size /= 2;
+    assert_eq!(scene.frame(), [ALL_FACES]);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(light)
+        .insert(RenderLayers::from_layers(&[0, 1]));
+    assert_eq!(scene.frame(), [ALL_FACES]);
+    assert_eq!(scene.frame(), [0]);
+}
+
 #[test]
 fn a_face_that_waits_is_drawn_within_a_bound_beside_a_moving_caster() {
     let mut scene = Scene::new(&[Vec3::X * 5.0, Vec3::X * 40.0]);
@@ -356,10 +467,11 @@ fn a_face_that_waits_is_drawn_within_a_bound_beside_a_moving_caster() {
         .insert(DynamicShadowCaster);
     scene.budget(6);
     let mut far = 0u8;
-    // What a face waits before it goes first, plus the frames for all faces.
-    for _ in 0..=PointShadowFaceBudget::PATIENCE + 2 {
+    // The moving caster takes the whole budget; one still face a frame goes on beside it.
+    for _ in 0..6 {
         let frame = scene.frame();
-        assert!(faces_in(&frame) <= 6, "{frame:?}");
+        assert_eq!(frame[0], ALL_FACES);
+        assert_eq!(frame[1].count_ones(), 1, "{frame:?}");
         far |= frame[1];
     }
     assert_eq!(far, ALL_FACES);
