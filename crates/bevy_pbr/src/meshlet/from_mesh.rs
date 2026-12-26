@@ -1,3 +1,4 @@
+use crate::meshlet::aggregate;
 use crate::meshlet::asset::{MeshletAabb, MeshletAabbErrorOffset, MeshletCullData};
 
 use super::{
@@ -49,6 +50,10 @@ const LOST_AREA_SHARE: f32 = 0.1;
 /// every level (see [`lock_outline`]). With more, it is made of strips and loose pieces.
 const OUTLINE_SHARE: f32 = 0.5;
 
+/// Thin parts ([`MeshletBuildOptions::aggregate_thin_parts`]): a simplification that keeps less than
+/// this share of a group's surface is replaced by rhombi.
+const THIN_AREA_KEPT: f32 = 0.98;
+
 /// Default vertex position quantization factor for use with [`MeshletMesh::from_mesh`].
 ///
 /// Snaps vertices to the nearest 1/16th of a centimeter (1/2^4).
@@ -85,6 +90,14 @@ pub struct MeshletBuildOptions {
     /// it replaces, as cards with a normal per triangle would not simplify. The finest level keeps
     /// the normals of the mesh.
     pub preserve_card_area: bool,
+    /// For closed meshes of thin parts (grass tufts, bushes). Collapsing edges keeps thin parts or
+    /// takes their surface away, so their levels stay large far into the distance. With this option a
+    /// group whose simplification fails or takes surface away becomes a level of another kind: the
+    /// surface that faces one way in a cell of a grid becomes one rhombus of its area, with cells as
+    /// small as leave about half the triangles. Half the cell is the error of that level, so the area
+    /// of the mesh stays and a rhombus is a few LOD thresholds large where it is drawn. Groups that
+    /// simplification keeps are not touched. Not used together with [`Self::preserve_card_area`].
+    pub aggregate_thin_parts: bool,
 }
 
 impl MeshletMesh {
@@ -314,6 +327,40 @@ impl MeshletMesh {
                     simplified = Some((joined.indices, joined.error));
                     moved = joined.vertices;
                 }
+                // Thin parts get a level of rhombi where simplification fails or takes surface away
+                // (parts that lose a little on every level are gone after a few).
+                let thin = options.aggregate_thin_parts && !options.preserve_card_area;
+                let lost = thin
+                    && simplified.as_ref().is_none_or(|(kept, _)| {
+                        let position = |index: &u32| {
+                            let at = index
+                                .checked_sub(NEW_VERTEX)
+                                .map_or(*index, |new| moved[new as usize].position_of);
+                            let at = at as usize * vertex_stride;
+                            bytemuck::pod_read_unaligned::<Vec3>(&vertex_buffer[at..at + 12])
+                        };
+                        let after: f32 = kept
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|[a, b, c]| {
+                                let a = position(a);
+                                (position(b) - a).cross(position(c) - a).length() * 0.5
+                            })
+                            .sum();
+                        after
+                            < triangle_area(&indices, &vertex_buffer, vertex_stride)
+                                * THIN_AREA_KEPT
+                    });
+                let rhombi = lost
+                    .then(|| aggregate::half(&corners(&indices, &vertex_buffer, vertex_stride)))
+                    .flatten();
+                if let Some(rhombi) = rhombi {
+                    group.parent_error = group.meshlets.iter().fold(rhombi.error, |error, &id| {
+                        error.max(cull_data[id as usize].error)
+                    });
+                    return Ok((group, rhombi.indices, Vec::new(), rhombi.vertices));
+                }
                 let Some((simplified_group_indices, mut group_error)) = simplified else {
                     // Couldn't simplify the group enough
                     return Err(group);
@@ -326,20 +373,38 @@ impl MeshletMesh {
                 }
                 group.parent_error = group_error;
 
-                Ok((group, simplified_group_indices, moved))
+                Ok((group, simplified_group_indices, moved, Vec::new()))
             });
 
             // Append the new vertices of each group (serial): of the cards that grow, and of the solid
             // triangles that reach over a chart's edge.
             let mut grown = Vec::with_capacity(simplified.len());
             for result in simplified {
-                let (mut group, mut indices, moved) = match result {
+                let (mut group, mut indices, moved, rhombi) = match result {
                     Ok(ok) => ok,
                     Err(group) => {
                         grown.push(Err(group));
                         continue;
                     }
                 };
+                if !rhombi.is_empty() {
+                    let first_new = (vertex_buffer.len() / vertex_stride) as u32;
+                    for (i, vertex) in rhombi.iter().enumerate() {
+                        vertex_buffer.extend_from_slice(bytemuck::cast_slice(&vertex.to_floats()));
+                        position_only_vertex_remap.push(first_new + i as u32);
+                        vertex_locks.push(false);
+                        position_user_locks.push(false);
+                    }
+                    if let Some(protected) = &mut protected {
+                        protected.resize(position_only_vertex_remap.len(), false);
+                    }
+                    for index in &mut indices {
+                        *index += first_new;
+                    }
+                    // Rhombi share no vertex with one another: their meshlets go by place, as cards do.
+                    grown.push(Ok((group, indices, true)));
+                    continue;
+                }
                 if let Some(protected) = &mut protected {
                     let first_new = (vertex_buffer.len() / vertex_stride) as u32;
                     for vertex in &moved {
@@ -403,11 +468,11 @@ impl MeshletMesh {
                         group.parent_error += growth.extra_error;
                     }
                 }
-                grown.push(Ok((group, indices)));
+                grown.push(Ok((group, indices, options.preserve_card_area)));
             }
             let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
             let simplified = grown.par_chunk_map(AsyncComputeTaskPool::get(), 1, |_, grown| {
-                let (group, indices) = match &grown[0] {
+                let (group, indices, by_place) = match &grown[0] {
                     Ok(ok) => ok,
                     Err(group) => return Err(group.clone()),
                 };
@@ -418,7 +483,7 @@ impl MeshletMesh {
                         &vertices,
                         &position_only_vertex_remap,
                         Some((group.lod_bounds, group.parent_error)),
-                        options.preserve_card_area,
+                        *by_place,
                     ),
                 ))
             });
@@ -1271,6 +1336,20 @@ fn weld_card_vertices(
         }
     }
     welded
+}
+
+/// The triangles of `indices` with their positions, normals and UVs.
+fn corners(
+    indices: &[u32],
+    vertex_buffer: &[u8],
+    vertex_stride: usize,
+) -> Vec<[aggregate::Vertex; 3]> {
+    let vertex = |index: u32| {
+        let at = index as usize * vertex_stride;
+        aggregate::Vertex::from_floats(bytemuck::pod_read_unaligned(&vertex_buffer[at..at + 32]))
+    };
+    let triangles = indices.as_chunks::<3>().0.iter();
+    triangles.map(|triangle| triangle.map(vertex)).collect()
 }
 
 /// A new index buffer into the mesh vertex data combining all meshlet data in the group, with the
@@ -2962,9 +3041,11 @@ mod tests {
             &[],
             MeshletBuildOptions {
                 preserve_card_area: true,
+                ..Default::default()
             },
         )
-        .unwrap().flat()
+        .unwrap()
+        .flat()
     }
 
     #[test]
@@ -3094,7 +3175,8 @@ mod tests {
         let build = || {
             baked_bytes(
                 &MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                    .unwrap().flat(),
+                    .unwrap()
+                    .flat(),
             )
         };
         let expected = build();
@@ -3512,9 +3594,11 @@ mod tests {
                 &[],
                 MeshletBuildOptions {
                     preserve_card_area: cards,
+                    ..Default::default()
                 },
             )
-            .unwrap().flat()
+            .unwrap()
+            .flat()
         };
         let (plain, cards) = (build(false), build(true));
         let plain_cuts = cut_areas(&plain);
@@ -3616,7 +3700,8 @@ mod tests {
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
             &locks,
         )
-        .unwrap().flat();
+        .unwrap()
+        .flat();
         let errors = meshlets.lod_errors();
         assert_eq!(errors[0], 0.0);
         assert!(errors.len() > 3 && errors.is_sorted(), "{errors:?}");
@@ -3699,7 +3784,8 @@ mod tests {
             let mesh = moved(&grid(), 100.0, offset);
             let meshlets =
                 MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
-                    .unwrap().flat();
+                    .unwrap()
+                    .flat();
             let level_0 = ((SIDE - 1) * (SIDE - 1) * 2).div_ceil(128);
             assert!(meshlets.meshlets.len() > level_0, "it simplifies");
         }
@@ -3833,7 +3919,9 @@ mod tests {
     fn a_meshlet_of_only_degenerate_triangles_builds() {
         AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
         let mesh = with_degenerate_strip(&moved(&grid(), 1.0, Vec3::new(1000.0, 0.0, 0.0)), 126);
-        MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR).unwrap().flat();
+        MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)
+            .unwrap()
+            .flat();
     }
 
     /// `side` x `side` bumpy patches of 8 x 8 quads (one cluster each) with a gap between them: pieces
@@ -3880,7 +3968,8 @@ mod tests {
             &patch_field(8),
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
         )
-        .unwrap().flat();
+        .unwrap()
+        .flat();
         // The group of every finest cluster, from the BVH leaves: its parent error and its size.
         let mut groups = 0;
         for node in mesh.bvh.iter() {
@@ -4000,7 +4089,8 @@ mod tests {
             MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
             locks,
         )
-        .unwrap().flat()
+        .unwrap()
+        .flat()
     }
 
     #[test]
@@ -4091,7 +4181,8 @@ mod tests {
                 t.map(|v| {
                     *ids.entry((v, chart)).or_insert_with(|| {
                         let middle = cell as f32 / 2.0;
-                        let step = |k: usize, first: usize| (k as f32 - middle) - (first * cell) as f32;
+                        let step =
+                            |k: usize, first: usize| (k as f32 - middle) - (first * cell) as f32;
                         at.push(positions[v].to_array());
                         normal.push(normals[v].to_array());
                         let uv = chart_center(chart)
@@ -4170,7 +4261,11 @@ mod tests {
             if t.iter().any(|&v| v >= NEW_VERTEX) {
                 let [a, b, c] = t.map(position);
                 let area = (b - a).cross(c - a).length() * 0.5;
-                assert!(joined.error >= area.sqrt(), "{} for {area} m2", joined.error);
+                assert!(
+                    joined.error >= area.sqrt(),
+                    "{} for {area} m2",
+                    joined.error
+                );
             }
         }
     }
@@ -4302,6 +4397,86 @@ mod tests {
             }
         }
         solid(positions, normals, uvs, indices)
+    }
+
+    #[test]
+    fn thin_parts_that_get_stuck_get_far_levels_of_their_area() {
+        let mesh = brush(400);
+        AsyncComputeTaskPool::get_or_init(Default::default);
+        let build = |aggregate_thin_parts| {
+            MeshletMesh::from_mesh_with_options(
+                &mesh,
+                MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+                &[],
+                MeshletBuildOptions {
+                    aggregate_thin_parts,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .flat()
+        };
+        let cut = |flat: &FlatMeshletMesh, max_error: f32| {
+            let (mesh, _) = flat.coarse_mesh(max_error);
+            let positions = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let indices: Vec<usize> = mesh.indices().unwrap().iter().collect();
+            let area: f32 = indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[a, b, c]| {
+                    let a = Vec3::from(positions[a]);
+                    (Vec3::from(positions[b]) - a)
+                        .cross(Vec3::from(positions[c]) - a)
+                        .length()
+                        * 0.5
+                })
+                .sum();
+            (indices.len() / 3, area)
+        };
+        let (plain, far) = (build(false), build(true));
+        // Below the first far level both are the same surface.
+        assert_eq!(cut(&plain, 0.0), cut(&far, 0.0));
+        let (plain_triangles, plain_area) = cut(&plain, f32::MAX);
+        let (far_triangles, far_area) = cut(&far, f32::MAX);
+        assert!(
+            far_triangles * 4 < plain_triangles,
+            "{far_triangles} of {plain_triangles} triangles"
+        );
+        // And no surface is lost on the way: at most what the simplification before it lost.
+        assert!(
+            far_area >= plain_area * 0.95,
+            "{far_area} of {plain_area} m2"
+        );
+        // A level is only drawn where its error is small on screen.
+        let errors = far.lod_errors();
+        assert!(errors.iter().any(|&e| e > 0.05), "{errors:?}");
+    }
+
+    #[test]
+    fn a_surface_that_simplification_keeps_gets_no_rhombi() {
+        AsyncComputeTaskPool::get_or_init(Default::default);
+        let mesh = grid();
+        let build = |aggregate_thin_parts| {
+            let options = MeshletBuildOptions {
+                aggregate_thin_parts,
+                ..Default::default()
+            };
+            let flat = MeshletMesh::from_mesh_with_options(&mesh, 4, &[], options)
+                .unwrap()
+                .flat();
+            // The finest levels, which the builder reaches without getting stuck.
+            flat.lod_errors()
+                .into_iter()
+                .take(3)
+                .map(|error| flat.coarse_mesh(error).0.indices().unwrap().len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(build(false), build(true));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 mod assembly;
 mod assembly_manager;
 mod assembly_wind;
+#[cfg(feature = "meshlet_processor")]
+mod aggregate;
 mod asset;
 mod capacity;
 #[cfg(feature = "meshlet_processor")]
@@ -26,6 +28,8 @@ mod random_pages;
 mod raster_bins;
 mod requests;
 mod resource_manager;
+#[cfg(test)]
+mod shader_tests;
 mod shadow_changes;
 #[cfg(test)]
 mod test_device;
