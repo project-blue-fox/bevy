@@ -102,6 +102,8 @@ var<immediate> constants: Constants;
 @group(1) @binding(0) var<storage, read> instance_raster_bins: array<u32>;
 @group(1) @binding(1) var<storage, read_write> masked_bins: MeshletRasterBins;
 @group(1) @binding(2) var<storage, read_write> masked_staging: array<InstancedOffset>;
+/// As `raster_rects`, by the slot of `masked_staging`.
+@group(1) @binding(3) var<storage, read_write> masked_rects: array<vec2<u32>>;
 
 /// Resets the counters and the indirect arguments.
 @compute
@@ -613,7 +615,17 @@ fn cull_clusters(
     let texels = (bounds.zw - bounds.xy) / vsm.levels[level].texel_size;
     let raster_bin = instance_raster_bins[instance_id];
     if raster_bin != 0u {
-        queue_masked_cluster(raster_bin, entry, all(texels <= vec2(64.0)));
+        if all(texels <= vec2(64.0)) {
+            queue_masked_cluster(raster_bin, entry, true, vec4(0u));
+            return;
+        }
+        let rects = render_rects(level, bounds, page_class(instance_id));
+        if all(rects.a.zw >= rects.a.xy) {
+            queue_masked_cluster(raster_bin, entry, false, rects.a);
+        }
+        if all(rects.b.zw >= rects.b.xy) {
+            queue_masked_cluster(raster_bin, entry, false, rects.b);
+        }
         return;
     }
     var slot: u32;
@@ -653,9 +665,8 @@ fn cull_clusters(
 
 /// Queues a cluster of a masked material for its bin's software or hardware raster. The clipmap level has
 /// the top bits of `instance_id`, so the flag goes into `offset` (meshlet indices stay far below 2^31).
-/// The hardware raster draws it over its whole footprint (no `raster_rects`): the fragments of pages that
-/// are not rendered write nothing.
-fn queue_masked_cluster(bin: u32, entry: InstancedOffset, software: bool) {
+/// `rect`: the pages a hardware raster's draw has to cover, as for the opaque clusters.
+fn queue_masked_cluster(bin: u32, entry: InstancedOffset, software: bool, rect: vec4<u32>) {
     let slot = atomicAdd(&masked_bins.staging_count, 1u);
     if slot >= arrayLength(&masked_staging) {
         atomicAdd(&state.dropped, 1u);
@@ -667,6 +678,9 @@ fn queue_masked_cluster(bin: u32, entry: InstancedOffset, software: bool) {
         atomicAdd(&masked_bins.bins[bin].software_count, 1u);
     } else {
         atomicAdd(&masked_bins.bins[bin].count, 1u);
+        if slot < arrayLength(&masked_rects) {
+            masked_rects[slot] = pack_rect(rect);
+        }
     }
 }
 

@@ -11,8 +11,7 @@
 
 use super::{
     instance_manager::InstanceManager, meshlet_mesh_manager::MeshletMeshManager,
-    page_state::MeshletPages,
-    raster_bins::MeshletRasterBins, resource_manager::ResourceManager,
+    page_state::MeshletPages, raster_bins::MeshletRasterBins, resource_manager::ResourceManager,
 };
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_render::{
@@ -40,13 +39,16 @@ impl VirtualShadowBinPipelines {
         let write = || storage_buffer_sized(false, None);
         let cull_layout = BindGroupLayoutDescriptor::new(
             "meshlet_virtual_shadow_cull_bins_layout",
-            &BindGroupLayoutEntries::sequential(ShaderStages::COMPUTE, (read(), write(), write())),
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (read(), write(), write(), write()),
+            ),
         );
         let bins_layout = BindGroupLayoutDescriptor::new(
             "meshlet_virtual_shadow_bins_layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::COMPUTE,
-                (write(), read(), read(), write()),
+                (write(), read(), read(), write(), read(), write()),
             ),
         );
         let args_layout = BindGroupLayoutDescriptor::new(
@@ -85,6 +87,9 @@ pub(crate) struct VirtualShadowBinInputs<'a> {
     pub(crate) state: &'a Buffer,
     pub(crate) software_count: &'a Buffer,
     pub(crate) raster_clusters: &'a Buffer,
+    pub(crate) raster_rects: &'a Buffer,
+    /// `raster_rects` of the clusters in the staging queue, by their slot there.
+    pub(crate) masked_rects: &'a Buffer,
     pub(crate) pool_view: &'a TextureView,
     pub(crate) view: BindingResource<'a>,
 }
@@ -146,6 +151,7 @@ impl VirtualShadowBinResources {
                 instance_raster_bins.clone(),
                 masked_bins.as_entire_binding(),
                 staging.as_entire_binding(),
+                inputs.masked_rects.as_entire_binding(),
             )),
         );
         let draws = bins.has_masked_bins().then(|| {
@@ -174,6 +180,8 @@ impl VirtualShadowBinResources {
                         instance_raster_bins,
                         staging.as_entire_binding(),
                         inputs.raster_clusters.as_entire_binding(),
+                        inputs.masked_rects.as_entire_binding(),
+                        inputs.raster_rects.as_entire_binding(),
                     )),
                 ),
                 args_bind_group: device.create_bind_group(

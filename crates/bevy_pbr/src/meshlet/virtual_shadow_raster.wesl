@@ -26,14 +26,11 @@ import package::render::mesh_functions::mesh_position_local_to_world;
 import package::meshlet::virtual_shadow_pages::{
     LEVEL_SHIFT, INSTANCE_MASK, vsm, caster_world_from_local, draw_level, write_depth, write_fragment_depth,
 };
-import package::virtual_shadows::types::PAGE_SIZE;
+@if(VSM_CLIP_DISTANCES)
+import package::meshlet::virtual_shadow_pages::page_clip_distances;
 
 @if(VSM_CLIP_DISTANCES)
 enable clip_distances;
-
-/// The pages each hardware-rasterized cluster covers (`pack_rect` in `virtual_shadow_cull.wesl`), by
-/// its draw instance.
-@group(1) @binding(2) var<storage, read> raster_rects: array<vec2<u32>>;
 
 var<immediate> rightmost_slot: u32;
 
@@ -129,20 +126,6 @@ struct FragmentInput {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) level: u32,
     @location(1) depth: f32,
-}
-
-/// Distances of the level's clip position `clip` inside the pages the hardware-rasterized cluster
-/// `hw_index` has to cover, in texels (negative outside); unclipped past `raster_rects`.
-fn page_clip_distances(hw_index: u32, clip: vec2<f32>) -> array<f32, 4> {
-    if hw_index >= arrayLength(&raster_rects) {
-        return array(1.0, 1.0, 1.0, 1.0);
-    }
-    let packed = raster_rects[hw_index];
-    let lo = vec2<f32>(vec2(packed.x & 0xffffu, packed.x >> 16u) * PAGE_SIZE);
-    let hi = vec2<f32>((vec2(packed.y & 0xffffu, packed.y >> 16u) + 1u) * PAGE_SIZE);
-    // The level's texel, row 0 at the top, as the fragment addresses it.
-    let texel = vec2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5) * f32(vsm.virtual_size);
-    return array(texel.x - lo.x, hi.x - texel.x, texel.y - lo.y, hi.y - texel.y);
 }
 
 @vertex

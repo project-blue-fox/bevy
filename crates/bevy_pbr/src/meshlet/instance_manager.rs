@@ -1,6 +1,8 @@
 use super::{
     capacity::{MeshletCapacityReport, MeshletInstanceStats},
     instance_slots::{DepthCounts, SlotBuffer, SlotCapacity, SlotChanges, SlotTable},
+    material_pipeline_prepare::MeshletMaterialEntities,
+    material_readiness::{MeshletMaterialReadiness, MeshletMaterialVerdicts},
     meshlet_mesh_manager::MeshletMeshManager,
     page_state::{MeshletPageBudget, MeshletPages},
     raster_bins::MeshletRasterBins,
@@ -141,6 +143,9 @@ pub struct InstanceManager {
     material_slots: HashMap<UntypedAssetId, u32>,
     /// What the instances of each material got the last time: refreshed when it changes.
     material_states: HashMap<UntypedAssetId, MaterialSlotState>,
+    /// Materials the passes cannot shade yet: their instances are in no view
+    /// (see [`super::material_readiness`]).
+    unshadable: HashSet<UntypedAssetId>,
     /// `RenderMaterialInstances::current_change_tick` at the last refresh.
     material_tick_seen: u32,
     /// Materials whose pipeline does not cull back faces, found by the material prepare systems,
@@ -228,6 +233,8 @@ struct SlotState {
     caster_box: Option<WorldBox>,
     /// How often the material changed the shape of its shadow in place ([`ShadowCutoutChanges`]).
     cutout_changes: u32,
+    /// In no view because its material cannot be shaded, at the last refresh.
+    unshadable: bool,
 }
 
 impl SlotState {
@@ -241,6 +248,7 @@ impl SlotState {
         material: None,
         caster_box: None,
         cutout_changes: 0,
+        unshadable: false,
     };
 }
 
@@ -250,6 +258,7 @@ struct MaterialSlotState {
     bin: Option<Option<u32>>,
     binding_slot: Option<u32>,
     face_flags: Option<u32>,
+    unshadable: bool,
 }
 
 /// What extraction takes from an instance.
@@ -321,6 +330,7 @@ impl InstanceManager {
             material_ids_present_in_scene: HashSet::default(),
             material_slots: HashMap::default(),
             material_states: HashMap::default(),
+            unshadable: HashSet::default(),
             material_tick_seen: 0,
             material_face_flags: HashMap::default(),
         }
@@ -426,6 +436,7 @@ impl InstanceManager {
             material: state.material,
             caster_box,
             cutout_changes: state.cutout_changes,
+            unshadable: state.unshadable,
         };
         self.instances[index].0 = entity;
         self.extracted_slots.push(slot);
@@ -606,6 +617,27 @@ impl InstanceManager {
         self.material_face_flags.insert(material_asset_id, flags);
     }
 
+    /// The entities whose meshlet mesh is still loading: they have no instance yet.
+    pub(crate) fn loading(&self) -> impl Iterator<Item = MainEntity> + '_ {
+        self.pending.iter().copied()
+    }
+
+    /// The materials whose instances are in no view until the passes can shade them.
+    pub(crate) fn set_unshadable(&mut self, materials: impl Iterator<Item = UntypedAssetId>) {
+        self.unshadable.clear();
+        self.unshadable.extend(materials);
+    }
+
+    /// The instances of the materials in `materials`.
+    pub(crate) fn instances_of<'a>(
+        &'a self,
+        materials: impl Iterator<Item = &'a UntypedAssetId>,
+    ) -> u32 {
+        materials
+            .filter_map(|material| self.material_slots.get(material))
+            .sum()
+    }
+
     /// One more than the highest material ID handed out (ID 0 is no material).
     pub fn material_id_count(&self) -> u32 {
         self.next_material_id + 1
@@ -693,9 +725,8 @@ impl InstanceManager {
         render_material_bindings: &RenderMaterialBindings,
         cutout_changes: &HashSet<UntypedAssetId>,
     ) {
-        // The prepare systems ask for the materials of the entities visible this frame (standard
-        // meshes come and go with the camera): a material keeps its ID while a meshlet instance
-        // uses it, or else while it is asked for.
+        // A material keeps its ID while a meshlet instance uses it, or else while the prepare
+        // systems ask for it: those of hidden, loading and marked meshes.
         let requested = mem::take(&mut self.material_ids_requested);
         let free_material_ids = &mut self.free_material_ids;
         let material_slots = &self.material_slots;
@@ -720,6 +751,7 @@ impl InstanceManager {
                     .get(material)
                     .map(|binding| u32::from(binding.slot)),
                 face_flags: self.material_face_flags.get(material).map(MeshFlags::bits),
+                unshadable: self.unshadable.contains(material),
             };
             if let Some(id) = state.id {
                 self.material_ids_present_in_scene.insert(id);
@@ -790,6 +822,13 @@ impl InstanceManager {
         let mut material_id = 0;
         let mut binding_slot = 0;
         let mut flags = state.flags;
+        // Drawn but not shaded, it would be a flat blank shape that casts a shadow.
+        let unshadable = state
+            .material
+            .is_some_and(|material| self.unshadable.contains(&material));
+        if unshadable {
+            layers = RenderLayers::none();
+        }
         if let Some(material) = state.material {
             // Masked materials rasterize through their bin (`raster_bins.rs`), in every view. One
             // whose bin is not ready is not drawn at all (no render layer), rather than drawn
@@ -811,7 +850,8 @@ impl InstanceManager {
 
         // The bin and the material decide the shape of a masked instance's shadow: virtual shadow map
         // pages drawn while the bin was not ready (no shadow), before the material was prepared (an
-        // opaque shadow), with its old binding or with its old cutoff or texture are drawn again.
+        // opaque shadow), with its old binding or with its old cutoff or texture are drawn again, and so
+        // are pages drawn without an instance that could not be shaded.
         let old_bin = *self.instance_raster_bins.get(slot);
         let old_binding_slot = self
             .instance_uniforms
@@ -823,12 +863,14 @@ impl InstanceManager {
                 || state
                     .material
                     .is_some_and(|material| cutout_changes.contains(&material))
+                || unshadable != state.unshadable
                 || masked
                     && (self.instances[index].1 != layers || binding_slot != old_binding_slot))
         {
             self.shadow_box_changes.push(caster_box);
         }
 
+        self.slot_states[index].unshadable = unshadable;
         let effective = &mut self.instances[index];
         if effective.1 != layers || effective.2 != casting {
             effective.1 = layers;
@@ -893,7 +935,40 @@ pub fn queue_material_meshlet_meshes(
     render_material_bindings: Res<RenderMaterialBindings>,
     raster_bins: Res<MeshletRasterBins>,
     cutout_changes: Res<ShadowCutoutChanges>,
+    mut verdicts: ResMut<MeshletMaterialVerdicts>,
+    on_their_way: Res<MeshletMaterialEntities>,
+    render_material_instances: Res<RenderMaterialInstances>,
+    readiness: Res<MeshletMaterialReadiness>,
 ) {
+    instance_manager.set_unshadable(verdicts.waiting.iter().chain(&verdicts.failed).copied());
+    // Nothing is shown before a camera looked at the materials: its first pipelines compile without
+    // a frame waiting for them.
+    let shown: HashSet<UntypedAssetId> = instance_manager
+        .materials()
+        .filter(|material| {
+            verdicts.judged
+                && !verdicts.waiting.contains(material)
+                && !verdicts.failed.contains(material)
+        })
+        .collect();
+    verdicts.shown = shown;
+    // A mesh that no view draws has no material instance, and nothing to wait for. Nor has a failed
+    // pipeline.
+    let ready = on_their_way.0.iter().copied().filter(|entity| {
+        render_material_instances
+            .instances
+            .get(entity)
+            .is_none_or(|instance| !verdicts.waiting.contains(&instance.asset_id))
+    });
+    readiness.publish(
+        verdicts.judged,
+        ready,
+        if verdicts.judged {
+            instance_manager.instances_of(verdicts.waiting.iter())
+        } else {
+            0
+        },
+    );
     instance_manager.refresh_materials(
         &raster_bins,
         &render_material_bindings,
@@ -1247,6 +1322,49 @@ mod tests {
         assert_eq!(redrawn(Some(Some(2)), &[material]), 1, "prepared again");
         assert_eq!(redrawn(Some(Some(2)), &[other]), 0, "another material");
         assert_eq!(redrawn(Some(Some(2)), &[]), 0);
+    }
+
+    /// Drawn but not shaded it would be a flat blank shape with a shadow.
+    #[test]
+    fn an_instance_whose_material_cannot_be_shaded_is_in_no_view() {
+        let material = UntypedAssetId::Uuid {
+            type_id: core::any::TypeId::of::<u32>(),
+            uuid: bevy_asset::uuid::Uuid::from_u128(6),
+        };
+        let mut manager = InstanceManager::new();
+        manager.set_instance(entity(0), instance(0.0, 0.0));
+        let mut materials = RenderMaterialInstances::default();
+        materials.instances.insert(
+            entity(0),
+            crate::RenderMaterialInstance {
+                asset_id: material,
+                last_change_tick: Default::default(),
+            },
+        );
+        let mut state = |unshadable: &[UntypedAssetId]| {
+            manager.track_materials(&materials);
+            manager.finish_extraction();
+            manager.shadow_box_changes.clear();
+            manager.set_unshadable(unshadable.iter().copied());
+            manager.refresh_materials(
+                &MeshletRasterBins::default(),
+                &RenderMaterialBindings::default(),
+                &HashSet::default(),
+            );
+            let (_, layers, casting) = manager.instances[0].clone();
+            let shown = [InstanceView::Camera, InstanceView::Shadow]
+                .map(|view| visible(&words(layers.clone(), casting, view), 0));
+            (
+                shown,
+                manager.shadow_box_changes.len(),
+                manager.instances_of(unshadable.iter()),
+            )
+        };
+        assert_eq!(state(&[material]), ([false, false], 1, 1));
+        // Shadow pages drawn without it are drawn again.
+        assert_eq!(state(&[]), ([true, true], 1, 0));
+        assert_eq!(state(&[]), ([true, true], 0, 0));
+        assert_eq!(state(&[material]), ([false, false], 1, 1));
     }
 
     #[test]
