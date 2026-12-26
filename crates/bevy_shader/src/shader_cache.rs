@@ -2,7 +2,8 @@ use crate::shader::*;
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use bevy_asset::AssetId;
-use bevy_platform::collections::{hash_map::EntryRef, HashMap, HashSet};
+use bevy_platform::collections::{HashMap, HashSet};
+use bevy_platform::sync::{Mutex, MutexGuard, PoisonError};
 use core::hash::Hash;
 use thiserror::Error;
 use tracing::debug;
@@ -95,7 +96,9 @@ impl<T> Default for ShaderData<T> {
 /// shader source into a usable compiled module is left to the renderer.
 pub struct ShaderCache<ShaderModule, RenderDevice> {
     device: RenderDevice,
-    data: HashMap<AssetId<Shader>, ShaderData<ShaderModule>>,
+    /// Behind a lock of its own, held only to read or note something: modules are built under `&self`,
+    /// many at the same time.
+    data: Mutex<HashMap<AssetId<Shader>, ShaderData<ShaderModule>>>,
     load_module: fn(
         &RenderDevice,
         ShaderCacheSource,
@@ -105,7 +108,15 @@ pub struct ShaderCache<ShaderModule, RenderDevice> {
     shaders: HashMap<AssetId<Shader>, Shader>,
     import_path_shaders: HashMap<ShaderImport, AssetId<Shader>>,
     waiting_on_import: HashMap<ShaderImport, Vec<AssetId<Shader>>>,
-    missing_import_logged: HashSet<AssetId<Shader>>,
+    missing_import_logged: Mutex<HashSet<AssetId<Shader>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn data_mut<T>(mutex: &mut Mutex<T>) -> &mut T {
+    mutex.get_mut().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A compile time shader value definition to be inlined into the shader source.
@@ -175,8 +186,13 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
     /// the same `shader_defs` in a different order, or with redundancies, will
     /// not result in cache hits, and thus require re-composing the module and
     /// calling `load_module` again.
+    ///
+    /// Modules are composed and created without a lock, so callers sharing the cache build different
+    /// ones at the same time. Changing a shader needs `&mut self`: a module is never built from
+    /// sources that change under it. Two callers that miss the same module both build it, and both
+    /// get the one that arrived first.
     pub fn get(
-        &mut self,
+        &self,
         pipeline: CachedPipelineId,
         id: AssetId<Shader>,
         shader_defs: &[ShaderDefVal],
@@ -186,7 +202,8 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
             .get(&id)
             .ok_or(ShaderCacheError::ShaderNotLoaded(id))?;
 
-        let data = self.data.entry(id).or_default();
+        let mut cache = lock(&self.data);
+        let data = cache.entry(id).or_default();
 
         // Wesl imports are scanned as both module and item candidates.
         if !matches!(shader.source, Source::Wesl(_)) {
@@ -206,148 +223,166 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
         }
 
         data.pipelines.insert(pipeline);
+        if let Some(module) = data.processed_shaders.get(shader_defs) {
+            return Ok(module.clone());
+        }
+        drop(cache);
 
         let mut wesl_dependencies: Vec<AssetId<Shader>> = Vec::new();
 
-        let module = match data.processed_shaders.entry_ref(shader_defs) {
-            EntryRef::Occupied(entry) => entry.into_mut(),
-            EntryRef::Vacant(entry) => {
-                debug!(
-                    "processing shader {}, with shader defs {:?}",
-                    id, shader_defs
-                );
-                let shader_source = match &shader.source {
-                    Source::SpirV(data) => ShaderCacheSource::SpirV(data.as_ref()),
-                    Source::Wesl(_) => {
-                        if let Some(module_path) = wesl_module_path(&shader.import_path) {
-                            let mut compiler_options = wesl::CompileOptions {
-                                imports: true,
-                                condcomp: true,
-                                visibility: false,
-                                ..Default::default()
+        let module = {
+            debug!(
+                "processing shader {}, with shader defs {:?}",
+                id, shader_defs
+            );
+            let shader_source = match &shader.source {
+                Source::SpirV(data) => ShaderCacheSource::SpirV(data.as_ref()),
+                Source::Wesl(_) => {
+                    if let Some(module_path) = wesl_module_path(&shader.import_path) {
+                        let mut compiler_options = wesl::CompileOptions {
+                            imports: true,
+                            condcomp: true,
+                            visibility: false,
+                            ..Default::default()
+                        };
+
+                        let mut closure_defs = Vec::new();
+                        let mut visited = HashSet::new();
+                        let mut to_visit = vec![id];
+                        while let Some(dep_id) = to_visit.pop() {
+                            if !visited.insert(dep_id) {
+                                continue;
+                            }
+                            let Some(dep) = self.shaders.get(&dep_id) else {
+                                continue;
                             };
-
-                            let mut closure_defs = Vec::new();
-                            let mut visited = HashSet::new();
-                            let mut to_visit = vec![id];
-                            while let Some(dep_id) = to_visit.pop() {
-                                if !visited.insert(dep_id) {
-                                    continue;
-                                }
-                                let Some(dep) = self.shaders.get(&dep_id) else {
-                                    continue;
-                                };
-                                if dep_id != id {
-                                    closure_defs.extend(dep.shader_defs.iter());
-                                }
-                                for import in &dep.imports {
-                                    if let Some(import_id) = self.import_path_shaders.get(import) {
-                                        to_visit.push(*import_id);
-                                    }
+                            if dep_id != id {
+                                closure_defs.extend(dep.shader_defs.iter());
+                            }
+                            for import in &dep.imports {
+                                if let Some(import_id) = self.import_path_shaders.get(import) {
+                                    to_visit.push(*import_id);
                                 }
                             }
-                            let mut constants = alloc::collections::BTreeMap::new();
-                            for shader_def in closure_defs
-                                .into_iter()
-                                .chain(shader_defs.iter())
-                                .chain(shader.shader_defs.iter())
-                            {
-                                match shader_def {
-                                    ShaderDefVal::Bool(key, value) => {
-                                        compiler_options
-                                            .features
-                                            .flags
-                                            .insert(key.to_string(), (*value).into());
-                                    }
-                                    ShaderDefVal::Int(key, value) => {
-                                        compiler_options
-                                            .features
-                                            .flags
-                                            .insert(key.to_string(), true.into());
-                                        constants.insert(key.as_ref(), value.to_string());
-                                    }
-                                    ShaderDefVal::UInt(key, value) => {
-                                        compiler_options
-                                            .features
-                                            .flags
-                                            .insert(key.to_string(), true.into());
-                                        constants.insert(key.as_ref(), value.to_string());
-                                    }
-                                }
-                            }
-                            let constants_source: String = constants
-                                .iter()
-                                .map(|(name, value)| format!("const {name} = {value};\n"))
-                                .collect();
-
-                            let shader_resolver = ShaderResolver::new(
-                                &self.module_path_to_asset_id,
-                                &self.shaders,
-                                &constants_source,
-                            );
-
-                            let compiled =
-                                wesl::compile(&module_path, &compiler_options, &shader_resolver)
-                                    .map_err(|error| {
-                                        // We use render_plain to avoid rendering ANSI codes
-                                        // Workaround for: https://github.com/tokio-rs/tracing/issues/3378
-                                        if is_module_not_found(&error) {
-                                            if self.missing_import_logged.insert(id) {
-                                                warn!(
-                                                    "Shader `{}` has an unresolved import:\n{}",
-                                                    shader.path,
-                                                    error.diagnostic().render_plain()
-                                                );
-                                            }
-                                            ShaderCacheError::ShaderImportNotYetAvailable
-                                        } else {
-                                            ShaderCacheError::ProcessShaderError(
-                                                error.diagnostic().render_plain(),
-                                            )
-                                        }
-                                    })?;
-
-                            for used in &compiled.modules {
-                                let used_path = match &used.path.origin {
-                                    wesl::syntax::PathOrigin::Package(pkg) if pkg.contains('/') => {
-                                        Cow::Owned(wesl::syntax::ModulePath {
-                                            origin: wesl::syntax::PathOrigin::Package(
-                                                pkg.rsplit('/').next().unwrap().to_string(),
-                                            ),
-                                            components: used.path.components.clone(),
-                                        })
-                                    }
-                                    _ => Cow::Borrowed(&used.path),
-                                };
-                                if let Some(dep_id) =
-                                    self.module_path_to_asset_id.get(used_path.as_ref())
-                                    && *dep_id != id
-                                {
-                                    wesl_dependencies.push(*dep_id);
-                                }
-                            }
-
-                            ShaderCacheSource::Wgsl(compiled.to_string())
-                        } else {
-                            return Err(ShaderCacheError::ProcessShaderError(format!(
-                                "Wesl shader `{}` has a malformed import path `{:?}`",
-                                shader.path, shader.import_path
-                            )));
                         }
+                        let mut constants = alloc::collections::BTreeMap::new();
+                        for shader_def in closure_defs
+                            .into_iter()
+                            .chain(shader_defs.iter())
+                            .chain(shader.shader_defs.iter())
+                        {
+                            match shader_def {
+                                ShaderDefVal::Bool(key, value) => {
+                                    compiler_options
+                                        .features
+                                        .flags
+                                        .insert(key.to_string(), (*value).into());
+                                }
+                                ShaderDefVal::Int(key, value) => {
+                                    compiler_options
+                                        .features
+                                        .flags
+                                        .insert(key.to_string(), true.into());
+                                    constants.insert(key.as_ref(), value.to_string());
+                                }
+                                ShaderDefVal::UInt(key, value) => {
+                                    compiler_options
+                                        .features
+                                        .flags
+                                        .insert(key.to_string(), true.into());
+                                    constants.insert(key.as_ref(), value.to_string());
+                                }
+                            }
+                        }
+                        let constants_source: String = constants
+                            .iter()
+                            .map(|(name, value)| format!("const {name} = {value};\n"))
+                            .collect();
+
+                        let shader_resolver = ShaderResolver::new(
+                            &self.module_path_to_asset_id,
+                            &self.shaders,
+                            &constants_source,
+                        );
+
+                        let compiled =
+                            wesl::compile(&module_path, &compiler_options, &shader_resolver)
+                                .map_err(|error| {
+                                    // We use render_plain to avoid rendering ANSI codes
+                                    // Workaround for: https://github.com/tokio-rs/tracing/issues/3378
+                                    if is_module_not_found(&error) {
+                                        if lock(&self.missing_import_logged).insert(id) {
+                                            warn!(
+                                                "Shader `{}` has an unresolved import:\n{}",
+                                                shader.path,
+                                                error.diagnostic().render_plain()
+                                            );
+                                        }
+                                        ShaderCacheError::ShaderImportNotYetAvailable
+                                    } else {
+                                        ShaderCacheError::ProcessShaderError(
+                                            error.diagnostic().render_plain(),
+                                        )
+                                    }
+                                })?;
+
+                        for used in &compiled.modules {
+                            let used_path = match &used.path.origin {
+                                wesl::syntax::PathOrigin::Package(pkg) if pkg.contains('/') => {
+                                    Cow::Owned(wesl::syntax::ModulePath {
+                                        origin: wesl::syntax::PathOrigin::Package(
+                                            pkg.rsplit('/').next().unwrap().to_string(),
+                                        ),
+                                        components: used.path.components.clone(),
+                                    })
+                                }
+                                _ => Cow::Borrowed(&used.path),
+                            };
+                            if let Some(dep_id) =
+                                self.module_path_to_asset_id.get(used_path.as_ref())
+                                && *dep_id != id
+                            {
+                                wesl_dependencies.push(*dep_id);
+                            }
+                        }
+
+                        ShaderCacheSource::Wgsl(compiled.to_string())
+                    } else {
+                        return Err(ShaderCacheError::ProcessShaderError(format!(
+                            "Wesl shader `{}` has a malformed import path `{:?}`",
+                            shader.path, shader.import_path
+                        )));
                     }
-                    Source::Wgsl(wgsl_source) => ShaderCacheSource::Wgsl(wgsl_source.to_string()),
-                };
+                }
+                Source::Wgsl(wgsl_source) => ShaderCacheSource::Wgsl(wgsl_source.to_string()),
+            };
 
-                let shader_module =
-                    (self.load_module)(&self.device, shader_source, &shader.validate_shader)?;
-
-                entry.insert(Arc::new(shader_module))
-            }
+            let module =
+                (self.load_module)(&self.device, shader_source, &shader.validate_shader).map_err(
+                    // The error of a composed source says nothing about where it came from.
+                    |error| match error {
+                        ShaderCacheError::CreateShaderModule(description) => {
+                            ShaderCacheError::CreateShaderModule(format!(
+                                "shader `{}`: {description}",
+                                shader.path
+                            ))
+                        }
+                        other => other,
+                    },
+                )?;
+            Arc::new(module)
         };
-        let module = module.clone();
 
+        let mut cache = lock(&self.data);
+        let module = cache
+            .entry(id)
+            .or_default()
+            .processed_shaders
+            .entry(shader_defs.into())
+            .or_insert(module)
+            .clone();
         for dep_id in wesl_dependencies {
-            self.data.entry(dep_id).or_default().dependents.insert(id);
+            cache.entry(dep_id).or_default().dependents.insert(id);
         }
 
         Ok(module)
@@ -361,7 +396,7 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
             if !visited.insert(handle) {
                 continue;
             }
-            if let Some(data) = self.data.get_mut(&handle) {
+            if let Some(data) = data_mut(&mut self.data).get_mut(&handle) {
                 data.processed_shaders.clear();
                 pipelines_to_queue.extend(data.pipelines.iter().copied());
                 shaders_to_clear.extend(data.dependents.iter().copied());
@@ -376,17 +411,17 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
     /// Returns a vec of which cached pipelines depended on it
     /// (directly or indirectly via a shader import) and thus must be recompiled.
     pub fn set_shader(&mut self, id: AssetId<Shader>, shader: Shader) -> Vec<CachedPipelineId> {
-        self.missing_import_logged.clear();
+        lock(&self.missing_import_logged).clear();
         let mut pipelines_to_queue = self.clear(id);
         let path = &shader.import_path;
         self.import_path_shaders.insert(path.clone(), id);
         if let Some(waiting_shaders) = self.waiting_on_import.get_mut(path) {
             for waiting_shader in waiting_shaders.drain(..) {
                 // resolve waiting shader import
-                let data = self.data.entry(waiting_shader).or_default();
+                let data = data_mut(&mut self.data).entry(waiting_shader).or_default();
                 data.resolved_imports.insert(path.clone(), id);
                 // add waiting shader as dependent of this shader
-                let data = self.data.entry(id).or_default();
+                let data = data_mut(&mut self.data).entry(id).or_default();
                 data.dependents.insert(waiting_shader);
             }
         }
@@ -394,10 +429,10 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
         for import in shader.imports.iter() {
             if let Some(import_id) = self.import_path_shaders.get(import).copied() {
                 // resolve import because it is currently available
-                let data = self.data.entry(id).or_default();
+                let data = data_mut(&mut self.data).entry(id).or_default();
                 data.resolved_imports.insert(import.clone(), import_id);
                 // add this shader as a dependent of the import
-                let data = self.data.entry(import_id).or_default();
+                let data = data_mut(&mut self.data).entry(import_id).or_default();
                 data.dependents.insert(id);
             } else {
                 let waiting = self.waiting_on_import.entry(import.clone()).or_default();
@@ -547,6 +582,8 @@ pub enum ShaderCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::time::Duration;
+    use std::sync::{Condvar, Mutex, RwLock};
 
     fn test_cache() -> ShaderCache<String, ()> {
         ShaderCache::new((), |_, source, _| match source {
@@ -721,6 +758,84 @@ fn fragment() -> @location(0) vec4<f32> { return batch_b[0]; }
         let compiled_b = cache.get(1, id(4), &[]).unwrap();
         assert!(compiled_a.contains("= 3;") && !compiled_a.contains("= 7;"));
         assert!(compiled_b.contains("= 7;") && !compiled_b.contains("= 3;"));
+    }
+
+    /// A device whose modules are only built once two of them are being built at the same time.
+    #[derive(Default)]
+    struct Rendezvous {
+        arrived: Mutex<usize>,
+        both: Condvar,
+    }
+
+    fn wait_for_the_other(
+        device: &Arc<Rendezvous>,
+        _: ShaderCacheSource,
+        _: &ValidateShader,
+    ) -> Result<(), ShaderCacheError> {
+        let mut arrived = device.arrived.lock().unwrap();
+        *arrived += 1;
+        device.both.notify_all();
+        let (_guard, timeout) = device
+            .both
+            .wait_timeout_while(arrived, Duration::from_secs(5), |arrived| *arrived < 2)
+            .unwrap();
+        if timeout.timed_out() {
+            return Err(ShaderCacheError::CreateShaderModule("built alone".into()));
+        }
+        Ok(())
+    }
+
+    // A start builds hundreds of modules: one at a time would leave the cores idle.
+    #[test]
+    fn two_shaders_are_built_at_the_same_time() {
+        let mut cache = ShaderCache::new(Arc::new(Rendezvous::default()), wait_for_the_other);
+        let (maths_id, lighting_id, root_id) = set_test_shaders_in(&mut cache);
+        let _ = (maths_id, lighting_id);
+        let cache = RwLock::new(cache);
+        std::thread::scope(|scope| {
+            let built: Vec<_> = [true, false]
+                .into_iter()
+                .enumerate()
+                .map(|(pipeline, bright)| {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        let defs = [ShaderDefVal::Bool("BRIGHT".into(), bright)];
+                        cache.read().unwrap().get(pipeline, root_id, &defs)
+                    })
+                })
+                .collect();
+            for thread in built {
+                thread.join().unwrap().unwrap();
+            }
+        });
+    }
+
+    fn set_test_shaders_in<M, D>(
+        cache: &mut ShaderCache<M, D>,
+    ) -> (AssetId<Shader>, AssetId<Shader>, AssetId<Shader>) {
+        let (maths, lighting, root) = test_shaders();
+        let (maths_id, lighting_id, root_id) = test_ids();
+        cache.set_shader(maths_id, maths);
+        cache.set_shader(lighting_id, lighting);
+        cache.set_shader(root_id, root);
+        (maths_id, lighting_id, root_id)
+    }
+
+    // Modules are built in tasks, from composed sources: the error says which shader it was.
+    #[test]
+    fn a_module_error_names_its_shader() {
+        let mut cache: ShaderCache<(), ()> = ShaderCache::new((), |_, _, _| {
+            Err(ShaderCacheError::CreateShaderModule("bad".into()))
+        });
+        let (_, _, root_id) = set_test_shaders_in(&mut cache);
+        let Err(ShaderCacheError::CreateShaderModule(description)) = cache.get(0, root_id, &[])
+        else {
+            panic!("no module error");
+        };
+        assert!(
+            description.contains("shaders/root.wesl") && description.ends_with("bad"),
+            "{description}"
+        );
     }
 
     #[test]
