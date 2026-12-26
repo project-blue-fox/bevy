@@ -819,3 +819,29 @@ pub fn prepare_downsample_depth_view_bind_groups(
 fn previous_power_of_two(x: u32) -> u32 {
     1 << (31 - x.leading_zeros())
 }
+
+#[cfg(test)]
+mod tests {
+    /// `load_mip_0_meshlet` on one texel of the 64-bit visibility buffer: depth above, cluster and triangle
+    /// below.
+    fn depth_of(texel: u64, shift: u32) -> f32 {
+        f32::from_bits((texel >> shift) as u32)
+    }
+
+    #[test]
+    fn the_meshlet_pyramid_starts_from_the_depth_not_the_cluster() {
+        let texel = u64::from(0.25_f32.to_bits()) << 32 | (7 << 7 | 3);
+        assert_eq!(depth_of(texel, 32), 0.25);
+        assert_eq!(depth_of(u64::from(0.25_f32.to_bits()), 0), 0.25);
+
+        let shader = include_str!("downsample_depth.wesl");
+        let (_, load) = shader.split_once("fn load_mip_0_meshlet(").unwrap();
+        let (load, _) = load.split_once("\n}").unwrap();
+        assert_eq!(load.matches("textureLoad(mip_0,").count(), 4);
+        assert_eq!(
+            load.matches(").r >> shift))").count(),
+            4,
+            "a texel is cut to 32 bits before its depth is moved down:{load}"
+        );
+    }
+}

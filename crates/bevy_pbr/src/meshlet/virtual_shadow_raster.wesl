@@ -78,6 +78,11 @@ fn rasterize_cluster(
     let vertex_1 = viewport_vertices[get_meshlet_vertex_id(index_ids[1])];
     let vertex_2 = viewport_vertices[get_meshlet_vertex_id(index_ids[2])];
 
+    // The texels whose centres lie in the bounding box, first as in the camera's software raster.
+    let min_texel = max(ceil(min(vertex_0.xy, min(vertex_1.xy, vertex_2.xy)) - 0.5), vec2(0.0));
+    let max_texel = min(floor(max(vertex_0.xy, max(vertex_1.xy, vertex_2.xy)) - 0.5), vec2(size - 1.0));
+    if any(min_texel > max_texel) { return; }
+
     let triangle_double_area = edge_function(vertex_0.xy, vertex_1.xy, vertex_2.xy);
     if triangle_double_area <= 0.0 { return; }
 
@@ -87,13 +92,7 @@ fn rasterize_cluster(
     let z_x = dot(vertices_z, w_x);
     let z_y = dot(vertices_z, w_y);
 
-    let min_x = max(floor(min3(vertex_0.x, vertex_1.x, vertex_2.x)), 0.0);
-    let min_y = max(floor(min3(vertex_0.y, vertex_1.y, vertex_2.y)), 0.0);
-    let max_x = min(ceil(max3(vertex_0.x, vertex_1.x, vertex_2.x)), size - 1.0);
-    let max_y = min(ceil(max3(vertex_0.y, vertex_1.y, vertex_2.y)), size - 1.0);
-    if min_x > max_x || min_y > max_y { return; }
-
-    let starting_pixel = vec2(min_x, min_y) + 0.5;
+    let starting_pixel = min_texel + 0.5;
     var w_row = vec3(
         edge_function(vertex_1.xy, vertex_2.xy, starting_pixel),
         edge_function(vertex_2.xy, vertex_0.xy, starting_pixel),
@@ -101,10 +100,10 @@ fn rasterize_cluster(
     );
     var z_row = dot(vertices_z, w_row);
 
-    for (var y = min_y; y <= max_y; y += 1.0) {
+    for (var y = min_texel.y; y <= max_texel.y; y += 1.0) {
         var w = w_row;
         var z = z_row;
-        for (var x = min_x; x <= max_x; x += 1.0) {
+        for (var x = min_texel.x; x <= max_texel.x; x += 1.0) {
             if min3(w[0], w[1], w[2]) >= 0.0 {
                 write_depth(drawn_level, vec2(u32(x), u32(y)), z);
             }
@@ -183,10 +182,6 @@ fn edge_function(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {
 
 fn min3(a: f32, b: f32, c: f32) -> f32 {
     return min(a, min(b, c));
-}
-
-fn max3(a: f32, b: f32, c: f32) -> f32 {
-    return max(a, max(b, c));
 }
 
 /// Naga doesn't allow divide by zero literals, but this lets us work around it

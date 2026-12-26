@@ -429,28 +429,20 @@ fn get_meshlet_vertex_id(index_id: u32) -> u32 {
 
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS || MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec3<f32> {
-    // Get bitstream start for the vertex
     let unpacked = unpack4xU8((*meshlet).packed_positions);
-    let bits_per_channel = unpacked.xyz;
-    let bits_per_vertex = bits_per_channel.x + bits_per_channel.y + bits_per_channel.z;
+    let bits = unpacked.xyz;
+    let word = (*meshlet).payload_word;
     // Counted from the meshlet's first word, so it stays small wherever the meshlet lies.
-    var start_bit = vertex_id * bits_per_vertex;
-
-    // Read each vertex channel from the bitstream
-    var vertex_position_packed = vec3(0u);
-    for (var i = 0u; i < 3u; i++) {
-        let lower_word_index = (*meshlet).payload_word + start_bit / 32u;
-        let lower_word_bit_offset = start_bit & 31u;
-        var next_32_bits = meshlet_pool[lower_word_index] >> lower_word_bit_offset;
-        if lower_word_bit_offset + bits_per_channel[i] > 32u {
-            next_32_bits |= meshlet_pool[lower_word_index + 1u] << (32u - lower_word_bit_offset);
-        }
-        vertex_position_packed[i] = extractBits(next_32_bits, 0u, bits_per_channel[i]);
-        start_bit += bits_per_channel[i];
-    }
+    let bit = vertex_id * (bits.x + bits.y + bits.z);
+    // One call per channel, as a loop would index vectors by a variable, which is slow on Apple GPUs.
+    let offset = vec3(
+        get_meshlet_pool_bits(word, bit, bits.x),
+        get_meshlet_pool_bits(word, bit + bits.x, bits.y),
+        get_meshlet_pool_bits(word, bit + bits.x + bits.y, bits.z),
+    );
 
     // Remap [0, range_max - range_min] vec3<u32> to [range_min, range_max] vec3<f32>
-    var vertex_position = vec3<f32>(vertex_position_packed) + vec3(
+    var vertex_position = vec3<f32>(offset) + vec3(
         (*meshlet).min_vertex_position_channel_x,
         (*meshlet).min_vertex_position_channel_y,
         (*meshlet).min_vertex_position_channel_z,
@@ -469,16 +461,19 @@ fn get_meshlet_vertex_normal(meshlet: ptr<function, Meshlet>, vertex_id: u32) ->
     return octahedral_decode_signed(unpack2x16snorm(packed_normal));
 }
 
-/// `width` bits, at most 31, from the bit `bit` after the word `word` of the pool on.
-@if((MESHLET_VISIBILITY_BUFFER_RASTER_PASS && MESHLET_MASKED_RASTER) || MESHLET_MESH_MATERIAL_PASS)
+/// `width` bits, at most 32, from the bit `bit` after the word `word` of the pool on.
+///
+/// Always reads the word they may reach into, as the branch around that read costs more on Apple GPUs. A
+/// field is followed by another part of its meshlet's payload, so the word exists; an empty field, which
+/// may lie at the payload's end, reads its own word twice.
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS || MESHLET_MESH_MATERIAL_PASS)
 fn get_meshlet_pool_bits(word: u32, bit: u32, width: u32) -> u32 {
-    let lower_word_index = word + bit / 32u;
-    let lower_word_bit_offset = bit & 31u;
-    var next_32_bits = meshlet_pool[lower_word_index] >> lower_word_bit_offset;
-    if lower_word_bit_offset + width > 32u {
-        next_32_bits |= meshlet_pool[lower_word_index + 1u] << (32u - lower_word_bit_offset);
-    }
-    return extractBits(next_32_bits, 0u, width);
+    let first = word + bit / 32u;
+    let shift = bit & 31u;
+    let low = meshlet_pool[first] >> shift;
+    // In two steps, as a shift by 32 is no shift.
+    let high = (meshlet_pool[first + min(width, 1u)] << (31u - shift)) << 1u;
+    return extractBits(low | high, 0u, width);
 }
 
 /// A UV is a point of the mesh's grid of `2^-exponent`: the meshlet's smallest one plus an offset.
