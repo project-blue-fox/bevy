@@ -693,9 +693,8 @@ impl InstanceManager {
         render_material_bindings: &RenderMaterialBindings,
         cutout_changes: &HashSet<UntypedAssetId>,
     ) {
-        // The prepare systems ask for the materials of the entities visible this frame (standard
-        // meshes come and go with the camera): a material keeps its ID while a meshlet instance
-        // uses it, or else while it is asked for.
+        // A material keeps its ID while a meshlet instance uses it, or else while the prepare
+        // systems ask for it: those of hidden, loading and marked meshes.
         let requested = mem::take(&mut self.material_ids_requested);
         let free_material_ids = &mut self.free_material_ids;
         let material_slots = &self.material_slots;
