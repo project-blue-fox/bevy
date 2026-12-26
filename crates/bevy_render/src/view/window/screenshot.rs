@@ -341,9 +341,10 @@ fn prepare_screenshots(
                     warn!("Unknown window for screenshot, skipping: {}", window);
                     continue;
                 };
-                let view_format = surface_data
+                let screen_format = surface_data
                     .texture_view_format
                     .unwrap_or(surface_data.configuration.format);
+                let view_format = capture_format(screen_format);
                 let size = Extent3d {
                     width: surface_data.configuration.width,
                     height: surface_data.configuration.height,
@@ -352,6 +353,7 @@ fn prepare_screenshots(
                 let (texture_view, state) = prepare_screenshot_state(
                     size,
                     view_format,
+                    screen_format,
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
@@ -371,6 +373,7 @@ fn prepare_screenshots(
                 let view_format = gpu_image.view_format();
                 let (texture_view, state) = prepare_screenshot_state(
                     gpu_image.texture_descriptor.size,
+                    view_format,
                     view_format,
                     &render_device,
                     &screenshot_pipeline,
@@ -396,6 +399,7 @@ fn prepare_screenshots(
                 let (texture_view, state) = prepare_screenshot_state(
                     size,
                     view_format,
+                    view_format,
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
@@ -414,9 +418,21 @@ fn prepare_screenshots(
     }
 }
 
+/// The format a window's screenshot is captured in. A swapchain with extended range is captured in 8 bit sRGB, so
+/// that a screenshot of an HDR window is an SDR picture: everything above SDR white is white.
+fn capture_format(screen: TextureFormat) -> TextureFormat {
+    if screen == TextureFormat::Rgba16Float {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        screen
+    }
+}
+
+/// `format` is what is captured, `screen_format` the target the capture is shown on afterwards.
 fn prepare_screenshot_state(
     size: Extent3d,
     format: TextureFormat,
+    screen_format: TextureFormat,
     render_device: &RenderDevice,
     pipeline: &ScreenshotToScreenPipeline,
     pipeline_cache: &PipelineCache,
@@ -446,7 +462,7 @@ fn prepare_screenshot_state(
         &pipeline_cache.get_bind_group_layout(&pipeline.bind_group_layout),
         &BindGroupEntries::single(&texture_view),
     );
-    let pipeline_id = pipelines.specialize(pipeline_cache, pipeline, format);
+    let pipeline_id = pipelines.specialize(pipeline_cache, pipeline, screen_format);
 
     (
         texture_view,
@@ -577,9 +593,6 @@ pub(crate) fn submit_screenshot_commands(
                 };
                 let width = window.physical_width;
                 let height = window.physical_height;
-                let Some(texture_format) = window.swap_chain_texture_view_format else {
-                    continue;
-                };
                 let Some(swap_chain_texture_view) = window.swap_chain_texture_view.as_ref() else {
                     continue;
                 };
@@ -590,7 +603,6 @@ pub(crate) fn submit_screenshot_commands(
                     entity,
                     width,
                     height,
-                    texture_format,
                     swap_chain_texture_view,
                 );
             }
@@ -601,7 +613,6 @@ pub(crate) fn submit_screenshot_commands(
                 };
                 let width = gpu_image.texture_descriptor.size.width;
                 let height = gpu_image.texture_descriptor.size.height;
-                let texture_format = gpu_image.texture_descriptor.format;
                 let texture_view = gpu_image.texture_view.deref();
                 render_screenshot(
                     encoder,
@@ -610,7 +621,6 @@ pub(crate) fn submit_screenshot_commands(
                     entity,
                     width,
                     height,
-                    texture_format,
                     texture_view,
                 );
             }
@@ -624,7 +634,6 @@ pub(crate) fn submit_screenshot_commands(
                 };
                 let width = texture_view.size.x;
                 let height = texture_view.size.y;
-                let texture_format = texture_view.view_format;
                 let texture_view = texture_view.texture_view.deref();
                 render_screenshot(
                     encoder,
@@ -633,7 +642,6 @@ pub(crate) fn submit_screenshot_commands(
                     entity,
                     width,
                     height,
-                    texture_format,
                     texture_view,
                 );
             }
@@ -651,7 +659,6 @@ fn render_screenshot(
     entity: &Entity,
     width: u32,
     height: u32,
-    texture_format: TextureFormat,
     texture_view: &wgpu::TextureView,
 ) {
     if let Some(prepared_state) = &prepared.get(entity) {
@@ -664,7 +671,7 @@ fn render_screenshot(
             prepared_state.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &prepared_state.buffer,
-                layout: gpu_readback::layout_data(extent, texture_format),
+                layout: gpu_readback::layout_data(extent, prepared_state.texture.format()),
             },
             extent,
         );
@@ -763,5 +770,22 @@ pub(crate) fn collect_screenshots(world: &mut World) {
         };
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screenshot_of_an_extended_swapchain_is_8_bit() {
+        assert_eq!(
+            capture_format(TextureFormat::Rgba16Float),
+            TextureFormat::Rgba8UnormSrgb
+        );
+        assert_eq!(
+            capture_format(TextureFormat::Bgra8UnormSrgb),
+            TextureFormat::Bgra8UnormSrgb
+        );
     }
 }

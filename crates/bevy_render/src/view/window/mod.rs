@@ -19,7 +19,10 @@ use wgpu::{
     SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
+mod range;
 pub mod screenshot;
+
+pub use range::{DisplayRange, DisplayRanges, ExtendedRange};
 
 use screenshot::ScreenshotPlugin;
 
@@ -28,6 +31,8 @@ pub struct WindowRenderPlugin;
 impl Plugin for WindowRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ScreenshotPlugin);
+        let ranges = DisplayRanges::default();
+        app.insert_resource(ranges.clone());
 
         // We need to sync the window entity in the render world
         // We can't use [`SyncComponentPlugin`] because it would introduce `bevy_render` as
@@ -51,6 +56,14 @@ impl Plugin for WindowRenderPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
+                .insert_resource(ranges)
+                .add_systems(
+                    Render,
+                    range::report_display_ranges
+                        .run_if(range::display_ranges_due)
+                        .after(create_surfaces)
+                        .before(prepare_windows),
+                )
                 .add_systems(ExtractSchedule, extract_windows.before(extract_cameras))
                 .add_systems(
                     Render,
@@ -86,6 +99,8 @@ pub struct ExtractedWindow {
     /// On Wayland, windows must present at least once before they are shown.
     /// See <https://wayland.app/protocols/xdg-shell#xdg_surface>
     pub needs_initial_present: bool,
+    /// The window's [`ExtendedRange`].
+    pub extended_range: Option<ExtendedRange>,
 }
 
 impl ExtractedWindow {
@@ -99,6 +114,11 @@ impl ExtractedWindow {
             frame.texture.create_view(&texture_view_descriptor),
         ));
         self.swap_chain_texture = Some(SurfaceTexture::from(frame));
+    }
+
+    /// Whether the window asks for a swapchain with extended range.
+    fn wants_extended_range(&self) -> bool {
+        self.extended_range.is_some_and(|range| range.wanted)
     }
 
     fn has_swapchain_texture(&self) -> bool {
@@ -120,12 +140,25 @@ fn extract_windows(
     mut commands: Commands,
     mut extracted_windows: Query<&mut ExtractedWindow>,
     mut closing: Extract<MessageReader<WindowClosing>>,
-    windows: Extract<Query<(RenderEntity, &Window, &RawHandleWrapper, Has<PrimaryWindow>)>>,
+    windows: Extract<
+        Query<(
+            Entity,
+            RenderEntity,
+            &Window,
+            &RawHandleWrapper,
+            Has<PrimaryWindow>,
+            Option<&ExtendedRange>,
+        )>,
+    >,
+    ranges: Res<DisplayRanges>,
     mut removed: Extract<RemovedComponents<RawHandleWrapper>>,
     mut removed_primary: Extract<RemovedComponents<PrimaryWindow>>,
     mapper: Extract<Query<&RenderEntity>>,
 ) {
-    for (render_entity, window, handle, is_primary) in windows.iter() {
+    for (main_entity, render_entity, window, handle, is_primary, extended_range) in windows.iter() {
+        if extended_range.is_none() {
+            ranges.remove(main_entity);
+        }
         if is_primary {
             commands.entity(render_entity).insert(PrimaryWindow);
         }
@@ -150,6 +183,7 @@ fn extract_windows(
                     present_mode_changed: false,
                     alpha_mode: window.composite_alpha_mode,
                     needs_initial_present: true,
+                    extended_range: extended_range.copied(),
                 },
                 handle.clone(),
             ));
@@ -168,6 +202,7 @@ fn extract_windows(
             || new_height != extracted_window.physical_height;
         extracted_window.present_mode_changed =
             window.present_mode != extracted_window.present_mode;
+        extracted_window.extended_range = extended_range.copied();
 
         if extracted_window.size_changed {
             debug!(
@@ -202,6 +237,7 @@ fn extract_windows(
     // extracted window data; extraction and `create_surfaces` will recreate them whenever the
     // window has a (new) `RawHandleWrapper` again.
     for closing_window in closing.read() {
+        ranges.remove(closing_window.window);
         if let Ok(render_entity) = mapper.get(closing_window.window) {
             commands
                 .entity(render_entity.entity())
@@ -209,6 +245,7 @@ fn extract_windows(
         }
     }
     for removed_window in removed.read() {
+        ranges.remove(removed_window);
         if let Ok(render_entity) = mapper.get(removed_window) {
             commands
                 .entity(render_entity.entity())
@@ -232,6 +269,10 @@ pub struct SurfaceData {
     surface: WgpuSurface,
     configuration: SurfaceConfiguration,
     texture_view_format: Option<TextureFormat>,
+    /// The format of the swapchain without extended range.
+    sdr_format: TextureFormat,
+    /// Whether extended range was asked for when the surface was last configured.
+    extended_asked: bool,
 }
 
 /// (re)configures window surfaces, and obtains a swapchain texture for rendering.
@@ -349,9 +390,17 @@ pub fn prepare_windows(
     }
 }
 
-pub fn need_surface_configuration(windows: Query<(&ExtractedWindow, Has<SurfaceData>)>) -> bool {
-    for (window, has_surface_data) in &windows {
-        if !has_surface_data || window.size_changed || window.present_mode_changed {
+pub fn need_surface_configuration(
+    windows: Query<(&ExtractedWindow, Option<&SurfaceData>)>,
+) -> bool {
+    for (window, surface_data) in &windows {
+        let Some(data) = surface_data else {
+            return true;
+        };
+        if window.size_changed
+            || window.present_mode_changed
+            || window.wants_extended_range() != data.extended_asked
+        {
             return true;
         }
     }
@@ -396,12 +445,10 @@ pub fn create_surfaces(
             };
             let caps = surface.get_capabilities(&render_adapter);
             let present_mode = present_mode(&window, &caps);
-            let formats = caps.formats;
-            // For future HDR output support, we'll need to request a format that supports HDR,
-            // but as of wgpu 0.15 that is not yet supported.
+            let formats = &caps.formats;
             // Prefer sRGB formats for surfaces, but fall back to first available format if no sRGB formats are available.
             let mut format = *formats.first().expect("No supported formats for surface");
-            for available_format in formats {
+            for &available_format in formats {
                 // Rgba8UnormSrgb and Bgra8UnormSrgb and the only sRGB formats wgpu exposes that we can use for surfaces.
                 if available_format == TextureFormat::Rgba8UnormSrgb
                     || available_format == TextureFormat::Bgra8UnormSrgb
@@ -411,11 +458,10 @@ pub fn create_surfaces(
                 }
             }
 
-            let texture_view_format = if !format.is_srgb() {
-                Some(format.add_srgb_suffix())
-            } else {
-                None
-            };
+            let sdr_format = format;
+            let extended_asked = window.wants_extended_range();
+            let (format, color_space) = range::swapchain_kind(extended_asked, sdr_format, &caps);
+            let texture_view_format = range::view_format(format);
             let configuration = SurfaceConfiguration {
                 format,
                 width: window.physical_width,
@@ -437,7 +483,7 @@ pub fn create_surfaces(
                     Some(format) => vec![format],
                     None => vec![],
                 },
-                color_space: wgpu::SurfaceColorSpace::Auto,
+                color_space,
             };
 
             render_device.configure_surface(&surface, &configuration);
@@ -446,11 +492,17 @@ pub fn create_surfaces(
                 surface: WgpuSurface::new(surface),
                 configuration,
                 texture_view_format,
+                sdr_format,
+                extended_asked,
             });
             continue;
         };
 
-        if window.size_changed || window.present_mode_changed {
+        let extended_asked = window.wants_extended_range();
+        if window.size_changed
+            || window.present_mode_changed
+            || extended_asked != data.extended_asked
+        {
             // normally this is dropped on present but we double check here to be safe as failure to
             // drop it will cause validation errors in wgpu
             drop(window.swap_chain_texture.take());
@@ -464,6 +516,13 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
+            let (format, color_space) =
+                range::swapchain_kind(extended_asked, data.sdr_format, &caps);
+            data.extended_asked = extended_asked;
+            data.texture_view_format = range::view_format(format);
+            data.configuration.format = format;
+            data.configuration.color_space = color_space;
+            data.configuration.view_formats = data.texture_view_format.into_iter().collect();
             render_device.configure_surface(&data.surface, &data.configuration);
         }
     }
