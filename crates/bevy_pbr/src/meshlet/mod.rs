@@ -3,6 +3,8 @@
 mod assembly;
 mod assembly_manager;
 mod assembly_wind;
+#[cfg(feature = "meshlet_processor")]
+mod aggregate;
 mod asset;
 mod capacity;
 #[cfg(feature = "meshlet_processor")]
