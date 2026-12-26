@@ -80,6 +80,8 @@ pub(crate) mod material_changes;
 #[cfg(test)]
 mod model;
 mod projection;
+#[cfg(test)]
+mod shader_tests;
 mod standard;
 mod timers;
 
@@ -1504,6 +1506,8 @@ fn map_virtual_shadow_stats(views: Query<&VirtualShadowMapState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_math::UVec4;
+    use bevy_render::view::RetainedViewEntity;
     use encase::ShaderType as _;
 
     /// A frame between two readbacks must not get lost: the numbers are those of the window since the
@@ -1517,6 +1521,26 @@ mod tests {
         state[24] = 5; // dropped since the last readback
         state[25] = 900; // most slots needed by one frame since the last readback
         assert_eq!(meshlet_numbers(&state), (900, 5, 2.0));
+    }
+
+    #[test]
+    fn the_screen_passes_cover_the_pixels_the_main_pass_renders() {
+        let view = ExtractedView {
+            retained_view_entity: RetainedViewEntity::new(Entity::PLACEHOLDER.into(), None, 0),
+            viewport: UVec4::new(8, 16, 3024, 1800),
+            world_from_view: Default::default(),
+            clip_from_view: Mat4::IDENTITY,
+            clip_from_world: None,
+            target_format: TextureFormat::Rgba16Float,
+            color_grading: Default::default(),
+            invert_culling: false,
+        };
+        assert_eq!(main_pass_size(&view, None), UVec2::new(3024, 1800));
+        let resolution = MainPassResolutionOverride(UVec2::new(2016, 1200));
+        assert_eq!(
+            main_pass_size(&view, Some(&resolution)),
+            UVec2::new(2016, 1200)
+        );
     }
 
     #[test]
