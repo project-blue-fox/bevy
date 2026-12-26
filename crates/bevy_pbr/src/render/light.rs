@@ -132,6 +132,17 @@ pub struct ExtractedDirectionalLight {
     pub sun_disk_intensity: f32,
 }
 
+impl ExtractedDirectionalLight {
+    /// Whether shadows can be drawn from this light for `view` in this frame. `PostUpdate` builds
+    /// the cascades of the lights that cast shadows for the cameras that are active then: a light
+    /// switched on or a camera activated later in the frame has none yet.
+    fn casts_shadows_in(&self, view: Entity) -> bool {
+        self.shadow_maps_enabled
+            && self.cascades.contains_key(&view)
+            && self.frusta.contains_key(&view)
+    }
+}
+
 // NOTE: These must match the bit flags in bevy_pbr/src/render/mesh_view_types.wesl!
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -2063,22 +2074,21 @@ pub fn prepare_lights(
             num_directional_lights_for_this_view += 1;
 
             let mut flags = DirectionalLightFlags::NONE;
+            // A light without cascades for this view yet is one without shadows in it.
+            let casts_shadows = light.casts_shadows_in(entity);
 
             // Lights are sorted, volumetric and shadow enabled lights are first
-            if light.volumetric
-                && light.shadow_maps_enabled
-                && (index < directional_volumetric_enabled_count)
-            {
+            if light.volumetric && casts_shadows && (index < directional_volumetric_enabled_count) {
                 flags |= DirectionalLightFlags::VOLUMETRIC;
             }
 
             // Shadow enabled lights are second
             let mut num_cascades = 0;
             let virtual_shadows = virtual_shadow_map.is_some_and(|vsm| vsm.light == *light_entity);
-            if light.shadow_maps_enabled && virtual_shadows {
+            if casts_shadows && virtual_shadows {
                 flags |= DirectionalLightFlags::SHADOW_MAPS_ENABLED
                     | DirectionalLightFlags::VIRTUAL_SHADOW_MAP;
-            } else if light.shadow_maps_enabled {
+            } else if casts_shadows {
                 let cascades = light
                     .cascade_shadow_config
                     .bounds
@@ -3634,6 +3644,42 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(world.get_entity(stays).is_ok());
+    }
+
+    fn extracted_sun() -> ExtractedDirectionalLight {
+        ExtractedDirectionalLight {
+            color: LinearRgba::WHITE,
+            illuminance: 1.0,
+            transform: GlobalTransform::IDENTITY,
+            shadow_maps_enabled: true,
+            contact_shadows_enabled: false,
+            volumetric: false,
+            affects_lightmapped_mesh_diffuse: false,
+            shadow_depth_bias: 0.0,
+            shadow_normal_bias: 0.0,
+            cascade_shadow_config: CascadeShadowConfig::default(),
+            cascades: Default::default(),
+            frusta: Default::default(),
+            soft_shadow_size: None,
+            occlusion_culling: false,
+            sun_disk_angular_size: 0.0,
+            sun_disk_intensity: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_light_casts_shadows_only_in_views_it_has_cascades_for() {
+        let [view, other] = [1, 2].map(|i| Entity::from_raw_u32(i).unwrap());
+        let mut light = extracted_sun();
+        assert!(!light.casts_shadows_in(view), "no cascades yet");
+
+        light.cascades.insert(view, vec![Cascade::default()]);
+        light.frusta.insert(view, vec![Frustum::default()]);
+        assert!(light.casts_shadows_in(view));
+        assert!(!light.casts_shadows_in(other), "a camera without cascades");
+
+        light.shadow_maps_enabled = false;
+        assert!(!light.casts_shadows_in(view));
     }
 
     fn view(light: u32, camera: u32, cascade: u32) -> RetainedViewEntity {

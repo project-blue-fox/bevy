@@ -313,8 +313,9 @@ pub fn build_directional_light_cascades(
         &mut lights
     {
         if !directional_light.shadow_maps_enabled {
-            if staggered.is_some() {
-                // Turning shadows back on must draw every cascade.
+            // Shadows that are switched on again after this system ran find no cascades of an
+            // earlier frame, and staggered cascades are all drawn.
+            if !cascades.cascades.is_empty() {
                 cascades.cascades.clear();
             }
             continue;
@@ -636,6 +637,22 @@ mod tests {
         Transform::from_rotation(
             Quat::from_rotation_y(degrees.to_radians()) * Quat::from_rotation_x(-0.87),
         )
+    }
+
+    #[test]
+    fn a_light_without_shadows_has_no_cascades() {
+        for staggered in [None, Some(StaggeredCascades::default())] {
+            let mut scene = Scene::new(staggered);
+            scene.frame();
+            scene
+                .world
+                .get_mut::<DirectionalLight>(scene.light)
+                .unwrap()
+                .shadow_maps_enabled = false;
+            scene.schedule.run(&mut scene.world);
+            let cascades = scene.world.get::<Cascades>(scene.light).unwrap();
+            assert!(cascades.cascades.is_empty());
+        }
     }
 
     fn refreshed(cascades: &[Cascade]) -> Vec<bool> {
