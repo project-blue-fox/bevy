@@ -130,9 +130,7 @@ impl Default for WgpuSettings {
         let mut instance_flags = InstanceFlags::default();
         #[cfg(not(debug_assertions))]
         {
-            // wgpu executes additional necessary logic during validation passes for the DX12 backend,
-            // so the `VALIDATION_INDIRECT_CALL` flag should stay for DX12.
-            if !backends.is_some_and(|backends| backends.contains(Backends::DX12)) {
+            if !keeps_indirect_validation(backends, cfg!(windows)) {
                 // Removing this flag improves performance.
                 instance_flags.remove(InstanceFlags::VALIDATION_INDIRECT_CALL);
             }
@@ -331,4 +329,25 @@ pub fn settings_priority_from_env() -> Option<WgpuSettingsPriority> {
             _ => return None,
         },
     )
+}
+
+/// Whether a release build keeps wgpu's validation of indirect draws and dispatches. wgpu does work the DX12
+/// backend needs in those passes. DX12 exists on Windows alone: elsewhere a set that names it, as
+/// [`Backends::all`] does, leads to no DX12 device.
+#[cfg(any(test, not(debug_assertions)))]
+fn keeps_indirect_validation(backends: Option<Backends>, windows: bool) -> bool {
+    windows && backends.is_some_and(|backends| backends.contains(Backends::DX12))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indirect_validation_stays_only_where_dx12_can_run() {
+        assert!(keeps_indirect_validation(Some(Backends::all()), true));
+        assert!(!keeps_indirect_validation(Some(Backends::all()), false));
+        assert!(!keeps_indirect_validation(Some(Backends::VULKAN), true));
+        assert!(!keeps_indirect_validation(None, true));
+    }
 }
