@@ -989,6 +989,25 @@ pub(crate) fn remove_point_and_spot_light_view_entities(
     }
 }
 
+/// Despawns the shadow views of point and spot lights that no camera's clusters hold any more.
+/// Such a light is not prepared, so its views would stay as they were last: a face drawn then would
+/// be drawn again in every frame, into layers that may be another light's by now.
+pub fn despawn_views_of_unseen_lights(
+    mut commands: Commands,
+    mut unseen: Query<
+        (&MainEntity, &mut PointAndSpotLightViewEntities),
+        Without<ExtractedPointLight>,
+    >,
+    mut kept_layers: ResMut<KeptShadowLayers>,
+) {
+    for (main_entity, mut views) in &mut unseen {
+        if !views.is_empty() {
+            despawn_entities(&mut commands, mem::take(&mut views.0));
+            kept_layers.forget_views(*main_entity);
+        }
+    }
+}
+
 /// A component that stores the shadow maps associated with a point or spot
 /// light.
 ///
@@ -1797,6 +1816,11 @@ pub fn prepare_lights(
             );
         }
         let Some(&shadow_cube) = point_shadow_cubes.get(light_entity) else {
+            // No layers of its own this frame: views left from before would draw into another's.
+            despawn_entities(
+                &mut commands,
+                mem::take(&mut point_and_spot_light_view_entities.0),
+            );
             continue;
         };
         // The faces that are drawn this frame: all of them without kept maps.
@@ -1908,6 +1932,10 @@ pub fn prepare_lights(
             );
         }
         let Some(&spot_map) = point_shadow_cubes.get(light_entity) else {
+            despawn_entities(
+                &mut commands,
+                mem::take(&mut point_and_spot_light_view_entities.0),
+            );
             continue;
         };
         let drawn = kept.is_none_or(|kept| kept.draw != 0);
@@ -3560,7 +3588,53 @@ pub fn extract_shadow_lod_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_ecs::entity::Entity;
+    use bevy_ecs::{entity::Entity, system::RunSystemOnce, world::World};
+
+    fn extracted_light() -> ExtractedPointLight {
+        ExtractedPointLight {
+            color: LinearRgba::WHITE,
+            intensity: 1.0,
+            range: 10.0,
+            radius: 0.0,
+            transform: GlobalTransform::IDENTITY,
+            shadow_maps_enabled: true,
+            contact_shadows_enabled: false,
+            shadow_depth_bias: 0.0,
+            shadow_normal_bias: 0.0,
+            shadow_map_near_z: 0.1,
+            spot_light_angles: None,
+            volumetric: false,
+            soft_shadows_enabled: false,
+            affects_lightmapped_mesh_diffuse: false,
+        }
+    }
+
+    #[test]
+    fn a_light_no_camera_sees_keeps_no_shadow_views() {
+        let mut world = World::new();
+        world.init_resource::<KeptShadowLayers>();
+        let main = |light| MainEntity::from(Entity::from_raw_u32(light).unwrap());
+        let [left, stays] = [world.spawn_empty().id(), world.spawn_empty().id()];
+        let unseen = world
+            .spawn((main(1), PointAndSpotLightViewEntities(vec![left])))
+            .id();
+        let seen = world.spawn((main(2), extracted_light())).id();
+        world
+            .get_mut::<PointAndSpotLightViewEntities>(seen)
+            .unwrap()
+            .push(stays);
+
+        world
+            .run_system_once(despawn_views_of_unseen_lights)
+            .unwrap();
+
+        assert!(world.get_entity(left).is_err(), "its face view is gone");
+        assert!(world
+            .get::<PointAndSpotLightViewEntities>(unseen)
+            .unwrap()
+            .is_empty());
+        assert!(world.get_entity(stays).is_ok());
+    }
 
     fn view(light: u32, camera: u32, cascade: u32) -> RetainedViewEntity {
         RetainedViewEntity::new(

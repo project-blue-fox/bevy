@@ -218,6 +218,9 @@ struct Constants {
     dispatch_width: u32,
     /// 0 for the entities' slots, the start of the GPU range for the assemblies' parts.
     first_instance: u32,
+    /// A point or spot light's range: instances farther from the view than this cast nothing.
+    /// 0 for every other view.
+    range: f32,
 }
 @if(MESHLET_INSTANCE_CULLING_PASS) {
 var<immediate> constants: Constants;
