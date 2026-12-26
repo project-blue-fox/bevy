@@ -411,6 +411,9 @@ impl Plugin for PbrPlugin {
             .add_systems(
                 Render,
                 (
+                    despawn_views_of_unseen_lights
+                        .in_set(RenderSystems::CreateViews)
+                        .before(prepare_lights),
                     prepare_lights
                         .in_set(RenderSystems::CreateViews)
                         .after(sort_cameras),
