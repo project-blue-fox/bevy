@@ -360,6 +360,10 @@ fn masked_raster_pipelines(
                 constants: vec![],
             })
         });
+        // The fragment stage's input cannot carry clip distances: its defs, copied above, go without.
+        if view == BinRasterView::VirtualShadow && virtual_shadow_pipelines.clip_distances {
+            raster_defs.push("VSM_CLIP_DISTANCES".into());
+        }
         let hardware = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some(
                 format!(
