@@ -26,6 +26,10 @@ use bevy_transform::components::GlobalTransform;
 
 use crate::{AnimatedShadowCaster, DynamicShadowCaster, NotShadowCaster};
 
+mod bands;
+
+use bands::{band, Bands, Look};
+
 /// A world-space axis-aligned box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldBox {
@@ -130,23 +134,7 @@ pub struct CasterRecord {
     /// not cast.
     casting: EntityHashMap<(WorldBox, bool)>,
     /// The visibility range band per caster with a [`VisibilityRange`], per camera.
-    bands: EntityHashMap<u32>,
-}
-
-/// The band of `distance` in `range`, 0 to 4: before the fade-in, fading in, fully visible,
-/// fading out, beyond.
-fn band(range: &VisibilityRange, distance: f32) -> u32 {
-    if distance < range.start_margin.start {
-        0
-    } else if distance < range.start_margin.end {
-        1
-    } else if distance < range.end_margin.start {
-        2
-    } else if distance < range.end_margin.end {
-        3
-    } else {
-        4
-    }
+    bands: Bands,
 }
 
 /// Whether a step change of `range`'s band, from `old` to `new`, changes the caster's shadow at
@@ -168,6 +156,13 @@ fn eyes(cameras: &Query<(&Camera, &GlobalTransform)>) -> Vec<Vec3A> {
         .collect()
 }
 
+/// How many removals of `T` were dropped before the system read them.
+fn missed<T: Component>(removed: &RemovedComponents<T>) -> usize {
+    removed
+        .messages()
+        .map_or(0, |messages| removed.reader().missed_messages(messages))
+}
+
 /// The position a [`VisibilityRange`] measures from.
 fn range_position(range: &VisibilityRange, transform: &GlobalTransform, aabb: &Aabb) -> Vec3A {
     if range.use_aabb {
@@ -185,6 +180,8 @@ fn in_range(range: &VisibilityRange, position: Vec3A, eyes: &[Vec3A]) -> bool {
             .any(|eye| matches!(band(range, eye.distance(position)), 1..=3))
 }
 
+type RangedItem<'a> = (Entity, &'a GlobalTransform, &'a Aabb, &'a VisibilityRange);
+
 /// Fills [`ShadowCasterChanges`] with the casters that changed since the last frame. Runs only
 /// while some light has [`StaggeredCascades`](crate::StaggeredCascades) or a
 /// [`VirtualShadowMap`](crate::VirtualShadowMap).
@@ -198,6 +195,9 @@ fn in_range(range: &VisibilityRange, position: Vec3A, eyes: &[Vec3A]) -> bool {
 /// old and the new range, and only an abrupt step (over a margin of zero width, or past a whole
 /// fade band) pushes its box. Entering or leaving a fade band does not, since a fade starts and
 /// ends fully dithered out.
+///
+/// Bands are only computed for casters that changed and for those an eye may have carried over an edge of
+/// their margins since the last look (see [`Bands`]). The result is that of computing every band.
 pub fn collect_shadow_caster_changes(
     mut changes: ResMut<ShadowCasterChanges>,
     mut record: Local<CasterRecord>,
@@ -233,6 +233,8 @@ pub fn collect_shadow_caster_changes(
     mut stopped_hiding: RemovedComponents<NotShadowCaster>,
     mut no_longer_dynamic: RemovedComponents<DynamicShadowCaster>,
     mut removed: RemovedComponents<Aabb>,
+    mut range_removed: RemovedComponents<VisibilityRange>,
+    mut transform_removed: RemovedComponents<GlobalTransform>,
     ranged: Query<(Entity, &GlobalTransform, &Aabb, &VisibilityRange), Without<NotShadowCaster>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
 ) {
@@ -240,6 +242,12 @@ pub fn collect_shadow_caster_changes(
     changes.dynamic_boxes.clear();
     let CasterRecord { casting, bands } = &mut *record;
     let eyes = eyes(&cameras);
+    // While no light needs the changes this system does not run, and removals pass unseen.
+    let missed_removals = missed(&stopped_hiding)
+        + missed(&removed)
+        + missed(&range_removed)
+        + missed(&transform_removed)
+        > 0;
 
     // Casters whose components changed (moved, shown or hidden, new mesh, shadow casting turned
     // on or off, removed); others only enter `todo` through their visibility range below.
@@ -249,33 +257,62 @@ pub fn collect_shadow_caster_changes(
     component_changed.extend(removed.read());
     // A range that replaced another on an otherwise unchanged caster is judged by its band below,
     // as a camera move is. A caster without a band yet (it had no range or did not cast) changed.
-    component_changed.extend(
-        range_changed
-            .iter()
-            .filter(|entity| !bands.contains_key(entity)),
-    );
+    let other_ranges: Vec<Entity> = range_changed.iter().collect();
+    component_changed.extend(other_ranges.iter().filter(|entity| !bands.knows(**entity)));
     let mut todo = component_changed.clone();
 
     // Visibility ranges switch with the camera's distance, not with a component change.
-    for (entity, transform, aabb, range) in &ranged {
+    let mut look = |bands: &mut Bands, (entity, transform, aabb, range): RangedItem| {
         let position = range_position(range, transform, aabb);
-        let key = eyes.iter().enumerate().fold(0u32, |key, (i, eye)| {
-            key | band(range, eye.distance(position)) << (3 * i)
-        });
-        let Some(old) = bands.insert(entity, key) else {
-            continue;
+        let Some((old, new)) = bands.look(entity, range, position) else {
+            return;
         };
         let switched =
-            (0..eyes.len()).any(|i| band_step_switches((old >> (3 * i)) & 7, (key >> (3 * i)) & 7));
+            (0..eyes.len()).any(|i| band_step_switches((old >> (3 * i)) & 7, (new >> (3 * i)) & 7));
         if switched {
             changes.boxes.push(WorldBox::from_aabb(aabb, transform));
         }
         // Entering or leaving the range changes whether the caster counts.
-        if old != key {
+        if old != new {
             todo.insert(entity);
         }
+    };
+    let due = match bands.advance(eyes.clone()) {
+        Look::Due(due) if !missed_removals => {
+            // Those whose place, range or part in this pass changed.
+            let touched = component_changed
+                .iter()
+                .copied()
+                .chain(other_ranges)
+                .chain(range_removed.read())
+                .chain(transform_removed.read());
+            for entity in touched {
+                match ranged.get(entity) {
+                    Ok(item) => look(bands, item),
+                    Err(_) => bands.forget(entity),
+                }
+            }
+            // An entity that is disabled or enabled as a whole leaves or joins without any of the above.
+            (bands.len() == ranged.iter().len()).then_some(due)
+        }
+        _ => None,
+    };
+    if let Some(due) = due {
+        for item in ranged.iter_many(due).flatten() {
+            look(bands, item);
+        }
+    } else {
+        bands.start_over();
+        for item in &ranged {
+            look(bands, item);
+        }
+        // All of `ranged` are known now; more than those are known only when some have left.
+        if bands.len() != ranged.iter().len() {
+            bands.retain(|entity| ranged.contains(entity));
+        }
     }
-    bands.retain(|entity, _| ranged.contains(*entity));
+    range_removed.clear();
+    transform_removed.clear();
 
     for entity in todo {
         // `classify_animated_shadow_casters` reports the box itself when it switches a caster.
@@ -320,6 +357,9 @@ pub fn collect_shadow_caster_changes(
         }
     }
 }
+
+#[cfg(test)]
+mod band_tests;
 
 #[cfg(test)]
 mod tests {
