@@ -8,19 +8,18 @@
 //! when the main world asked for it (a texture can arrive frames later).
 
 use bevy_asset::UntypedAssetId;
-use bevy_camera::primitives::Aabb;
 use bevy_ecs::prelude::*;
-use bevy_light::WorldBox;
 use bevy_material::AlphaMode;
-use bevy_math::{Affine3A, Vec3A};
 use bevy_platform::collections::HashSet;
 use bevy_render::{batching::gpu_preprocessing::BatchedInstanceBuffers, sync_world::MainEntity};
-use bevy_transform::components::GlobalTransform;
 
-use super::{ViewVirtualShadowMap, VirtualShadowCasterBoxes};
+use super::{
+    waiting_casters::{standard_caster_box, CasterBox},
+    ViewVirtualShadowMap, VirtualShadowCasterBoxes,
+};
 use crate::{
-    get_mesh_instance_world_from_local, MeshCullingDataBuffer, MeshInputUniform, MeshUniform,
-    RenderMaterialInstances, RenderMeshInstanceFlags, RenderMeshInstances,
+    MeshCullingDataBuffer, MeshInputUniform, MeshUniform, RenderMaterialInstances,
+    RenderMeshInstanceFlags, RenderMeshInstances,
 };
 
 /// Render world: the materials that cut their casters' shadow by alpha, and which of them changed
@@ -125,28 +124,20 @@ pub(crate) fn collect_standard_cutout_changes(
         let Some(instance) = mesh_instances.render_mesh_queue_data(entity) else {
             continue;
         };
-        let index = instance.current_uniform_index;
         if !instance
             .flags()
             .contains(RenderMeshInstanceFlags::SHADOW_CASTER)
-            || index.0 >= culling_data.len()
         {
             continue;
         }
-        let bounds = culling_data.get(index.0);
-        let world_from_local = get_mesh_instance_world_from_local(
+        if let CasterBox::Known(world_box) = standard_caster_box(
             entity,
-            index,
             &mesh_instances,
             instance_buffers.as_deref(),
-        );
-        boxes.push(WorldBox::from_aabb(
-            &Aabb {
-                center: Vec3A::from_vec4(bounds.aabb_center),
-                half_extents: Vec3A::from_vec4(bounds.aabb_half_extents),
-            },
-            &GlobalTransform::from(Affine3A::from(world_from_local)),
-        ));
+            &culling_data,
+        ) {
+            boxes.push(world_box);
+        }
     }
 }
 

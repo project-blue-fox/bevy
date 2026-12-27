@@ -574,9 +574,9 @@ pub fn meshlet_virtual_shadow_raster(
 ) {
     let (resources, vsm_state, view_offset) = view.into_inner();
     let timers = timers.as_deref();
-    use crate::virtual_shadows::{timed_compute_pass, timed_render_pass};
+    use crate::virtual_shadows::{timed_compute_pass, timed_render_pass, VirtualShadowRedrawCause};
     let Some(pipelines) = pipelines else {
-        vsm_state.mark_incomplete();
+        vsm_state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
         return;
     };
     let get = |id| pipeline_cache.get_compute_pipeline(id);
@@ -598,7 +598,7 @@ pub fn meshlet_virtual_shadow_raster(
         pipeline_cache.get_render_pipeline(pipelines.hardware_raster),
     )
     else {
-        vsm_state.mark_incomplete();
+        vsm_state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
         return;
     };
     let rightmost_slot = resource_manager.cull_queue_rightmost_slot();
@@ -614,7 +614,7 @@ pub fn meshlet_virtual_shadow_raster(
         rightmost_slot,
         dispatch_width,
     ) else {
-        vsm_state.mark_incomplete();
+        vsm_state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
         return;
     };
     let [requests_first, priority_one] = resource_manager

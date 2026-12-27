@@ -65,11 +65,13 @@ use bevy_render::{
     view::{ExtractedView, NoIndirectDrawing, ViewUniformOffset},
 };
 
-use super::{timed_compute_pass, timed_render_pass, VirtualShadowMapState, VirtualShadowUniform};
+use super::{
+    timed_compute_pass, timed_render_pass, VirtualShadowMapState, VirtualShadowRedrawCause,
+    VirtualShadowUniform,
+};
 use crate::{
-    BuildIndirectParametersBindGroups, MeshInputUniform, MeshUniform, PendingShadowQueues,
-    PhasePreprocessBindGroups, PreprocessBindGroups, PreprocessPipelines, Shadow,
-    ViewLightEntities,
+    BuildIndirectParametersBindGroups, MeshInputUniform, MeshUniform, PhasePreprocessBindGroups,
+    PreprocessBindGroups, PreprocessPipelines, Shadow, ViewLightEntities,
 };
 
 /// Render world: the shadow view that draws the standard meshes into every clipmap level of a
@@ -262,9 +264,10 @@ pub fn prepare_virtual_shadow_standard_resources(
 /// Core3d, [`VirtualShadowSystems::Raster`](super::VirtualShadowSystems::Raster): culls the standard
 /// meshes against every clipmap level and draws them into the camera's pages to render, in one pass.
 ///
-/// When the levels cannot be drawn completely (pipelines still compiling, meshes or materials not
-/// ready), the map is marked incomplete: the pages rendered this frame would be cached without those
-/// casters, so the next frame renders every page again.
+/// While a pipeline that every caster needs is compiling, the map is marked incomplete: the pages
+/// rendered this frame are cached with wrong casters or none, so the next frame renders every page
+/// again. A caster that is not ready itself is left out, and the pages under it are marked when it is
+/// ([`WaitingShadowCasters`](super::WaitingShadowCasters)).
 pub fn virtual_shadow_standard_raster(
     world: &World,
     view: ViewQuery<(&VirtualShadowMapState, &VirtualShadowStandardResources)>,
@@ -276,7 +279,6 @@ pub fn virtual_shadow_standard_raster(
         Has<NoIndirectDrawing>,
     )>,
     shadow_phases: Res<ViewBinnedRenderPhases<Shadow>>,
-    pending_shadow_queues: Res<PendingShadowQueues>,
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
     batched_instance_buffers: Option<Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
@@ -291,7 +293,7 @@ pub fn virtual_shadow_standard_raster(
     let Ok((view, bind_groups, view_uniform_offset, replication, no_indirect_drawing)) =
         standard_views.get(resources.view)
     else {
-        state.mark_incomplete();
+        state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
         return;
     };
     let retained = view.retained_view_entity;
@@ -308,7 +310,7 @@ pub fn virtual_shadow_standard_raster(
     let (Some(preprocess_pipelines), Some(batched_instance_buffers), Some(replication)) =
         (preprocess_pipelines, batched_instance_buffers, replication)
     else {
-        state.mark_incomplete();
+        state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
         return;
     };
     let Some(cull_pipeline) = preprocess_pipelines
@@ -316,27 +318,19 @@ pub fn virtual_shadow_standard_raster(
         .pipeline_id
         .and_then(|id| pipeline_cache.get_compute_pipeline(id))
     else {
-        state.mark_incomplete();
+        state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
         return;
     };
 
     let mut incomplete: Option<&'static str> = None;
-    if pending_shadow_queues
-        .get(&retained)
-        .is_some_and(|queues| !queues.current_frame.is_empty())
-    {
-        incomplete = Some("meshes or materials not ready");
-    }
-    if !phase_pipelines_ready(phase, &pipeline_cache)
-        || !all_ready(batching_pipelines(&preprocess_pipelines), |id| {
-            pipeline_cache.get_compute_pipeline(id).is_some()
-        })
-    {
+    if !all_ready(batching_pipelines(&preprocess_pipelines), |id| {
+        pipeline_cache.get_compute_pipeline(id).is_some()
+    }) {
         incomplete = Some("pipelines compiling");
     }
     let (Some(bind_groups), Some(view_uniform_offset)) = (bind_groups, view_uniform_offset) else {
         if !phase.is_empty() {
-            state.mark_incomplete();
+            state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
         }
         return;
     };
@@ -437,7 +431,7 @@ pub fn virtual_shadow_standard_raster(
         bevy_log::debug!(
             "virtual shadow map standard raster incomplete ({reason}): every page renders again"
         );
-        state.mark_incomplete();
+        state.mark_incomplete(VirtualShadowRedrawCause::PipelinesCompiling);
     }
 }
 
@@ -471,19 +465,6 @@ fn all_ready<const N: usize>(
     ready: impl Fn(CachedComputePipelineId) -> bool,
 ) -> bool {
     pipelines.into_iter().all(|id| id.is_some_and(&ready))
-}
-
-/// Whether every pipeline the phase draws with is compiled.
-fn phase_pipelines_ready(
-    phase: &bevy_render::render_phase::BinnedRenderPhase<Shadow>,
-    pipeline_cache: &PipelineCache,
-) -> bool {
-    let ready =
-        |key: &crate::ShadowBatchSetKey| pipeline_cache.get_render_pipeline(key.pipeline).is_some();
-    phase.multidrawable_meshes.keys().all(ready)
-        && phase.batchable_meshes.keys().all(|(key, _)| ready(key))
-        && phase.unbatchable_meshes.keys().all(|(key, _)| ready(key))
-        && phase.non_mesh_items.keys().all(|(key, _)| ready(key))
 }
 
 #[cfg(test)]

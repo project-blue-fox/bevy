@@ -41,7 +41,7 @@
 //! reads. Devices without 32-bit texture atomics keep cascades.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use bevy_app::{App, Plugin, PostUpdate};
@@ -84,6 +84,7 @@ mod projection;
 mod shader_tests;
 mod standard;
 mod timers;
+pub(crate) mod waiting_casters;
 
 pub use projection::{
     virtual_shadow_projection, ViewVirtualShadowMask, ViewVirtualShadowMaskTexture,
@@ -101,8 +102,9 @@ pub use timers::{
     timed_compute_pass, timed_render_pass, VirtualShadowGpuTimerSamples, VirtualShadowGpuTimers,
     VirtualShadowTimerState, CASCADE_PREFIX as GPU_TIMER_CASCADE_PREFIX,
     CASCADE_TOTAL_LABEL as GPU_TIMER_CASCADE_TOTAL, FRAME_SLOTS as GPU_TIMER_FRAME_SLOTS,
-    TOTAL_LABEL as GPU_TIMER_TOTAL,
+    FULL_REDRAW_LABEL as GPU_TIMER_FULL_REDRAW, TOTAL_LABEL as GPU_TIMER_TOTAL,
 };
+pub use waiting_casters::WaitingShadowCasters;
 
 /// Adds virtual shadow maps for directional lights with [`VirtualShadowMap`].
 pub struct VirtualShadowMapPlugin;
@@ -128,6 +130,7 @@ impl Plugin for VirtualShadowMapPlugin {
             .insert_resource(stats)
             .init_resource::<VirtualShadowCasterBoxes>()
             .init_resource::<VirtualShadowInstanceLevels>()
+            .init_resource::<WaitingShadowCasters>()
             .add_systems(
                 RenderStartup,
                 (
@@ -148,7 +151,10 @@ impl Plugin for VirtualShadowMapPlugin {
                     prepare_virtual_shadow_maps
                         .in_set(RenderSystems::PrepareResources)
                         .in_set(VirtualShadowSystems::Prepare),
-                    material_changes::collect_standard_cutout_changes
+                    (
+                        material_changes::collect_standard_cutout_changes,
+                        waiting_casters::collect_waiting_shadow_casters,
+                    )
                         .in_set(RenderSystems::PrepareResources)
                         .before(VirtualShadowSystems::Prepare),
                     timers::prepare_virtual_shadow_gpu_timers
@@ -228,6 +234,74 @@ pub enum VirtualShadowSystems {
     Projection,
 }
 
+/// Why a virtual shadow map draws every page again in a frame.
+///
+/// Each of these concerns the whole map. A caster that changes, arrives or becomes ready to draw is no
+/// such cause: it marks the pages under its box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VirtualShadowRedrawCause {
+    /// The map was just made, or its settings changed.
+    NewMap,
+    /// The light turned.
+    LightTurned,
+    /// The LOD threshold of the meshlets changed ([`VirtualShadowCasterBoxes::invalidate_all`]).
+    LodThreshold,
+    /// A raster chain could not run last frame, as a rule because one of the pipelines that all casters
+    /// share is compiling.
+    PipelinesCompiling,
+    /// Draws were dropped for lack of output slots, and nobody knows which.
+    DrawsDropped,
+}
+
+impl VirtualShadowRedrawCause {
+    /// How many causes there are.
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// Every cause, in the order of [`VirtualShadowMapFrameStats::full_redraws`].
+    pub const ALL: [Self; 5] = [
+        Self::NewMap,
+        Self::LightTurned,
+        Self::LodThreshold,
+        Self::PipelinesCompiling,
+        Self::DrawsDropped,
+    ];
+
+    /// The bit of [`VirtualShadowMapFrameStats::full_redraw_causes`].
+    pub const fn bit(self) -> u32 {
+        1 << self as u32
+    }
+}
+
+/// What the CPU decided for a frame of a map; published with the GPU's statistics of that frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FrameDecisions {
+    /// [`VirtualShadowRedrawCause::bit`]s; 0: only pages that changed are drawn.
+    causes: u32,
+    /// Frames per cause since the map was made.
+    full_redraws: [u32; VirtualShadowRedrawCause::COUNT],
+    /// Rectangles of changed casters uploaded.
+    changed_boxes: u32,
+    /// Casters in the map's volume that are not drawn yet.
+    waiting_casters: u32,
+}
+
+impl FrameDecisions {
+    /// The next frame's decisions.
+    fn next(&self, causes: u32, changed_boxes: usize, waiting_casters: usize) -> Self {
+        let mut full_redraws = self.full_redraws;
+        for cause in VirtualShadowRedrawCause::ALL {
+            full_redraws[cause as usize] += u32::from(causes & cause.bit() != 0);
+        }
+        Self {
+            causes,
+            full_redraws,
+            changed_boxes: changed_boxes as u32,
+            waiting_casters: waiting_casters as u32,
+        }
+    }
+}
+
 /// What the last frame's page management did, read back from the GPU (a few frames late).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VirtualShadowMapFrameStats {
@@ -283,6 +357,16 @@ pub struct VirtualShadowMapFrameStats {
     /// The LOD threshold in texels these numbers were made with (`MeshletLodError::shadow_texels`;
     /// 0 without meshlets).
     pub meshlet_lod_texels: f32,
+    /// Why this frame drew every page again: [`VirtualShadowRedrawCause::bit`]s, 0 if it did not.
+    pub full_redraw_causes: u32,
+    /// Frames that drew every page again since the map was made, per [`VirtualShadowRedrawCause`]
+    /// (every frame counts, also those between two readbacks).
+    pub full_redraws: [u32; VirtualShadowRedrawCause::COUNT],
+    /// Boxes of changed casters whose pages this frame marked.
+    pub changed_boxes: u32,
+    /// Standard-mesh casters in the map's volume that were not drawn: mesh or material not prepared,
+    /// or pipeline compiling.
+    pub waiting_casters: u32,
     /// Counts up with every frame read back, so a reader can tell new numbers from old ones.
     pub readback: u64,
 }
@@ -393,8 +477,19 @@ const FLAG_REDRAW_COARSE: u32 = 8;
 const LEVEL_FLAG_RESET: u32 = 1;
 /// Physical pages per row of the pool texture (8192 texels).
 const POOL_COLUMNS: u32 = 64;
-/// More changed casters than this in a frame invalidate every page.
-const MAX_INVALIDATIONS: usize = 4096;
+/// Changed-caster rectangles per row of the invalidation's dispatch: a device takes at least 65535
+/// workgroups per dimension (`INVALIDATIONS_PER_ROW` in `management.wesl`).
+const INVALIDATIONS_PER_ROW: u32 = 32768;
+
+/// The workgroups that mark the pages under `count` rectangles in `levels` clipmap levels.
+fn invalidation_groups(count: u32, levels: u32) -> [u32; 3] {
+    [
+        count.min(INVALIDATIONS_PER_ROW),
+        levels,
+        count.div_ceil(INVALIDATIONS_PER_ROW),
+    ]
+}
+
 /// Size of `AllocState` in `management.wesl`, and the offsets of its fields read here.
 const ALLOC_STATE_SIZE: u64 = 128;
 /// The bytes of `AllocState` cleared every frame: all but its last word, `coarse_redrawn`.
@@ -912,9 +1007,12 @@ pub struct VirtualShadowMapState {
     gpu: VirtualShadowGpu,
     /// Workgroups of the entry passes and the pool passes.
     entry_count: u32,
-    /// Set by a raster pass that could not run this frame (pipelines still compiling): the pages it
-    /// should have filled are cached empty, so the next frame renders every page again.
-    incomplete: AtomicBool,
+    /// The causes ([`VirtualShadowRedrawCause::bit`]) for which the pages rendered this frame lack any
+    /// number of casters: the next frame renders every page again.
+    incomplete: AtomicU32,
+    decisions: FrameDecisions,
+    /// The decisions of the frame whose statistics are on their way back.
+    copied_decisions: FrameDecisions,
     /// Changed-caster rectangles uploaded this frame.
     invalidation_count: u32,
 }
@@ -963,8 +1061,9 @@ impl VirtualShadowMapState {
     }
 
     /// Called by a raster pass that skipped this frame's pages: the next frame renders every page.
-    pub fn mark_incomplete(&self) {
-        self.incomplete.store(true, Ordering::Relaxed);
+    /// For single casters that are not ready there is [`WaitingShadowCasters`].
+    pub fn mark_incomplete(&self, cause: VirtualShadowRedrawCause) {
+        self.incomplete.fetch_or(cause.bit(), Ordering::Relaxed);
     }
 }
 
@@ -973,6 +1072,7 @@ fn prepare_virtual_shadow_maps(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     boxes: Res<VirtualShadowCasterBoxes>,
+    waiting: Res<WaitingShadowCasters>,
     stats: Res<VirtualShadowMapStats>,
     mut views: Query<(
         Entity,
@@ -997,7 +1097,9 @@ fn prepare_virtual_shadow_maps(
                     frame: 1,
                     gpu: VirtualShadowGpu::new(&device, settings),
                     entry_count: n * n * settings.level_count,
-                    incomplete: AtomicBool::new(false),
+                    incomplete: AtomicU32::new(0),
+                    decisions: FrameDecisions::default(),
+                    copied_decisions: FrameDecisions::default(),
                     invalidation_count: 0,
                 });
                 fresh.as_mut().unwrap()
@@ -1034,7 +1136,7 @@ fn prepare_virtual_shadow_maps(
                 );
                 // Draws without an output slot left their pages without those casters.
                 if standard[2] > 0 {
-                    state.mark_incomplete();
+                    state.mark_incomplete(VirtualShadowRedrawCause::DrawsDropped);
                 }
                 let (needed, dropped, texels) = meshlet_numbers(r);
                 stats.set(VirtualShadowMapFrameStats {
@@ -1062,6 +1164,10 @@ fn prepare_virtual_shadow_maps(
                     meshlet_cluster_slots_needed: needed,
                     meshlet_clusters_dropped: dropped,
                     meshlet_lod_texels: texels,
+                    full_redraw_causes: state.copied_decisions.causes,
+                    full_redraws: state.copied_decisions.full_redraws,
+                    changed_boxes: state.copied_decisions.changed_boxes,
+                    waiting_casters: state.copied_decisions.waiting_casters,
                     readback: 0,
                 });
             }
@@ -1092,11 +1198,21 @@ fn prepare_virtual_shadow_maps(
         if bevy_log::tracing::enabled!(bevy_log::Level::DEBUG) {
             flags |= FLAG_COUNT_FRAGMENTS;
         }
-        if is_fresh
-            || boxes.invalidate_all
-            || state.light_from_world != view.light_from_world
-            || state.incomplete.swap(false, Ordering::Relaxed)
-        {
+        // Any number of changed casters marks its own pages only.
+        let mut causes = state.incomplete.swap(0, Ordering::Relaxed);
+        for (cause, is_so) in [
+            (VirtualShadowRedrawCause::NewMap, is_fresh),
+            (
+                VirtualShadowRedrawCause::LightTurned,
+                state.light_from_world != view.light_from_world,
+            ),
+            (VirtualShadowRedrawCause::LodThreshold, boxes.invalidate_all),
+        ] {
+            if is_so {
+                causes |= cause.bit();
+            }
+        }
+        if causes != 0 {
             flags |= FLAG_INVALIDATE_ALL;
         }
         if boxes.redraw_coarse {
@@ -1122,26 +1238,21 @@ fn prepare_virtual_shadow_maps(
 
         // Changed casters as light-space rectangles, those that make pages stale first. Without a static
         // layer every change does.
-        let box_count = boxes.stale.len() + boxes.dynamic.len();
         let stale_count = if settings.static_separation {
             boxes.stale.len()
         } else {
-            box_count
+            boxes.stale.len() + boxes.dynamic.len()
         };
-        let rects: Vec<[f32; 4]> = if box_count > MAX_INVALIDATIONS {
-            flags |= FLAG_INVALIDATE_ALL;
-            Vec::new()
-        } else {
-            boxes
-                .stale
-                .iter()
-                .chain(&boxes.dynamic)
-                .map(|b| {
-                    let (min, max) = b.light_bounds(&view.light_from_world);
-                    [min.x, min.y, max.x, max.y]
-                })
-                .collect()
-        };
+        let rects: Vec<[f32; 4]> = boxes
+            .stale
+            .iter()
+            .chain(&boxes.dynamic)
+            .map(|b| {
+                let (min, max) = b.light_bounds(&view.light_from_world);
+                [min.x, min.y, max.x, max.y]
+            })
+            .collect();
+        state.decisions = state.decisions.next(causes, rects.len(), waiting.count());
         if rects.len() > state.gpu.invalidation_capacity {
             let capacity = rects.len().next_power_of_two();
             state.gpu.invalidations = device.create_buffer(&BufferDescriptor {
@@ -1307,6 +1418,11 @@ pub fn virtual_shadow_page_management(
     let timers = timers.as_deref();
     let (state, bind_groups, view_offset, extracted_view, resolution_override, msaa) =
         view.into_inner();
+    if let Some(timers) = timers
+        && state.decisions.causes != 0
+    {
+        timers.mark_full_redraw();
+    }
     let get = |id| pipeline_cache.get_compute_pipeline(id);
     let (
         Some(update_entries),
@@ -1362,7 +1478,7 @@ pub fn virtual_shadow_page_management(
         steps.push((
             MARK_DEPTH_LABEL,
             invalidate,
-            [state.invalidation_count, state.settings.level_count, 1],
+            invalidation_groups(state.invalidation_count, state.settings.level_count),
         ));
     }
     steps.push((
@@ -1455,11 +1571,12 @@ pub fn virtual_shadow_page_management(
 
 /// After the frame's passes: copies the allocation state to the readback buffer, unless it is busy.
 fn copy_virtual_shadow_stats(
-    views: Query<&VirtualShadowMapState>,
+    mut views: Query<&mut VirtualShadowMapState>,
     render_device: Res<RenderDevice>,
     mut pending: ResMut<PendingCommandBuffers>,
 ) {
-    for state in &views {
+    for mut state in &mut views {
+        let state = &mut *state;
         let gpu = &state.gpu;
         if gpu
             .stats_state
@@ -1493,6 +1610,7 @@ fn copy_virtual_shadow_stats(
         );
         pending.push_encoder(encoder, "virtual_shadow_stats_copy");
         gpu.stats_taken.store(true, Ordering::Relaxed);
+        state.copied_decisions = state.decisions;
     }
 }
 
@@ -1567,6 +1685,40 @@ mod tests {
             main_pass_size(&view, Some(&resolution)),
             UVec2::new(2016, 1200)
         );
+    }
+
+    #[test]
+    fn the_invalidation_covers_any_number_of_rectangles_within_the_workgroup_limit() {
+        for count in [1, 4096, 4097, 32768, 32769, 65535, 65536, 1_000_000] {
+            let [x, y, z] = invalidation_groups(count, 13);
+            assert!(x <= 65535 && z <= 65535);
+            assert_eq!(y, 13);
+            // `management.wesl`: the rectangle of a workgroup.
+            let last = (z - 1) * INVALIDATIONS_PER_ROW + x - 1;
+            assert!(last + 1 >= count);
+            assert!((z - 1) * INVALIDATIONS_PER_ROW < count, "no empty row");
+        }
+        let shader = include_str!("management.wesl");
+        assert!(shader.contains(&format!(
+            "const INVALIDATIONS_PER_ROW = {INVALIDATIONS_PER_ROW}u;"
+        )));
+    }
+
+    #[test]
+    fn a_frame_counts_once_for_each_of_its_causes() {
+        use VirtualShadowRedrawCause::{LightTurned, NewMap};
+        let quiet = FrameDecisions::default().next(0, 5, 2);
+        assert_eq!(quiet.full_redraws, [0; VirtualShadowRedrawCause::COUNT]);
+        assert_eq!((quiet.changed_boxes, quiet.waiting_casters), (5, 2));
+        let both = quiet.next(LightTurned.bit() | NewMap.bit(), 0, 0);
+        let after = both.next(LightTurned.bit(), 0, 0).next(0, 0, 0);
+        assert_eq!(after.causes, 0);
+        assert_eq!(after.full_redraws[LightTurned as usize], 2);
+        assert_eq!(after.full_redraws[NewMap as usize], 1);
+        assert_eq!(after.full_redraws.iter().sum::<u32>(), 3);
+        for (index, cause) in VirtualShadowRedrawCause::ALL.into_iter().enumerate() {
+            assert_eq!(cause as usize, index);
+        }
     }
 
     #[test]

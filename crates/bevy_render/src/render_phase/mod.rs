@@ -1165,6 +1165,29 @@ where
             .insert(main_entity, new_cached_binned_entity);
     }
 
+    /// The entities in the batch sets whose key `wanted` accepts.
+    ///
+    /// Looks through the phase's entities only when there is such a batch set.
+    pub fn entities_of_batch_sets(
+        &self,
+        wanted: impl Fn(&BPI::BatchSetKey) -> bool,
+    ) -> impl Iterator<Item = MainEntity> {
+        let any = self.multidrawable_meshes.keys().any(&wanted)
+            || self.batchable_meshes.keys().any(|(key, _)| wanted(key))
+            || self.unbatchable_meshes.keys().any(|(key, _)| wanted(key))
+            || self.non_mesh_items.keys().any(|(key, _)| wanted(key));
+        any.then_some(&self.cached_entity_bin_keys)
+            .into_iter()
+            .flatten()
+            .filter(move |(_, cached)| {
+                cached
+                    .cached_bin_key
+                    .as_ref()
+                    .is_some_and(|key| wanted(&key.batch_set_key))
+            })
+            .map(|(entity, _)| *entity)
+    }
+
     /// Encodes the GPU commands needed to render all entities in this phase.
     pub fn render<'w>(
         &self,
