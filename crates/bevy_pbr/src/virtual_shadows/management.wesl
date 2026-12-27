@@ -142,17 +142,22 @@ fn update_entries(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicStore(&page_table[e], entry);
 }
 
+/// Rectangles per row of the dispatch (`mod.rs`).
+const INVALIDATIONS_PER_ROW = 32768u;
+
 /// Marks the mapped pages under changed casters: dirty under a static one, under a dynamic one only to
 /// draw their dynamic casters again. One workgroup per (caster rectangle, level), its threads striding over
-/// the rectangle's pages within the level's region.
+/// the rectangle's pages within the level's region. The rectangles lie in rows along x and z.
 @compute
 @workgroup_size(64, 1, 1)
 fn invalidate(
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) thread: u32,
 ) {
-    let rect = invalidations[group.x];
-    let change = select(ENTRY_DYNAMIC, ENTRY_DIRTY, group.x < vsm.stale_count);
+    let rect_index = group.z * INVALIDATIONS_PER_ROW + group.x;
+    if rect_index >= vsm.invalidation_count { return; }
+    let rect = invalidations[rect_index];
+    let change = select(ENTRY_DYNAMIC, ENTRY_DIRTY, rect_index < vsm.stale_count);
     let level_index = group.y;
     let level = &vsm.levels[level_index];
     let n = i32(vsm.pages_per_side);

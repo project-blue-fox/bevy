@@ -46,6 +46,9 @@ pub const FRAME_SLOTS: u32 = 8;
 pub const QUERIES_PER_FRAME: u32 = 128;
 /// The label of the span over the whole chain.
 pub const TOTAL_LABEL: &str = "virtual_shadow_total";
+/// The label of [`TOTAL_LABEL`]'s span in the frames that drew every page again
+/// (`VirtualShadowRedrawCause`); those frames are in [`TOTAL_LABEL`] too.
+pub const FULL_REDRAW_LABEL: &str = "virtual_shadow_total_full_redraw";
 /// Part of the label of every pass of the virtual shadow map, the meshlets' too. Only these are in
 /// [`TOTAL_LABEL`]: other passes may use the timers.
 const CHAIN_LABEL_PART: &str = "virtual_shadow_";
@@ -121,6 +124,8 @@ struct Slot {
     state: Arc<AtomicU8>,
     /// The label of each timed pass, in query order (two queries each).
     labels: Vec<&'static str>,
+    /// The frame drew every page again.
+    full_redraw: bool,
 }
 
 /// The passes of the frame being recorded.
@@ -129,6 +134,7 @@ struct Recording {
     /// The frame range, if this frame is timed.
     slot: Option<usize>,
     labels: Vec<&'static str>,
+    full_redraw: bool,
     untimed: u32,
 }
 
@@ -172,6 +178,7 @@ impl VirtualShadowTimerState {
                     }),
                     state: Arc::new(AtomicU8::new(SLOT_IDLE)),
                     labels: Vec::new(),
+                    full_redraw: false,
                 })
                 .collect(),
             recording: Mutex::new(Recording::default()),
@@ -199,6 +206,14 @@ impl VirtualShadowTimerState {
         }
         recording.labels.push(label);
         Some(slot as u32 * QUERIES_PER_FRAME + index)
+    }
+
+    /// Says that the frame being recorded draws every page of a map again ([`FULL_REDRAW_LABEL`]).
+    pub(super) fn mark_full_redraw(&self) {
+        self.recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .full_redraw = true;
     }
 
     /// The `timestamp_writes` of a compute pass labelled `label` (`None`: not timed).
@@ -315,6 +330,10 @@ pub(super) fn prepare_virtual_shadow_gpu_timers(
             samples.frames += 1;
             samples.skipped += frame.skipped;
             for (label, ms) in frame.spans {
+                if slot.full_redraw && label == TOTAL_LABEL {
+                    let redraws = samples.passes.entry(FULL_REDRAW_LABEL.into());
+                    redraws.or_default().push(ms);
+                }
                 samples.passes.entry(label.into()).or_default().push(ms);
             }
         }
@@ -330,6 +349,7 @@ pub(super) fn prepare_virtual_shadow_gpu_timers(
     let slot = (state.frame % FRAME_SLOTS) as usize;
     state.frame = state.frame.wrapping_add(1);
     recording.labels.clear();
+    recording.full_redraw = false;
     recording.slot = (state.slots[slot].state.load(Ordering::Acquire) == SLOT_IDLE).then_some(slot);
 }
 
@@ -431,8 +451,10 @@ pub(super) fn resolve_virtual_shadow_gpu_timers(
             return;
         }
         let labels = core::mem::take(&mut recording.labels);
+        let full_redraw = recording.full_redraw;
         drop(recording);
         state.slots[slot].labels = labels;
+        state.slots[slot].full_redraw = full_redraw;
         state.slots[slot]
             .state
             .store(SLOT_RECORDED, Ordering::Release);
