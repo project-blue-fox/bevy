@@ -20,10 +20,91 @@ pub struct AdapterMemoryHeap {
 
 impl RenderAdapter {
     /// The memory heaps of the adapter, read from the driver at each call. `None` on backends other
-    /// than Vulkan.
+    /// than Vulkan, Metal and DX12.
     pub fn memory_heaps(&self) -> Option<Vec<AdapterMemoryHeap>> {
         read(self)
     }
+}
+
+/// Reads the heaps from the adapter's backend.
+fn read(adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
+    match adapter.get_info().backend {
+        wgpu::Backend::Vulkan => read_vulkan(adapter),
+        wgpu::Backend::Metal => read_metal(adapter),
+        wgpu::Backend::Dx12 => read_dx12(adapter),
+        _ => None,
+    }
+}
+
+/// Metal: one heap, sized by the device's recommended working set; the device's current allocations
+/// are its usage.
+#[cfg(target_os = "macos")]
+fn read_metal(adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
+    use objc2_metal::MTLDevice;
+
+    // SAFETY: the raw adapter is only read from, and is dropped before `adapter`.
+    let raw = unsafe { adapter.as_hal::<wgpu::hal::api::Metal>() }?;
+    let device = raw.raw_device();
+    let size = device.recommendedMaxWorkingSetSize();
+    Some(vec![AdapterMemoryHeap {
+        size,
+        device_local: true,
+        budget: Some(size),
+        usage: Some(device.currentAllocatedSize() as u64),
+    }])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_metal(_adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
+    None
+}
+
+/// DX12: the dedicated video memory as the local heap and, when the adapter has shared system
+/// memory, that as a second heap; each segment group's video memory info gives its budget and usage.
+#[cfg(windows)]
+fn read_dx12(adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+
+    fn query(
+        adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter3,
+        group: DXGI_MEMORY_SEGMENT_GROUP,
+    ) -> Option<DXGI_QUERY_VIDEO_MEMORY_INFO> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `adapter` is a live adapter and `info` is a valid out pointer for the call.
+        unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.ok()?;
+        Some(info)
+    }
+
+    // SAFETY: the raw adapter is only read from, and is dropped before `adapter`.
+    let raw = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    let adapter = raw.as_raw();
+    // SAFETY: the adapter is live and `GetDesc1` writes into a valid out pointer.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let local = query(adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    let mut heaps = vec![AdapterMemoryHeap {
+        size: desc.DedicatedVideoMemory as u64,
+        device_local: true,
+        budget: Some(local.Budget),
+        usage: Some(local.CurrentUsage),
+    }];
+    if desc.SharedSystemMemory > 0 {
+        let non_local = query(adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+        heaps.push(AdapterMemoryHeap {
+            size: desc.SharedSystemMemory as u64,
+            device_local: false,
+            budget: Some(non_local.Budget),
+            usage: Some(non_local.CurrentUsage),
+        });
+    }
+    Some(heaps)
+}
+
+#[cfg(not(windows))]
+fn read_dx12(_adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
+    None
 }
 
 #[cfg(not(any(
@@ -32,7 +113,7 @@ impl RenderAdapter {
     target_os = "android",
     target_os = "freebsd"
 )))]
-fn read(_adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
+fn read_vulkan(_adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
     None
 }
 
@@ -42,7 +123,7 @@ fn read(_adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
     target_os = "android",
     target_os = "freebsd"
 ))]
-fn read(adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
+fn read_vulkan(adapter: &wgpu::Adapter) -> Option<Vec<AdapterMemoryHeap>> {
     use core::ffi::c_void;
 
     /// `VK_API_VERSION_1_1`, whose `vkGetPhysicalDeviceMemoryProperties2` the budget needs.

@@ -130,6 +130,17 @@ proptest-derive = "0.8"
 # noop backend used for tests via test_utils.rs
 wgpu = { version = "30", default-features = false, features = ["noop"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { version = "0.3", default-features = false, features = [
+  "std",
+  "MTLDevice",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = [
+  "Win32_Graphics_Dxgi",
+] }
+
 [target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
 send_wrapper = { version = "0.6.0" }
 
