@@ -34,7 +34,7 @@ use bevy_render::{render_resource::ShaderType, Extract};
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Reflect)]
 #[reflect(Resource, Default, Clone, Debug, PartialEq)]
 pub struct MeshletAssemblyWind {
-    /// World x and z, in m/s. Above 2 m/s the assemblies do not sway further.
+    /// World x and z, in m/s. The bend grows to 2 m/s and saturates towards 3 m/s.
     pub velocity: Vec2,
     /// How much the gusts add, 0.0 for none.
     pub gust: f32,
@@ -74,6 +74,16 @@ impl Default for MeshletAssemblyWind {
 const FADE_ERROR: (f32, f32) = (1.1, 1.6);
 /// How much a push lowers what it moves, as a share of the push.
 const SAG: f32 = 0.3;
+/// Wind speed (m/s) up to which the bend grows linearly, and the extra bend a gale adds: the bend
+/// saturates at `WIND_KNEE + WIND_GALE` = 3 m/s.
+const WIND_KNEE: f32 = 2.0;
+const WIND_GALE: f32 = 1.0;
+
+/// How far the wind pushes at `speed` m/s: the speed itself up to [`WIND_KNEE`], saturating towards
+/// `WIND_KNEE + WIND_GALE` above it. Mirrors `wind_bend` in `wind_common.wesl`.
+fn wind_bend(speed: f32) -> f32 {
+    speed.min(WIND_KNEE) + WIND_GALE * ops::tanh((speed - WIND_KNEE).max(0.0) / WIND_GALE)
+}
 
 /// `Wind` of the shader.
 #[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
@@ -95,7 +105,7 @@ impl From<&MeshletAssemblyWind> for GpuWind {
         Self {
             direction: wind.velocity.normalize_or(Vec2::X),
             amplitude: if speed.is_finite() {
-                speed.min(2.0)
+                wind_bend(speed)
             } else {
                 0.0
             },
@@ -405,5 +415,32 @@ mod tests {
         assert_eq!(winds.now, GpuWind::from(&storm(5.1)));
         winds.advance(&storm(5.1));
         assert_eq!(winds.previous, winds.now, "time stands still");
+    }
+
+    #[test]
+    fn a_gale_bends_more_than_a_breeze_and_the_bend_has_a_limit() {
+        assert_eq!(wind_bend(0.0), 0.0);
+        assert_eq!(wind_bend(1.75), 1.75, "the breeze is unchanged");
+        assert_eq!(wind_bend(WIND_KNEE), WIND_KNEE);
+        let storm = wind_bend(1.75);
+        let gale = wind_bend(7.65);
+        assert!(gale > 1.5 * storm, "breeze {storm} m/s, gale {gale} m/s");
+        assert!(gale < WIND_KNEE + WIND_GALE, "a limit: {gale}");
+        assert_eq!(wind_bend(1000.0), WIND_KNEE + WIND_GALE);
+        assert!(
+            wind_bend(3.0) > wind_bend(2.5) && wind_bend(2.5) > wind_bend(2.0),
+            "still rising"
+        );
+        let wind = MeshletAssemblyWind {
+            velocity: Vec2::new(3.0 * 1.5, -3.0 * 2.0),
+            ..Default::default()
+        };
+        assert_eq!(wind.velocity.length(), 7.5);
+        assert!((GpuWind::from(&wind).amplitude - wind_bend(7.5)).abs() < 1e-6);
+        let endless = MeshletAssemblyWind {
+            velocity: Vec2::splat(f32::INFINITY),
+            ..Default::default()
+        };
+        assert_eq!(GpuWind::from(&endless).amplitude, 0.0);
     }
 }

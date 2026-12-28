@@ -158,6 +158,8 @@ struct Prototype {
     bounds: Option<Aabb>,
     /// Index into the shader's `prototypes`.
     index: u32,
+    /// The slots of the assemblies that use this prototype, at most once each.
+    assemblies: Vec<u32>,
     counts: PartCounts,
     /// The component changed since the tables were built.
     changed: bool,
@@ -185,8 +187,27 @@ impl Prototype {
             assembly,
             bounds: None,
             index: 0,
+            assemblies: Vec::new(),
             counts: PartCounts::default(),
             changed: true,
+        }
+    }
+
+    /// Adds `slot` to the prototype's assemblies; the caller checked it was not there yet.
+    fn add_assembly(&mut self, slot: u32) {
+        self.assemblies.push(slot);
+        self.counts.assemblies = self.assemblies.len() as u32;
+    }
+
+    /// Drops `slot` from the prototype's assemblies, if it is there.
+    fn remove_assembly(&mut self, slot: u32) {
+        if let Some(index) = self
+            .assemblies
+            .iter()
+            .position(|&assembly| assembly == slot)
+        {
+            self.assemblies.swap_remove(index);
+            self.counts.assemblies = self.assemblies.len() as u32;
         }
     }
 
@@ -361,21 +382,81 @@ impl AssemblyManager {
             self.gpu_assemblies.set(slot, GpuAssembly::NONE);
         }
         let old = self.assemblies[index].replace(assembly);
-        self.changed |= old.is_none_or(|old| {
-            old.prototype != assembly.prototype || old.instance_slot != assembly.instance_slot
-        });
+        if old.is_none_or(|old| old.prototype != assembly.prototype) {
+            if let Some(old) = old
+                && let Some(prototype) = self.prototypes.get_mut(&old.prototype)
+            {
+                prototype.remove_assembly(slot);
+            }
+            if let Some(prototype) = self.prototypes.get_mut(&assembly.prototype) {
+                prototype.add_assembly(slot);
+            }
+            self.changed = true;
+        }
+        let gpu = GpuAssembly {
+            instance_slot: assembly.instance_slot,
+            prototype: self
+                .prototypes
+                .get(&assembly.prototype)
+                .map_or(GpuAssembly::NO_PROTOTYPE, |prototype| prototype.index),
+        };
+        if *self.gpu_assemblies.get(slot) != gpu {
+            self.gpu_assemblies.set(slot, gpu);
+        }
+        self.changed |= old.is_none_or(|old| old.instance_slot != assembly.instance_slot);
     }
 
     fn remove(&mut self, entity: MainEntity) {
         let Some(slot) = self.slots.remove(entity) else {
             return;
         };
-        self.assemblies[slot as usize] = None;
+        if let Some(old) = self.assemblies[slot as usize].take()
+            && let Some(prototype) = self.prototypes.get_mut(&old.prototype)
+        {
+            prototype.remove_assembly(slot);
+        }
         self.gpu_assemblies.set(slot, GpuAssembly::NONE);
         let len = self.slots.len();
         self.assemblies.truncate(len as usize);
         self.gpu_assemblies.truncate(len);
         self.changed = true;
+    }
+
+    /// Puts a prototype in place, keeping the assemblies that point at its entity.
+    fn insert_prototype(&mut self, entity: MainEntity, mut prototype: Prototype) {
+        prototype.assemblies = match self.prototypes.get_mut(&entity) {
+            Some(old) => mem::take(&mut old.assemblies),
+            None => (0..self.assemblies.len() as u32)
+                .filter(|&slot| {
+                    self.assemblies[slot as usize]
+                        .is_some_and(|assembly| assembly.prototype == entity)
+                })
+                .collect(),
+        };
+        prototype.counts.assemblies = prototype.assemblies.len() as u32;
+        self.prototypes.insert(entity, prototype);
+    }
+
+    /// Removes the prototype of `entity`: its assemblies lose their parts and the shadows kept
+    /// under them.
+    fn remove_prototype(&mut self, entity: MainEntity, instances: &mut InstanceManager) {
+        let Some(prototype) = self.prototypes.remove(&entity) else {
+            return;
+        };
+        self.prototypes_removed = true;
+        for &slot in &prototype.assemblies {
+            let Some(assembly) = self.assemblies[slot as usize] else {
+                continue;
+            };
+            instances.assembly_parts_changed(assembly.instance_slot, None);
+            let gpu = GpuAssembly {
+                instance_slot: assembly.instance_slot,
+                prototype: GpuAssembly::NO_PROTOTYPE,
+            };
+            if *self.gpu_assemblies.get(slot) != gpu {
+                self.gpu_assemblies.set(slot, gpu);
+            }
+        }
     }
 
     /// The caster box of an assembly at `transform`, while its prototype is drawn.
@@ -403,6 +484,11 @@ impl AssemblyManager {
 
         if !rebuilt.is_empty() || mem::take(&mut self.prototypes_removed) {
             // Everything is packed again: prototypes are few and change rarely.
+            let indices: MainEntityHashMap<u32> = self
+                .prototypes
+                .iter()
+                .map(|(entity, prototype)| (*entity, prototype.index))
+                .collect();
             let parts = self.gpu_parts.get_mut();
             let prototypes = self.gpu_prototypes.get_mut();
             let bones = self.gpu_bones.get_mut();
@@ -437,40 +523,41 @@ impl AssemblyManager {
                 };
             }
             drop(shared);
-            for assembly in self.assemblies.iter().flatten() {
-                if rebuilt.contains(&assembly.prototype) {
-                    instances.assembly_parts_changed(
-                        assembly.instance_slot,
-                        self.world_box(assembly.prototype, &assembly.transform),
-                    );
+
+            // Only the assemblies of prototypes whose index moved or whose parts were built again
+            // have a new GPU entry; the others keep theirs.
+            for (entity, prototype) in &self.prototypes {
+                let built_again = rebuilt.contains(entity);
+                if !built_again && indices.get(entity) == Some(&prototype.index) {
+                    continue;
+                }
+                for &slot in &prototype.assemblies {
+                    let Some(assembly) = self.assemblies[slot as usize] else {
+                        continue;
+                    };
+                    let gpu = GpuAssembly {
+                        instance_slot: assembly.instance_slot,
+                        prototype: prototype.index,
+                    };
+                    if *self.gpu_assemblies.get(slot) != gpu {
+                        self.gpu_assemblies.set(slot, gpu);
+                    }
+                    if built_again {
+                        let box_ = prototype
+                            .bounds
+                            .map(|aabb| WorldBox::from_aabb(&aabb, &assembly.transform));
+                        instances.assembly_parts_changed(assembly.instance_slot, box_);
+                    }
                 }
             }
         }
 
-        if mem::take(&mut self.changed) {
-            for prototype in self.prototypes.values_mut() {
-                prototype.counts.assemblies = 0;
-            }
-            for (slot, assembly) in self.assemblies.iter().enumerate() {
-                let Some(assembly) = assembly else { continue };
-                let prototype = self.prototypes.get_mut(&assembly.prototype);
-                let gpu = GpuAssembly {
-                    instance_slot: assembly.instance_slot,
-                    prototype: prototype.map_or(GpuAssembly::NO_PROTOTYPE, |prototype| {
-                        prototype.counts.assemblies += 1;
-                        prototype.index
-                    }),
-                };
-                if *self.gpu_assemblies.get(slot as u32) != gpu {
-                    self.gpu_assemblies.set(slot as u32, gpu);
-                }
-            }
-        }
         self.plan = GpuRangePlan::new(
             budget,
             self.plan.reserved,
             self.prototypes.values().map(|prototype| prototype.counts),
         );
+        self.changed = false;
     }
 
     /// The counters of this frame's expansion (`MeshletCapacity`), if it runs.
@@ -540,21 +627,11 @@ pub(crate) fn extract_meshlet_assemblies(
         let bounds = manager.prototypes.get(&entity).and_then(|old| old.bounds);
         let mut prototype = Prototype::new(assembly.clone());
         prototype.bounds = bounds;
-        manager.prototypes.insert(entity, prototype);
+        manager.insert_prototype(entity, prototype);
     }
     for entity in removed_prototypes.read() {
-        if !prototypes.contains(entity)
-            && manager
-                .prototypes
-                .remove(&MainEntity::from(entity))
-                .is_some()
-        {
-            manager.prototypes_removed = true;
-            for assembly in manager.assemblies.iter().flatten() {
-                if assembly.prototype.id() == entity {
-                    instances.assembly_parts_changed(assembly.instance_slot, None);
-                }
-            }
+        if !prototypes.contains(entity) {
+            manager.remove_prototype(MainEntity::from(entity), instances);
         }
     }
 
@@ -983,4 +1060,286 @@ pub(crate) fn expand_meshlet_assemblies(
         pass.dispatch_workgroups_indirect(&range.dispatch_args, 0);
     }
     pending.push_encoder(encoder, "meshlet_expand_assemblies");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUDGET: u32 = 1 << 18;
+
+    fn entity(index: u32) -> MainEntity {
+        MainEntity::from(Entity::from_raw_u32(index).unwrap())
+    }
+
+    fn prototype() -> Prototype {
+        Prototype::new(MeshletAssembly::default())
+    }
+
+    fn assembly(prototype: MainEntity, instance_slot: u32) -> Assembly {
+        Assembly {
+            prototype,
+            instance_slot,
+            transform: GlobalTransform::default(),
+        }
+    }
+
+    /// Adds `entity` to `instances` as an assembly whose parts do not cast shadows, and returns its
+    /// instance slot. `box_` is the box its parts were last reported to cast.
+    fn add_instance(
+        instances: &mut InstanceManager,
+        entity: MainEntity,
+        box_: Option<WorldBox>,
+    ) -> u32 {
+        instances.set_instance(
+            entity,
+            ExtractedInstance {
+                kind: SlotKind::Assembly,
+                root_bvh_node: 0,
+                aabb: MeshletAabb {
+                    center: Vec3::ZERO,
+                    half_extent: Vec3::ZERO,
+                },
+                bvh_depth: 0,
+                transform: Affine3A::IDENTITY,
+                previous_transform: Affine3A::IDENTITY,
+                world_box: box_,
+                layers: RenderLayers::default(),
+                not_shadow_receiver: false,
+                not_decal_receiver: false,
+                not_shadow_caster: false,
+                dynamic_shadow_caster: false,
+                stand_in_group: 0,
+            },
+        );
+        instances.slot(entity).unwrap().0
+    }
+
+    fn box_at_origin() -> WorldBox {
+        WorldBox::from_aabb(
+            &Aabb {
+                center: Vec3::ZERO.into(),
+                half_extents: Vec3::ONE.into(),
+            },
+            &GlobalTransform::default(),
+        )
+    }
+
+    fn manager() -> (AssemblyManager, InstanceManager, MeshletAssemblyBounds) {
+        let mut producers = MeshletInstanceProducers::default();
+        let producer = producers.register("test_assemblies");
+        (
+            AssemblyManager::new(producer),
+            InstanceManager::new(),
+            MeshletAssemblyBounds::default(),
+        )
+    }
+
+    /// Checks the incremental state against a walk over all assemblies: every prototype's count and
+    /// slot list, every GPU entry, and the range plan.
+    fn assert_state(manager: &AssemblyManager) {
+        let mut expected: MainEntityHashMap<Vec<u32>> = manager
+            .prototypes
+            .keys()
+            .map(|entity| (*entity, Vec::new()))
+            .collect();
+        let mut counted = 0;
+        for (slot, assembly) in manager.assemblies.iter().enumerate() {
+            let Some(assembly) = assembly else {
+                continue;
+            };
+            let prototype = manager.prototypes.get(&assembly.prototype);
+            assert_eq!(
+                *manager.gpu_assemblies.get(slot as u32),
+                GpuAssembly {
+                    instance_slot: assembly.instance_slot,
+                    prototype: prototype
+                        .map_or(GpuAssembly::NO_PROTOTYPE, |prototype| prototype.index),
+                },
+                "GPU entry of slot {slot}"
+            );
+            if let Some(slots) = expected.get_mut(&assembly.prototype) {
+                slots.push(slot as u32);
+                counted += 1;
+            }
+        }
+        let mut total = 0;
+        for (entity, prototype) in &manager.prototypes {
+            let mut slots = prototype.assemblies.clone();
+            slots.sort_unstable();
+            assert_eq!(slots, expected[entity], "assemblies of {entity:?}");
+            assert_eq!(prototype.counts.assemblies, slots.len() as u32);
+            total += prototype.counts.assemblies;
+        }
+        assert_eq!(total, counted, "every assembly is counted once");
+        assert_eq!(
+            manager.plan,
+            GpuRangePlan::new(
+                BUDGET,
+                manager.plan.reserved,
+                manager
+                    .prototypes
+                    .values()
+                    .map(|prototype| prototype.counts),
+            )
+        );
+    }
+
+    #[test]
+    fn counts_and_gpu_entries_follow_assembly_sets_and_removes() {
+        let (mut manager, mut instances, bounds) = manager();
+        let (p1, p2) = (entity(5), entity(10));
+        manager.insert_prototype(p1, prototype());
+        manager.insert_prototype(p2, prototype());
+
+        let (a1, a2, a3) = (entity(100), entity(101), entity(102));
+        let (s1, s2, s3) = (
+            add_instance(&mut instances, a1, None),
+            add_instance(&mut instances, a2, None),
+            add_instance(&mut instances, a3, None),
+        );
+        manager.set(a1, assembly(p1, s1));
+        manager.set(a2, assembly(p1, s2));
+        manager.set(a3, assembly(p2, s3));
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert_eq!(manager.prototypes[&p1].counts.assemblies, 2);
+        assert_eq!(manager.prototypes[&p2].counts.assemblies, 1);
+
+        // A loaded representation's parts: the counts carry into the range plan.
+        manager.prototypes.get_mut(&p1).unwrap().counts.near = 10;
+        manager.prototypes.get_mut(&p1).unwrap().counts.far = 2;
+        manager.prototypes.get_mut(&p2).unwrap().counts.near = 4;
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert!(manager.plan.reserved >= 128);
+
+        // Moving one assembly to the other prototype moves its count and its GPU entry.
+        manager.set(a2, assembly(p2, s2));
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert_eq!(manager.prototypes[&p1].counts.assemblies, 1);
+        assert_eq!(manager.prototypes[&p2].counts.assemblies, 2);
+
+        // Removing one drops it from its prototype and from the GPU.
+        manager.remove(a1);
+        instances.remove_instance(a1);
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert_eq!(manager.prototypes[&p1].counts.assemblies, 0);
+        assert_eq!(*manager.gpu_assemblies.get(s1), GpuAssembly::NONE);
+
+        // A new assembly takes the freed slot and is counted; a later one sorts after it.
+        let a4 = entity(103);
+        let s4 = add_instance(&mut instances, a4, None);
+        assert_eq!(s4, s1, "the freed slot is reused");
+        manager.set(a4, assembly(p1, s4));
+        let a5 = entity(104);
+        let s5 = add_instance(&mut instances, a5, None);
+        manager.set(a5, assembly(p1, s5));
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert_eq!(manager.prototypes[&p1].counts.assemblies, 2);
+        assert_eq!(manager.prototypes[&p2].counts.assemblies, 2);
+    }
+
+    #[test]
+    fn a_new_rebuilt_or_removed_prototype_updates_its_assemblies_gpu_entries() {
+        let (mut manager, mut instances, bounds) = manager();
+        let (p1, p2) = (entity(5), entity(10));
+        manager.insert_prototype(p1, prototype());
+        manager.insert_prototype(p2, prototype());
+
+        let (a1, a2, a3) = (entity(100), entity(101), entity(102));
+        let (s1, s2, s3) = (
+            add_instance(&mut instances, a1, None),
+            add_instance(&mut instances, a2, None),
+            add_instance(&mut instances, a3, None),
+        );
+        manager.set(a1, assembly(p1, s1));
+        manager.set(a2, assembly(p1, s2));
+        manager.set(a3, assembly(p2, s3));
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+
+        // Replacing a prototype keeps its assemblies and count.
+        manager.insert_prototype(p1, prototype());
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert_eq!(manager.prototypes[&p1].counts.assemblies, 2);
+
+        // The packed order follows the prototypes' entity order.
+        assert_eq!(manager.prototypes[&p2].index, 0);
+        assert_eq!(manager.prototypes[&p1].index, 1);
+
+        // An assembly whose prototype appears later is taken over by it. The new prototype also
+        // sorts before the others, so their indices move.
+        let (p0, a4) = (entity(20), entity(103));
+        let s4 = add_instance(&mut instances, a4, None);
+        manager.set(a4, assembly(p0, s4));
+        assert_eq!(
+            manager.gpu_assemblies.get(s4).prototype,
+            GpuAssembly::NO_PROTOTYPE
+        );
+        manager.insert_prototype(p0, prototype());
+
+        // Arm the shadows of p1's assemblies, which the rebuild invalidates; p0's parts are built
+        // for the first time and have no box yet.
+        let box_ = box_at_origin();
+        for a in [a1, a2] {
+            add_instance(&mut instances, a, Some(box_));
+        }
+        instances.begin_extraction();
+        manager.prototypes.get_mut(&p1).unwrap().changed = true;
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert_eq!(manager.prototypes[&p0].index, 0);
+        assert_eq!(manager.prototypes[&p2].index, 1);
+        assert_eq!(manager.prototypes[&p1].index, 2);
+        assert_eq!(manager.prototypes[&p0].counts.assemblies, 1);
+        assert_eq!(manager.gpu_assemblies.get(s1).prototype, 2);
+        assert_eq!(manager.gpu_assemblies.get(s2).prototype, 2);
+        assert_eq!(
+            manager.gpu_assemblies.get(s4).prototype,
+            0,
+            "a new prototype takes its assembly"
+        );
+        assert_eq!(
+            manager.gpu_assemblies.get(s3).prototype,
+            1,
+            "p2 was not rebuilt; its index moved"
+        );
+        assert_eq!(
+            instances.shadow_box_changes().count(),
+            2,
+            "p1's rebuilt parts invalidate their shadows"
+        );
+
+        // Removing a prototype drops its assemblies' GPU entries and invalidates their shadows; the
+        // remaining prototypes move up in the packed table.
+        add_instance(&mut instances, a4, Some(box_));
+        instances.begin_extraction();
+        manager.remove_prototype(p0, &mut instances);
+        assert_eq!(
+            instances.shadow_box_changes().count(),
+            1,
+            "the removed prototype invalidates its shadows"
+        );
+        assert_eq!(
+            *manager.gpu_assemblies.get(s4),
+            GpuAssembly {
+                instance_slot: s4,
+                prototype: GpuAssembly::NO_PROTOTYPE,
+            }
+        );
+        manager.update(&mut instances, &bounds, BUDGET, false);
+        assert_state(&manager);
+        assert_eq!(manager.prototypes[&p2].index, 0);
+        assert_eq!(manager.prototypes[&p1].index, 1);
+        assert_eq!(manager.gpu_assemblies.get(s1).prototype, 1);
+        assert_eq!(manager.gpu_assemblies.get(s2).prototype, 1);
+        assert_eq!(manager.gpu_assemblies.get(s3).prototype, 0);
+        assert_eq!(manager.prototypes[&p2].counts.assemblies, 1);
+        assert_eq!(manager.prototypes[&p1].counts.assemblies, 2);
+    }
 }
