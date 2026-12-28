@@ -24,7 +24,6 @@ use bevy_ecs::prelude::*;
 use bevy_render::{
     render_resource::{binding_types::*, *},
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-    texture::{CachedTexture, TextureCache},
     view::{ViewUniformOffset, ViewUniforms},
 };
 use bevy_utils::default;
@@ -307,7 +306,6 @@ pub(crate) struct MeshletVirtualShadowResources {
     raster_bind_group: BindGroup,
     raster_vsm_bind_group: BindGroup,
     masked_bins: VirtualShadowBinResources,
-    dummy_target: CachedTexture,
     virtual_size: u32,
     /// The instances compute passes wrote, culled after the entities'.
     gpu_instances: Vec<MeshletProducerRange>,
@@ -357,7 +355,6 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
     (mesh_manager, mesh_pages): (Res<MeshletMeshManager>, Res<MeshletPages>),
     raster_bins: Res<MeshletRasterBins>,
     view_uniforms: Res<ViewUniforms>,
-    mut texture_cache: ResMut<TextureCache>,
     mut visibility: Local<bevy_platform::collections::HashMap<Entity, InstanceVisibilityBits>>,
     mut buffers: Local<bevy_platform::collections::HashMap<Entity, MeshletVirtualShadowBuffers>>,
     views: Query<(Entity, &ViewVirtualShadowMap, &VirtualShadowMapState)>,
@@ -520,25 +517,6 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
             },
         );
         let virtual_size = state.settings().virtual_size;
-        // The hardware raster needs a target as large as its viewport (a level's virtual size). It is
-        // never stored: memoryless on Apple GPUs.
-        let dummy_target = texture_cache.get(
-            &device,
-            TextureDescriptor {
-                label: Some("meshlet_virtual_shadow_dummy_target"),
-                size: Extent3d {
-                    width: virtual_size,
-                    height: virtual_size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R8Uint,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT,
-                view_formats: &[],
-            },
-        );
         commands
             .entity(entity)
             .insert(MeshletVirtualShadowResources {
@@ -548,7 +526,6 @@ pub(crate) fn prepare_meshlet_virtual_shadow_resources(
                 raster_bind_group,
                 raster_vsm_bind_group,
                 masked_bins,
-                dummy_target,
                 virtual_size,
                 gpu_instances: producers.ranges().cloned().collect(),
             });
@@ -724,7 +701,7 @@ pub fn meshlet_virtual_shadow_raster(
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("meshlet_virtual_shadow_hardware_raster"),
             color_attachments: &[Some(RenderPassColorAttachment {
-                view: &resources.dummy_target.default_view,
+                view: vsm_state.raster_target(),
                 depth_slice: None,
                 resolve_target: None,
                 ops: Operations {

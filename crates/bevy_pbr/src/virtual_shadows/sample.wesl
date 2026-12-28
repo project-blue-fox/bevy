@@ -269,13 +269,12 @@ fn soft_visibility(
 }
 
 /// The visibility of the light at a world position, 0 (shadowed) to 1 (lit), from the view's virtual
-/// shadow map. Biases are those of the light, scaled to the texel size of the level read.
+/// shadow map. The normal bias is in texels of the level read; the map has no constant world-space
+/// depth bias, which would be many texels of a level whose texel is about a pixel wide.
 fn fetch_virtual_shadow(
     frag_position: vec4<f32>,
     surface_normal: vec3<f32>,
     shadow_normal_bias: f32,
-    shadow_depth_bias: f32,
-    direction_to_light: vec3<f32>,
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
     let vsm = &view_bindings::virtual_shadow;
@@ -291,13 +290,12 @@ fn fetch_virtual_shadow(
     );
     if first < 0 { return 1.0; }
     let light_normal = ((*vsm).light_from_world * vec4(surface_normal, 0.0)).xyz;
-    let towards_light = ((*vsm).light_from_world * vec4(shadow_depth_bias * direction_to_light, 0.0)).xyz;
     // The finest level that holds the receiver's own page; the rays fall back per probe. The filters stay
     // outside of this loop.
     var level = u32(first);
     var receiver = light;
     for (; level < (*vsm).level_count; level += 1u) {
-        receiver = light + shadow_normal_bias * (*vsm).levels[level].texel_size * light_normal + towards_light;
+        receiver = light + shadow_normal_bias * (*vsm).levels[level].texel_size * light_normal;
         if (texel_entry(level, texel_at(level, receiver.xy)) & ENTRY_MAPPED) != 0u { break; }
     }
     if level >= (*vsm).level_count { return 1.0; }

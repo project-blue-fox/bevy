@@ -45,6 +45,7 @@ use bevy_reflect::prelude::*;
 
 use bevy_camera::{primitives::Aabb, Camera};
 use bevy_mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
+use bevy_time::Time;
 use bevy_transform::components::GlobalTransform;
 
 use crate::{cascade::Cascade, DirectionalLight, NotShadowCaster, ShadowCasterChanges, WorldBox};
@@ -365,7 +366,7 @@ impl VirtualShadowClipmap {
                 // Receivers of this level lie within `half_size` of the camera; casters up to the
                 // margin beyond them towards the light. The anchor moves in steps of `step`, only
                 // when the camera is more than a step away from it.
-                let step = half_size.max(settings.caster_depth_margin * 0.25);
+                let step = depth_anchor_step(level, &settings);
                 let depth_half_range = half_size + step + settings.caster_depth_margin;
                 let kept = previous
                     .and_then(|p| p.levels.get(index as usize))
@@ -596,7 +597,7 @@ pub fn level_culling_boxes(
             let (min, max) = clipmap.culling_rect(index, settings.coarse_levels, &corners)?;
             // The level's depth anchor stays within `step` of the camera; its range reaches
             // `depth_half_range` below the anchor.
-            let step = exp2i(level.level).max(settings.caster_depth_margin * 0.25);
+            let step = depth_anchor_step(level.level, &settings);
             let bottom = clipmap.camera_light.z - step - level.depth_half_range;
             Some(LevelCullingBox { min, max, bottom })
         })
@@ -758,16 +759,16 @@ pub fn classify_animated_shadow_casters(
 /// Frames in a row a rigid caster must move to become dynamic. One step (a door that snaps shut, a thing
 /// set down) stays a change of a static caster.
 const MOVING_AFTER: u32 = 2;
-/// Frames a moving caster must rest to become static again. Long enough that a swing's turning point or a
+/// Time a moving caster must rest to become static again. Long enough that a swing's turning point or a
 /// short stop does not invalidate its pages.
-const RESTING_AFTER: u32 = 30;
+const RESTING_AFTER: core::time::Duration = core::time::Duration::from_millis(500);
 
 /// A rigid shadow caster that [`classify_moving_shadow_casters`] made a [`DynamicShadowCaster`].
 #[derive(Component, Clone, Copy, Debug)]
 pub struct MovingShadowCaster {
     last: GlobalTransform,
-    /// Frames since it moved.
-    rested: u32,
+    /// Time since it moved.
+    rested: core::time::Duration,
 }
 
 /// Gives rigid casters that move in frame after frame [`DynamicShadowCaster`], and takes it away when they
@@ -780,6 +781,7 @@ pub struct MovingShadowCaster {
 pub fn classify_moving_shadow_casters(
     mut commands: Commands,
     mut changes: ResMut<ShadowCasterChanges>,
+    time: Res<Time>,
     lights: Query<(&DirectionalLight, &VirtualShadowMap)>,
     // Of each caster that changed last frame its place and the moves in a row.
     mut steps: Local<EntityHashMap<(GlobalTransform, u32)>>,
@@ -807,9 +809,9 @@ pub fn classify_moving_shadow_casters(
         .any(|(light, settings)| light.shadow_maps_enabled && settings.static_separation);
     for (entity, transform, aabb, mut caster) in &mut moving {
         if *transform == caster.last {
-            caster.rested += 1;
+            caster.rested = caster.rested.saturating_add(time.delta());
         } else {
-            (caster.last, caster.rested) = (*transform, 0);
+            (caster.last, caster.rested) = (*transform, core::time::Duration::ZERO);
         }
         if separates && caster.rested < RESTING_AFTER {
             continue;
@@ -843,7 +845,7 @@ pub fn classify_moving_shadow_casters(
             DynamicShadowCaster,
             MovingShadowCaster {
                 last: *transform,
-                rested: 0,
+                rested: core::time::Duration::ZERO,
             },
         ));
     }
@@ -880,6 +882,15 @@ pub fn level_index(
 /// `2^level` for a whole level, exact for the range used here.
 fn exp2i(level: i32) -> f32 {
     ops::exp2(level as f32)
+}
+
+/// How far the camera may travel along the light before a level's depth anchor moves: the level's
+/// half-size, and at least four caster depth margins (4 km at the default 1 km margin). The anchor
+/// then stays for kilometres of travel, so a moving camera does not lose a level's cached pages to
+/// its reset; the step adds twice its length to the depth range, which still resolves the texel of
+/// every level that serves receivers past a metre (about 0.6 mm at the finest ones).
+fn depth_anchor_step(level: i32, settings: &VirtualShadowMap) -> f32 {
+    exp2i(level).max(settings.caster_depth_margin * 4.0)
 }
 
 #[cfg(test)]
@@ -1055,15 +1066,41 @@ mod tests {
             a.levels.iter().map(|l| l.depth_anchor).collect::<Vec<_>>(),
             b.levels.iter().map(|l| l.depth_anchor).collect::<Vec<_>>()
         );
-        // Far along the light, the fine levels move their anchor (and invalidate).
-        let c = VirtualShadowClipmap::new(&s, Mat4::IDENTITY, Vec3::new(0.0, 0.0, 600.0), Some(&b));
-        assert_ne!(c.levels[0].depth_anchor, b.levels[0].depth_anchor);
+        // Kilometres of travel along the light do not move any anchor yet.
+        let far =
+            VirtualShadowClipmap::new(&s, Mat4::IDENTITY, Vec3::new(0.0, 0.0, 3500.0), Some(&b));
+        assert_eq!(
+            b.levels.iter().map(|l| l.depth_anchor).collect::<Vec<_>>(),
+            far.levels
+                .iter()
+                .map(|l| l.depth_anchor)
+                .collect::<Vec<_>>()
+        );
+        // Past a step (4 km at the default margin), the levels move their anchor and invalidate.
+        let c =
+            VirtualShadowClipmap::new(&s, Mat4::IDENTITY, Vec3::new(0.0, 0.0, 4200.0), Some(&far));
+        assert_ne!(c.levels[0].depth_anchor, far.levels[0].depth_anchor);
         // Every receiver and caster in reach stays inside the depth range.
         for level in &c.levels {
             let half = ops::exp2(level.level as f32);
             let z = c.camera_light.z;
             assert!(level.depth(z - half) > 0.0);
             assert!(level.depth(z + half + s.caster_depth_margin) < 1.0);
+        }
+    }
+
+    #[test]
+    fn the_depth_anchor_step_keeps_the_depth_resolution_below_the_near_texels() {
+        let map = VirtualShadowClipmap::new(&settings(), Mat4::IDENTITY, Vec3::ZERO, None);
+        // The levels that serve receivers from about a metre out: a depth step is below their texel.
+        for level in &map.levels[3..] {
+            let depth_step = level.depth_half_range * f32::EPSILON;
+            assert!(
+                depth_step < level.texel_size,
+                "level {}: depth step {depth_step} m, texel {} m",
+                level.level,
+                level.texel_size
+            );
         }
     }
 
@@ -1189,7 +1226,7 @@ mod tests {
             };
             // The lowest depth anchor is a step below the camera, its range reaches
             // `depth_half_range` lower.
-            let step = exp2i(level.level).max(settings.caster_depth_margin * 0.25);
+            let step = depth_anchor_step(level.level, &settings);
             assert_eq!(b.bottom, map.camera_light.z - step - level.depth_half_range);
         }
     }
@@ -1243,6 +1280,7 @@ mod tests {
     fn moving_caster(static_separation: bool) -> (World, Schedule, Entity) {
         let mut world = World::new();
         world.init_resource::<ShadowCasterChanges>();
+        world.init_resource::<Time>();
         world.spawn((
             DirectionalLight {
                 shadow_maps_enabled: true,
@@ -1270,9 +1308,16 @@ mod tests {
         (world, schedule, caster)
     }
 
-    /// Places the caster at `x`, runs a frame and returns whether it is dynamic and how many boxes of
-    /// static casters changed.
-    fn step(world: &mut World, schedule: &mut Schedule, caster: Entity, x: f32) -> (bool, usize) {
+    /// Places the caster at `x`, runs a frame lasting `frame`, and returns whether it is dynamic and
+    /// how many boxes of static casters changed.
+    fn step_frame(
+        world: &mut World,
+        schedule: &mut Schedule,
+        caster: Entity,
+        x: f32,
+        frame: core::time::Duration,
+    ) -> (bool, usize) {
+        world.resource_mut::<Time>().advance_by(frame);
         world
             .entity_mut(caster)
             .insert(GlobalTransform::from_xyz(x, 0.0, 0.0));
@@ -1280,6 +1325,17 @@ mod tests {
         (
             world.entity(caster).contains::<DynamicShadowCaster>(),
             world.resource::<ShadowCasterChanges>().boxes.len(),
+        )
+    }
+
+    /// One 50 frames per second frame: 25 of them are the 500 ms rest.
+    fn step(world: &mut World, schedule: &mut Schedule, caster: Entity, x: f32) -> (bool, usize) {
+        step_frame(
+            world,
+            schedule,
+            caster,
+            x,
+            core::time::Duration::from_millis(20),
         )
     }
 
@@ -1297,18 +1353,42 @@ mod tests {
             assert_eq!((dynamic, boxes), (i >= turned, expected), "step {i}");
         }
         assert_eq!(to(5.0), (true, 0));
-        // The turning point of a swing is no rest.
-        for _ in 1..RESTING_AFTER {
+        // The turning point of a swing is no rest: a move at 480 ms starts the rest over.
+        for _ in 0..24 {
             assert_eq!(to(5.0), (true, 0));
         }
         assert_eq!(to(6.0), (true, 0));
-        for _ in 1..RESTING_AFTER {
+        for _ in 0..24 {
             assert_eq!(to(6.0), (true, 0));
         }
         assert_eq!(to(6.0), (false, 1), "the static layer gains it");
         assert_eq!(to(6.0), (false, 1), "the collection sees the switch");
         assert_eq!(to(6.0), (false, 0));
         assert_eq!(to(7.0), (false, 2), "one step is one change");
+    }
+
+    #[test]
+    fn the_rest_is_measured_in_seconds_at_any_frame_rate() {
+        for frame_ms in [7_u64, 33] {
+            let (mut world, mut schedule, caster) = moving_caster(true);
+            let frame = core::time::Duration::from_millis(frame_ms);
+            let mut to = |x: f32| step_frame(&mut world, &mut schedule, caster, x, frame);
+            assert!(!to(1.0).0);
+            assert!(to(2.0).0, "moving in two frames in a row turns it dynamic");
+            // A quarter of a second at rest is no rest at either frame rate.
+            for _ in 0..250 / frame_ms {
+                assert!(
+                    to(2.0).0,
+                    "{frame_ms} ms frames: still dynamic after 250 ms"
+                );
+            }
+            // Half a second is: static again, whatever the frame rate.
+            let mut dynamic = true;
+            for _ in 250 / frame_ms..600 / frame_ms {
+                dynamic = to(2.0).0;
+            }
+            assert!(!dynamic, "{frame_ms} ms frames: static after half a second");
+        }
     }
 
     #[test]

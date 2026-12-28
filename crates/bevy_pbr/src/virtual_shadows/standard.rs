@@ -61,7 +61,6 @@ use bevy_render::{
     render_phase::ViewBinnedRenderPhases,
     render_resource::{binding_types::*, *},
     renderer::{RenderContext, RenderDevice, ViewQuery},
-    texture::{CachedTexture, TextureCache},
     view::{ExtractedView, NoIndirectDrawing, ViewUniformOffset},
 };
 
@@ -90,8 +89,6 @@ pub struct VirtualShadowStandardBindGroup(pub BindGroup);
 #[derive(Component)]
 pub struct VirtualShadowStandardResources {
     cull_bind_group: BindGroup,
-    /// The pass's attachment: never stored.
-    target: CachedTexture,
     /// The [`VirtualShadowStandardView`].
     view: Entity,
 }
@@ -160,7 +157,6 @@ pub fn prepare_virtual_shadow_standard_resources(
     mut commands: Commands,
     device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
-    mut texture_cache: ResMut<TextureCache>,
     mut instance_levels: ResMut<VirtualShadowInstanceLevels>,
     batched_instance_buffers: Option<Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
     cameras: Query<(Entity, &VirtualShadowMapState, Option<&ViewLightEntities>)>,
@@ -231,31 +227,10 @@ pub fn prepare_virtual_shadow_standard_resources(
         commands
             .entity(view)
             .insert(VirtualShadowStandardBindGroup(raster_bind_group));
-        let size = state.settings.virtual_size;
-        // The raster needs a target as large as its viewport (the virtual size). It is never
-        // stored: memoryless on Apple GPUs.
-        let target = texture_cache.get(
-            &device,
-            TextureDescriptor {
-                label: Some("virtual_shadow_standard_target"),
-                size: Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: VIRTUAL_SHADOW_TARGET_FORMAT,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT,
-                view_formats: &[],
-            },
-        );
         commands
             .entity(camera)
             .insert(VirtualShadowStandardResources {
                 cull_bind_group,
-                target,
                 view,
             });
     }
@@ -408,7 +383,7 @@ pub fn virtual_shadow_standard_raster(
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("virtual_shadow_standard_raster"),
             color_attachments: &[Some(RenderPassColorAttachment {
-                view: &resources.target.default_view,
+                view: state.raster_target(),
                 depth_slice: None,
                 resolve_target: None,
                 ops: Operations {

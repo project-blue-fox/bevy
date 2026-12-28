@@ -67,6 +67,7 @@ use bevy_render::{
     },
     settings::WgpuFeatures,
     sync_world::RenderEntity,
+    texture::{CachedTexture, TextureCache},
     view::{ExtractedView, Msaa, ViewUniformOffset, ViewUniforms},
     Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
 };
@@ -405,11 +406,11 @@ pub struct ViewVirtualShadowMap {
     pub light_from_world: Mat4,
     /// The camera's world position.
     pub camera_position: Vec3,
-    /// The light's direction towards it, and its biases as its cascades get them
-    /// (`DirectionalLight::shadow_normal_bias` scaled by √2).
+    /// The light's direction towards it, and its normal bias as its cascades get it
+    /// (`DirectionalLight::shadow_normal_bias` scaled by √2). There is no depth bias: the cascades'
+    /// world-space offset would be several texels of a clipmap level, whose texel is about a pixel.
     pub direction_to_light: Vec3,
     pub shadow_normal_bias: f32,
-    pub shadow_depth_bias: f32,
 }
 
 /// Render world: the buffers the mesh view bind group needs to sample a view's virtual shadow map.
@@ -459,7 +460,6 @@ pub struct VirtualShadowUniform {
     static_row_offset: u32,
     direction_to_light: Vec3,
     shadow_normal_bias: f32,
-    shadow_depth_bias: f32,
     levels: [GpuVirtualShadowLevel; VSM_MAX_LEVELS as usize],
 }
 
@@ -669,7 +669,6 @@ fn extract_virtual_shadow_views(
                     camera_position: camera_transform.translation(),
                     direction_to_light: light_transform.back().into(),
                     shadow_normal_bias: light.shadow_normal_bias * core::f32::consts::SQRT_2,
-                    shadow_depth_bias: light.shadow_depth_bias,
                 });
                 if projected {
                     entity.insert(ViewVirtualShadowMask);
@@ -1005,6 +1004,8 @@ pub struct VirtualShadowMapState {
     clipmap: Option<VirtualShadowClipmap>,
     frame: u32,
     gpu: VirtualShadowGpu,
+    /// The raster passes' only attachment, shared by the standard and the meshlet raster.
+    raster_target: CachedTexture,
     /// Workgroups of the entry passes and the pool passes.
     entry_count: u32,
     /// The causes ([`VirtualShadowRedrawCause::bit`]) for which the pages rendered this frame lack any
@@ -1050,6 +1051,12 @@ impl VirtualShadowMapState {
         &self.gpu.standard_stats
     }
 
+    /// The raster passes' attachment: one target for the standard and the meshlet raster, which
+    /// both write nothing to it.
+    pub fn raster_target(&self) -> &TextureView {
+        &self.raster_target.default_view
+    }
+
     /// Where the meshlet chain copies its counters (`CullState`, 108 bytes) at the end of its passes.
     pub fn raster_stats(&self) -> &Buffer {
         &self.gpu.raster_stats
@@ -1067,10 +1074,39 @@ impl VirtualShadowMapState {
     }
 }
 
+/// The raster passes' only attachment: one `virtual_size`² `R8Uint` target, never written (the color
+/// write mask is empty). The standard and the meshlet raster share it, so one target serves both; at
+/// the default 16384 texels it is 256 MiB where the device does not keep transient attachments in
+/// lazily allocated memory.
+fn virtual_shadow_raster_target(
+    device: &RenderDevice,
+    texture_cache: &mut TextureCache,
+    virtual_size: u32,
+) -> CachedTexture {
+    texture_cache.get(
+        device,
+        TextureDescriptor {
+            label: Some("virtual_shadow_raster_target"),
+            size: Extent3d {
+                width: virtual_size,
+                height: virtual_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: VIRTUAL_SHADOW_TARGET_FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT,
+            view_formats: &[],
+        },
+    )
+}
+
 fn prepare_virtual_shadow_maps(
     mut commands: Commands,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
+    mut texture_cache: ResMut<TextureCache>,
     boxes: Res<VirtualShadowCasterBoxes>,
     waiting: Res<WaitingShadowCasters>,
     stats: Res<VirtualShadowMapStats>,
@@ -1096,6 +1132,11 @@ fn prepare_virtual_shadow_maps(
                     clipmap: None,
                     frame: 1,
                     gpu: VirtualShadowGpu::new(&device, settings),
+                    raster_target: virtual_shadow_raster_target(
+                        &device,
+                        &mut texture_cache,
+                        settings.virtual_size,
+                    ),
                     entry_count: n * n * settings.level_count,
                     incomplete: AtomicU32::new(0),
                     decisions: FrameDecisions::default(),
@@ -1298,7 +1339,6 @@ fn prepare_virtual_shadow_maps(
             static_row_offset: static_row_offset(settings),
             direction_to_light: view.direction_to_light,
             shadow_normal_bias: view.shadow_normal_bias,
-            shadow_depth_bias: view.shadow_depth_bias,
             levels,
         });
         state.gpu.uniform.write_buffer(&device, &queue);
