@@ -27,6 +27,27 @@ const MAX_PIPELINE_STATISTICS: u32 = 128;
 const TIMESTAMP_SIZE: u64 = 8;
 const PIPELINE_STATISTICS_SIZE: u64 = 40;
 
+/// Takes the next timestamp query index of a frame. `None` when the frame has all
+/// `MAX_TIMESTAMP_QUERIES` used up; the refused write is counted in `untimed`.
+fn take_timestamp(num_timestamps: &mut u32, untimed: &mut u32) -> Option<u32> {
+    if *num_timestamps >= MAX_TIMESTAMP_QUERIES {
+        *untimed += 1;
+        return None;
+    }
+    let index = *num_timestamps;
+    *num_timestamps += 1;
+    Some(index)
+}
+
+/// The diagnostic of the timestamp writes this frame's query set could not take.
+fn untimed_diagnostic(untimed: u32) -> RenderDiagnostic {
+    RenderDiagnostic {
+        path: DiagnosticPath::from_components(["render", "timestamps_untimed"]),
+        suffix: "",
+        value: untimed as f64,
+    }
+}
+
 struct DiagnosticsRecorderInternal {
     timestamp_period_ns: f32,
     features: Features,
@@ -218,6 +239,8 @@ struct FrameData {
     device: Device,
     timestamps_query_set: Option<QuerySet>,
     num_timestamps: u32,
+    /// Timestamp writes refused because the frame's query set was full.
+    untimed: u32,
     supports_timestamps_inside_passes: bool,
     supports_timestamps_inside_encoders: bool,
     pipeline_statistics_query_set: Option<QuerySet>,
@@ -292,6 +315,7 @@ impl FrameData {
             device: wgpu_device.clone(),
             timestamps_query_set,
             num_timestamps: 0,
+            untimed: 0,
             supports_timestamps_inside_passes: features
                 .contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES),
             supports_timestamps_inside_encoders: features
@@ -315,6 +339,7 @@ impl FrameData {
 
     fn begin(&mut self) {
         self.num_timestamps = 0;
+        self.untimed = 0;
         self.num_pipeline_statistics = 0;
         self.path_components.clear();
         self.open_spans.clear();
@@ -335,14 +360,9 @@ impl FrameData {
             return None;
         }
 
-        if self.num_timestamps >= MAX_TIMESTAMP_QUERIES {
-            return None;
-        }
-
         let set = self.timestamps_query_set.as_ref()?;
-        let index = self.num_timestamps;
+        let index = take_timestamp(&mut self.num_timestamps, &mut self.untimed)?;
         encoder.write_timestamp(set, index);
-        self.num_timestamps += 1;
         Some(index)
     }
 
@@ -552,6 +572,8 @@ impl FrameData {
                 });
             }
 
+            diagnostics.push(untimed_diagnostic(self.untimed));
+
             callback(RenderDiagnostics(diagnostics));
             return;
         };
@@ -693,6 +715,8 @@ impl FrameData {
             });
         }
 
+        diagnostics.push(untimed_diagnostic(self.untimed));
+
         callback(RenderDiagnostics(diagnostics));
 
         drop(data);
@@ -817,4 +841,36 @@ impl Pass for ComputePass<'_> {
 pub enum PassKind {
     Render,
     Compute,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_writes_past_the_query_cap_are_counted() {
+        let (mut num_timestamps, mut untimed) = (0, 0);
+        for index in 0..MAX_TIMESTAMP_QUERIES {
+            assert_eq!(
+                take_timestamp(&mut num_timestamps, &mut untimed),
+                Some(index)
+            );
+        }
+        assert_eq!(untimed, 0, "the 256 queries the set has are not untimed");
+        assert_eq!(take_timestamp(&mut num_timestamps, &mut untimed), None);
+        assert_eq!(take_timestamp(&mut num_timestamps, &mut untimed), None);
+        assert_eq!(untimed, 2);
+        assert_eq!(num_timestamps, MAX_TIMESTAMP_QUERIES);
+    }
+
+    #[test]
+    fn the_untimed_diagnostic_is_reported_at_zero_too() {
+        let zero = untimed_diagnostic(0);
+        assert_eq!(zero.path.as_str(), "render/timestamps_untimed");
+        assert_eq!(zero.suffix, "");
+        assert_eq!(zero.value, 0.0);
+        let three = untimed_diagnostic(3);
+        assert_eq!(three.path, zero.path);
+        assert_eq!(three.value, 3.0);
+    }
 }
