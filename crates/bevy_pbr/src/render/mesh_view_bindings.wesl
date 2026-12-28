@@ -80,6 +80,9 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 
 @if(DEFERRED_PREPASS)
 @group(0) @binding(23) var deferred_prepass_texture: texture_2d<u32>;
+// Albedo and perceptual roughness of the materials that store them (`SurfacePrepass`).
+@if(LOAD_SURFACE_PREPASS)
+@group(0) @binding(46) var surface_prepass_texture: texture_2d<f32>;
 
 @if (VIEW_TRANSMISSION_TEXTURE) {
 @group(0) @binding(24) var view_transmission_texture: texture_2d<f32>;

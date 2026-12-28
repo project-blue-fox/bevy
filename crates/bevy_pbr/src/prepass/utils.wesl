@@ -17,6 +17,12 @@ fn prepass_normal(frag_coord: vec4<f32>, sample_index: u32) -> vec3<f32> {
     return normalize(normal_sample.xyz * 2.0 - vec3(1.0));
 }
 
+// The albedo and perceptual roughness a material stored in the prepass (`SurfacePrepass`); all 0 where none did.
+@if(LOAD_SURFACE_PREPASS)
+fn prepass_surface(frag_coord: vec4<f32>) -> vec4<f32> {
+    return textureLoad(view_bindings::surface_prepass_texture, vec2<i32>(frag_coord.xy), 0);
+}
+
 @if(MOTION_VECTOR_PREPASS)
 fn prepass_motion_vector(frag_coord: vec4<f32>, sample_index: u32) -> vec2<f32> {
     @if(MULTISAMPLED)

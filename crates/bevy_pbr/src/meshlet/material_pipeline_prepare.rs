@@ -9,7 +9,9 @@ use super::{
 use crate::*;
 use bevy_asset::UntypedAssetId;
 use bevy_camera::Camera3d;
-use bevy_core_pipeline::prepass::{DeferredPrepass, MotionVectorPrepass, NormalPrepass};
+use bevy_core_pipeline::prepass::{
+    DeferredPrepass, MotionVectorPrepass, NormalPrepass, SurfacePrepass,
+};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::reflect::ReflectComponent;
 use bevy_material::{
@@ -306,6 +308,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
             &mut MeshletViewMaterialsDeferredGBufferPrepass,
             &ExtractedView,
             AnyOf<(&NormalPrepass, &MotionVectorPrepass, &DeferredPrepass)>,
+            Has<SurfacePrepass>,
         ),
         With<Camera3d>,
     >,
@@ -318,6 +321,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
         mut deferred_materials,
         view,
         (normal_prepass, motion_vector_prepass, deferred_prepass),
+        surface_prepass,
     ) in &mut views
     {
         let mut view_key = MeshPipelineKey::from_msaa_samples(1)
@@ -328,6 +332,9 @@ pub fn prepare_material_meshlet_meshes_prepass(
         }
         if motion_vector_prepass.is_some() {
             view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
+        }
+        if surface_prepass {
+            view_key |= MeshPipelineKey::SURFACE_PREPASS;
         }
 
         view_key |= MeshPipelineKey::from_primitive_topology_and_strip_index(

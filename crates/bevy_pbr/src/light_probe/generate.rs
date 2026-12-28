@@ -1006,6 +1006,7 @@ pub fn generate_environment_map_light(
             intensity: filtered_env_map.intensity,
             rotation: filtered_env_map.rotation,
             affects_lightmapped_mesh_diffuse: filtered_env_map.affects_lightmapped_mesh_diffuse,
+            ..Default::default()
         });
     }
 }

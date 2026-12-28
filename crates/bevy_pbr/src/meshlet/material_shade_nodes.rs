@@ -154,7 +154,7 @@ pub fn meshlet_prepass(
         return;
     };
 
-    let color_attachments = vec![
+    let mut color_attachments = vec![
         view_prepass_textures
             .normal
             .as_ref()
@@ -167,6 +167,9 @@ pub fn meshlet_prepass(
         None,
         None,
     ];
+    if let Some(surface_texture) = &view_prepass_textures.surface {
+        color_attachments.push(Some(surface_texture.get_attachment()));
+    }
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

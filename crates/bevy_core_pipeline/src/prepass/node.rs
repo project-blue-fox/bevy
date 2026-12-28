@@ -179,6 +179,9 @@ fn run_prepass_system(
         None,
         None,
     ];
+    if let Some(surface_texture) = &view_prepass_textures.surface {
+        color_attachments.push(Some(surface_texture.get_attachment()));
+    }
 
     // If all color attachments are none: clear the color attachment list so that no fragment shader is required
     if color_attachments.iter().all(Option::is_none) {

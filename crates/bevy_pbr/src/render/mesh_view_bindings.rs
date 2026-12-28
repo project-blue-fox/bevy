@@ -105,6 +105,7 @@ bitflags::bitflags! {
         const VIRTUAL_SHADOW_MASK              = 1 << 18;
         const DIFFUSE_INDIRECT                 = 1 << 19;
         const SUN_TRANSMITTANCE                = 1 << 20;
+        const SURFACE_PREPASS                  = 1 << 21;
     }
 }
 
@@ -194,6 +195,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         if value.contains(MeshPipelineKey::SUN_TRANSMITTANCE) {
             result |= MeshPipelineViewLayoutKey::SUN_TRANSMITTANCE;
         }
+        if value.contains(MeshPipelineKey::SURFACE_PREPASS) {
+            result |= MeshPipelineViewLayoutKey::SURFACE_PREPASS;
+        }
         if value.contains(MeshPipelineKey::DISTANCE_FOG) {
             result |= MeshPipelineViewLayoutKey::DISTANCE_FOG;
         }
@@ -233,6 +237,9 @@ impl From<Option<&ViewPrepassTextures>> for MeshPipelineViewLayoutKey {
             }
             if prepass_textures.deferred.is_some() {
                 result |= MeshPipelineViewLayoutKey::DEFERRED_PREPASS;
+            }
+            if prepass_textures.surface.is_some() {
+                result |= MeshPipelineViewLayoutKey::SURFACE_PREPASS;
             }
         }
 
@@ -459,10 +466,10 @@ fn layout_entries(
     {
         for (entry, binding) in prepass::get_bind_group_layout_entries(layout_key)
             .iter()
-            .zip([20, 21, 22, 23])
+            .zip(prepass::PREPASS_BINDINGS)
         {
             if let Some(entry) = entry {
-                entries = entries.extend_with_indices(((binding as u32, *entry),));
+                entries = entries.extend_with_indices(((binding, *entry),));
             }
         }
     }
@@ -992,7 +999,7 @@ pub fn prepare_mesh_view_bind_groups(
                 for (binding, index) in prepass_bindings
                     .iter()
                     .map(Option::as_ref)
-                    .zip([20, 21, 22, 23])
+                    .zip(prepass::PREPASS_BINDINGS)
                     .flat_map(|(b, i)| b.map(|b| (b, i)))
                 {
                     entries = entries.extend_with_indices(((index, binding),));
@@ -1221,6 +1228,33 @@ mod tests {
                 entry.ty,
                 BindingType::Texture {
                     sample_type: TextureSampleType::Uint,
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_surface_prepass_adds_one_binding_and_changes_no_other() {
+        let prepass = MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::NORMAL_PREPASS;
+        let every = MeshPipelineKey::from_bits_retain((MeshPipelineKey::LAST_FLAG.bits() << 1) - 1);
+        for view in [prepass, every - MeshPipelineKey::SURFACE_PREPASS] {
+            let [without, without_arrays] = entries(view);
+            assert!(without.iter().all(|entry| entry.binding != 46));
+
+            let [mut with, with_arrays] = entries(view | MeshPipelineKey::SURFACE_PREPASS);
+            assert_eq!(without_arrays, with_arrays);
+            let at = with
+                .iter()
+                .position(|entry| entry.binding == 46)
+                .expect("the texture's binding");
+            let entry = with.remove(at);
+            assert_eq!(without, with);
+            assert_eq!(
+                entry.ty,
+                BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: false },
                     view_dimension: TextureViewDimension::D2,
                     multisampled: false,
                 }

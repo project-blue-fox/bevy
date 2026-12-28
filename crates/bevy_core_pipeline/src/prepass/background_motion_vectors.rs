@@ -40,7 +40,7 @@ use crate::{
     core_3d::CORE_3D_DEPTH_FORMAT,
     prepass::{
         prepass_target_descriptors, MotionVectorPrepass, NormalPrepass, PreviousViewData,
-        PreviousViewUniforms,
+        PreviousViewUniforms, SurfacePrepass,
     },
     FullscreenShader,
 };
@@ -145,6 +145,7 @@ struct BackgroundMotionVectorsPipeline {
 struct BackgroundMotionVectorsPipelineKey {
     samples: u32,
     normal_prepass: bool,
+    surface_prepass: bool,
 }
 
 fn init_background_motion_vectors_pipeline(
@@ -175,7 +176,8 @@ impl SpecializedRenderPipeline for BackgroundMotionVectorsPipeline {
     type Key = BackgroundMotionVectorsPipelineKey;
 
     fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
-        let mut targets = prepass_target_descriptors(key.normal_prepass, true, false);
+        let mut targets =
+            prepass_target_descriptors(key.normal_prepass, true, false, key.surface_prepass);
         // The shader only outputs to attachment at location 1, set write mask of the other attachments to empty
         // to avoid WebGPU validation error "Color target has no corresponding fragment stage output but writeMask is not zero".
         for target in
@@ -240,20 +242,21 @@ fn prepare_background_motion_vectors_pipelines(
     mut pipelines: ResMut<SpecializedRenderPipelines<BackgroundMotionVectorsPipeline>>,
     pipeline: Res<BackgroundMotionVectorsPipeline>,
     views: Query<
-        (Entity, Has<NormalPrepass>, &Msaa),
+        (Entity, Has<NormalPrepass>, Has<SurfacePrepass>, &Msaa),
         (
             With<MotionVectorPrepass>,
             Without<NoBackgroundMotionVectors>,
         ),
     >,
 ) {
-    for (entity, normal_prepass, msaa) in &views {
+    for (entity, normal_prepass, surface_prepass, msaa) in &views {
         let id = pipelines.specialize(
             &pipeline_cache,
             &pipeline,
             BackgroundMotionVectorsPipelineKey {
                 samples: msaa.samples(),
                 normal_prepass,
+                surface_prepass,
             },
         );
         commands

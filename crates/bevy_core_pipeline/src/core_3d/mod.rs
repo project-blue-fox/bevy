@@ -88,8 +88,9 @@ use crate::{
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
         DepthPrepassDoubleBuffer, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
-        OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
-        MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
+        OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, SurfacePrepass,
+        ViewPrepassTextures, MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
+        SURFACE_PREPASS_FORMAT,
     },
     schedule::Core3d,
     skybox::SkyboxPlugin,
@@ -557,6 +558,7 @@ pub fn extract_camera_prepass_phase(
                 Has<DeferredPrepass>,
                 Has<DepthPrepassDoubleBuffer>,
                 Has<DeferredPrepassDoubleBuffer>,
+                (Has<SurfacePrepass>, &Msaa),
             ),
             With<Camera3d>,
         >,
@@ -577,6 +579,7 @@ pub fn extract_camera_prepass_phase(
         deferred_prepass,
         depth_prepass_double_buffer,
         deferred_prepass_double_buffer,
+        (surface_prepass, msaa),
     ) in cameras_3d.iter()
     {
         if !camera.is_active {
@@ -637,6 +640,14 @@ pub fn extract_camera_prepass_phase(
             camera_commands.insert(MotionVectorPrepass);
         } else {
             camera_commands.remove::<MotionVectorPrepass>();
+        }
+
+        // The main pass loads the normal along with the surface, which it does not with MSAA; and the
+        // passes of a deferred prepass have no room for it.
+        if surface_prepass && normal_prepass && !deferred_prepass && msaa.samples() == 1 {
+            camera_commands.insert(SurfacePrepass);
+        } else {
+            camera_commands.remove::<SurfacePrepass>();
         }
 
         if deferred_prepass {
@@ -786,6 +797,7 @@ pub fn prepare_prepass_textures(
         Has<DeferredPrepass>,
         Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepassDoubleBuffer>,
+        Has<SurfacePrepass>,
     )>,
 ) {
     let motion_vector_storage_binding = render_adapter
@@ -800,6 +812,7 @@ pub fn prepare_prepass_textures(
     let mut deferred_textures2: HashMap<_, _> = <HashMap<_, _>>::default();
     let mut deferred_lighting_id_textures = <HashMap<_, _>>::default();
     let mut motion_vectors_textures = <HashMap<_, _>>::default();
+    let mut surface_textures = <HashMap<_, _>>::default();
     for (
         entity,
         camera,
@@ -811,6 +824,7 @@ pub fn prepare_prepass_textures(
         deferred_prepass,
         depth_prepass_double_buffer,
         deferred_prepass_double_buffer,
+        surface_prepass,
     ) in &views_3d
     {
         if !opaque_3d_prepass_phases.contains_key(&view.retained_view_entity)
@@ -919,6 +933,28 @@ pub fn prepare_prepass_textures(
                 .clone()
         });
 
+        let cached_surface_texture = surface_prepass.then(|| {
+            surface_textures
+                .entry(camera.target.clone())
+                .or_insert_with(|| {
+                    texture_cache.get(
+                        &render_device,
+                        TextureDescriptor {
+                            label: Some("prepass_surface_texture"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: TextureDimension::D2,
+                            format: SURFACE_PREPASS_FORMAT,
+                            usage: TextureUsages::RENDER_ATTACHMENT
+                                | TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        },
+                    )
+                })
+                .clone()
+        });
+
         let cached_deferred_texture1 = deferred_prepass.then(|| {
             deferred_textures1
                 .entry(camera.target.clone())
@@ -998,6 +1034,8 @@ pub fn prepare_prepass_textures(
             // https://gpuopen.com/performance/#clears
             motion_vectors: cached_motion_vectors_texture
                 .map(|t| ColorAttachment::new(t, None, None, Some(LinearRgba::BLACK.into()))),
+            surface: cached_surface_texture
+                .map(|t| ColorAttachment::new(t, None, None, Some(LinearRgba::NONE.into()))),
             deferred: package_double_buffered_texture(
                 cached_deferred_texture1,
                 cached_deferred_texture2,

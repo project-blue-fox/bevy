@@ -8,10 +8,13 @@ use bevy_render::render_resource::{
 
 use crate::MeshPipelineViewLayoutKey;
 
+/// The bindings of the view's bind group that [`get_bind_group_layout_entries`] and [`get_bindings`] are for.
+pub const PREPASS_BINDINGS: [u32; 5] = [20, 21, 22, 23, 46];
+
 pub fn get_bind_group_layout_entries(
     layout_key: MeshPipelineViewLayoutKey,
-) -> [Option<BindGroupLayoutEntryBuilder>; 4] {
-    let mut entries: [Option<BindGroupLayoutEntryBuilder>; 4] = [None; 4];
+) -> [Option<BindGroupLayoutEntryBuilder>; 5] {
+    let mut entries: [Option<BindGroupLayoutEntryBuilder>; 5] = [None; 5];
 
     let multisampled = layout_key.contains(MeshPipelineViewLayoutKey::MULTISAMPLED);
 
@@ -51,14 +54,20 @@ pub fn get_bind_group_layout_entries(
         entries[3] = Some(texture_2d(TextureSampleType::Uint));
     }
 
+    if layout_key.contains(MeshPipelineViewLayoutKey::SURFACE_PREPASS) {
+        // Albedo and roughness texture
+        entries[4] = Some(texture_2d(TextureSampleType::Float { filterable: false }));
+    }
+
     entries
 }
 
-pub fn get_bindings(prepass_textures: Option<&ViewPrepassTextures>) -> [Option<TextureView>; 4] {
+pub fn get_bindings(prepass_textures: Option<&ViewPrepassTextures>) -> [Option<TextureView>; 5] {
     [
         prepass_textures.and_then(|pt| pt.depth_only_view().cloned()),
         prepass_textures.and_then(|pt| pt.normal_view().cloned()),
         prepass_textures.and_then(|pt| pt.motion_vectors_view().cloned()),
         prepass_textures.and_then(|pt| pt.deferred_view().cloned()),
+        prepass_textures.and_then(|pt| pt.surface_view().cloned()),
     ]
 }
