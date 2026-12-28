@@ -156,6 +156,14 @@ pub struct LightProbesUniform {
     ///
     /// This will be 1 if the map does affect lightmapped meshes or 0 otherwise.
     view_environment_map_affects_lightmapped_mesh_diffuse: u32,
+
+    /// Whether the diffuse environment map attached to the view holds light: 1
+    /// if it does, 0 if it is black and need not be read.
+    view_environment_map_affects_diffuse: u32,
+
+    /// The perceptual roughness from which on the specular environment map
+    /// attached to the view is black and need not be read.
+    view_specular_roughness_limit: f32,
 }
 
 /// A GPU buffer that stores information about all light probes.
@@ -536,6 +544,11 @@ fn upload_light_probes(
                 }
                 None => 1,
             },
+            view_environment_map_affects_diffuse: maybe_view_light_probe_info
+                .is_none_or(|info| info.affects_diffuse)
+                as u32,
+            view_specular_roughness_limit: maybe_view_light_probe_info
+                .map_or(f32::MAX, |info| info.specular_roughness_limit),
             view_rotation: match maybe_view_light_probe_info {
                 Some(view_light_probe_info) => view_light_probe_info.rotation.inverse().into(),
                 None => Quat::IDENTITY.into(),
@@ -580,6 +593,8 @@ impl Default for LightProbesUniform {
             smallest_specular_mip_level_for_view: 0,
             intensity_for_view: 1.0,
             view_environment_map_affects_lightmapped_mesh_diffuse: 1,
+            view_environment_map_affects_diffuse: 1,
+            view_specular_roughness_limit: f32::MAX,
             view_rotation: Quat::IDENTITY.into(),
         }
     }

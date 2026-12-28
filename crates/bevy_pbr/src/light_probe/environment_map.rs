@@ -135,6 +135,10 @@ pub struct EnvironmentMapViewLightProbeInfo {
     /// Whether this lightmap affects the diffuse lighting of lightmapped
     /// meshes.
     pub(crate) affects_lightmapped_mesh_diffuse: bool,
+    /// Whether the diffuse cubemap holds light.
+    pub(crate) affects_diffuse: bool,
+    /// The perceptual roughness from which on the specular cubemap is black.
+    pub(crate) specular_roughness_limit: f32,
     /// World space rotation applied to the environment light cubemaps.
     pub(crate) rotation: Quat,
 }
@@ -295,6 +299,8 @@ impl LightProbeComponent for EnvironmentMapLight {
             specular_map: specular_map_handle,
             intensity,
             affects_lightmapped_mesh_diffuse,
+            affects_diffuse,
+            specular_roughness_limit,
             rotation,
             ..
         }) = view_component
@@ -315,6 +321,8 @@ impl LightProbeComponent for EnvironmentMapLight {
                         - 1,
                     intensity: *intensity,
                     affects_lightmapped_mesh_diffuse: *affects_lightmapped_mesh_diffuse,
+                    affects_diffuse: *affects_diffuse,
+                    specular_roughness_limit: *specular_roughness_limit,
                     rotation: *rotation,
                 });
         };
@@ -346,6 +354,8 @@ impl Default for EnvironmentMapViewLightProbeInfo {
             smallest_specular_mip_level: 0,
             intensity: 1.0,
             affects_lightmapped_mesh_diffuse: true,
+            affects_diffuse: true,
+            specular_roughness_limit: f32::MAX,
             rotation: Quat::IDENTITY,
         }
     }

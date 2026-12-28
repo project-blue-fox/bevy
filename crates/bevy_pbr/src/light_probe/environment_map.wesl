@@ -104,6 +104,7 @@ fn compute_radiances(
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
     world_position: vec3<f32>,
     found_diffuse_indirect: bool,
+    enable_specular: bool,
 ) -> EnvironmentMapRadiances {
     // Unpack.
     let N = input.N;
@@ -128,6 +129,9 @@ fn compute_radiances(
     while (true) {
         var query_result = light_probe_iterator_next(&iterator);
         var view_rotation = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        // What this probe's maps hold: the view's may be black in part.
+        var affects_diffuse = true;
+        var specular_roughness_limit = FLOAT_MAX;
 
         // If we reached the end of the light probe list, and we didn't find
         // enough reflection probes to reach a weight of 1.0, use the view
@@ -150,6 +154,8 @@ fn compute_radiances(
                 query_result.flags = 0u;
             }
             query_result.weight = 1.0 - total_weight;
+            affects_diffuse = light_probes.view_environment_map_affects_diffuse != 0u;
+            specular_roughness_limit = light_probes.view_specular_roughness_limit;
         }
 
         // If we reached the end, we're done.
@@ -163,7 +169,7 @@ fn compute_radiances(
 
         // If we're lightmapped, and we shouldn't accumulate diffuse light from the
         // environment map, note that.
-        var enable_diffuse = !found_diffuse_indirect;
+        var enable_diffuse = !found_diffuse_indirect && affects_diffuse;
         @if(LIGHTMAP)
         enable_diffuse = enable_diffuse &&
             (query_result.flags & LIGHT_PROBE_FLAG_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE) != 0u;
@@ -186,21 +192,23 @@ fn compute_radiances(
                 0.0).rgb * query_result.intensity * query_result.weight;
         }
 
-        var radiance_sample_dir = radiance_sample_direction(N, R, roughness);
-        radiance_sample_dir = compute_cubemap_sample_dir(
-            world_position,
-            radiance_sample_dir,
-            query_result.light_from_world,
-            query_result.parallax_correction_bounds,
-            parallax_correct,
-            view_rotation,
-        );
-        radiances.radiance +=
-            textureSampleLevel(
-                bindings::specular_environment_maps[query_result.texture_index],
-                bindings::environment_map_sampler,
+        if (enable_specular && perceptual_roughness < specular_roughness_limit) {
+            var radiance_sample_dir = radiance_sample_direction(N, R, roughness);
+            radiance_sample_dir = compute_cubemap_sample_dir(
+                world_position,
                 radiance_sample_dir,
-                radiance_level).rgb * query_result.intensity * query_result.weight;
+                query_result.light_from_world,
+                query_result.parallax_correction_bounds,
+                parallax_correct,
+                view_rotation,
+            );
+            radiances.radiance +=
+                textureSampleLevel(
+                    bindings::specular_environment_maps[query_result.texture_index],
+                    bindings::environment_map_sampler,
+                    radiance_sample_dir,
+                    radiance_level).rgb * query_result.intensity * query_result.weight;
+        }
 
         total_weight += query_result.weight;
     }
@@ -220,6 +228,7 @@ fn compute_radiances(
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
     world_position: vec3<f32>,
     found_diffuse_indirect: bool,
+    enable_specular: bool,
 ) -> EnvironmentMapRadiances {
     // Unpack.
     let N = input.N;
@@ -245,7 +254,8 @@ fn compute_radiances(
 
     // If we're lightmapped, and we shouldn't accumulate diffuse light from the
     // environment map, note that.
-    var enable_diffuse = !found_diffuse_indirect;
+    var enable_diffuse = !found_diffuse_indirect
+        && light_probes.view_environment_map_affects_diffuse != 0u;
     @if(LIGHTMAP)
     enable_diffuse = enable_diffuse &&
         light_probes.view_environment_map_affects_lightmapped_mesh_diffuse;
@@ -264,17 +274,19 @@ fn compute_radiances(
             0.0).rgb * intensity;
     }
 
-    var radiance_sample_dir = radiance_sample_direction(N, R, roughness);
-    // Rotating the world space ray direction by the environment map light view rotation,
-    // it is equivalent to rotating the environment cubemap itself.
-    radiance_sample_dir = quat_rotate(light_probes.view_rotation, radiance_sample_dir);
-    // Cube maps are left-handed so we negate the z coordinate.
-    radiance_sample_dir.z = -radiance_sample_dir.z;
-    radiances.radiance = textureSampleLevel(
-        bindings::specular_environment_map,
-        bindings::environment_map_sampler,
-        radiance_sample_dir,
-        radiance_level).rgb * intensity;
+    if (enable_specular && perceptual_roughness < light_probes.view_specular_roughness_limit) {
+        var radiance_sample_dir = radiance_sample_direction(N, R, roughness);
+        // Rotating the world space ray direction by the environment map light view rotation,
+        // it is equivalent to rotating the environment cubemap itself.
+        radiance_sample_dir = quat_rotate(light_probes.view_rotation, radiance_sample_dir);
+        // Cube maps are left-handed so we negate the z coordinate.
+        radiance_sample_dir.z = -radiance_sample_dir.z;
+        radiances.radiance = textureSampleLevel(
+            bindings::specular_environment_map,
+            bindings::environment_map_sampler,
+            radiance_sample_dir,
+            radiance_level).rgb * intensity;
+    }
 
     return radiances;
 }
@@ -305,6 +317,7 @@ fn environment_map_light_clearcoat(
         clusterable_object_index_ranges,
         world_position,
         found_diffuse_indirect,
+        true,
     );
 
     // Composite the clearcoat layer on top of the existing one.
@@ -337,6 +350,22 @@ fn environment_map_light(
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
     found_diffuse_indirect: bool,
 ) -> EnvironmentMapLight {
+    return environment_map_light_parts(
+        input,
+        clusterable_object_index_ranges,
+        found_diffuse_indirect,
+        true,
+    );
+}
+
+/// [`environment_map_light`] for a caller that may not need the specular part: without
+/// `enable_specular` the specular maps are not read, and that part is black.
+fn environment_map_light_parts(
+    input: ptr<function, LightingInput>,
+    clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
+    found_diffuse_indirect: bool,
+    enable_specular: bool,
+) -> EnvironmentMapLight {
     // Unpack.
     let roughness = (*input).layers[LAYER_BASE].roughness;
     let diffuse_color = (*input).diffuse_color;
@@ -354,6 +383,7 @@ fn environment_map_light(
         clusterable_object_index_ranges,
         world_position,
         found_diffuse_indirect,
+        enable_specular,
     );
 
     if (all(radiances.irradiance == vec3(0.0)) && all(radiances.radiance == vec3(0.0))) {

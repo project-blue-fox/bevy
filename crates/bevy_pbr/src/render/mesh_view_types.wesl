@@ -182,6 +182,12 @@ struct LightProbes {
     /// Whether the environment map attached to the view affects the diffuse
     /// lighting for lightmapped meshes.
     view_environment_map_affects_lightmapped_mesh_diffuse: u32,
+    /// Whether the diffuse environment map attached to the view holds light; 0
+    /// if it is black and need not be read.
+    view_environment_map_affects_diffuse: u32,
+    /// The perceptual roughness from which on the specular environment map
+    /// attached to the view is black and need not be read.
+    view_specular_roughness_limit: f32,
 };
 
 /// Settings for screen space reflections.

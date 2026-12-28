@@ -898,10 +898,16 @@ fn apply_pbr_lighting(
     transmissive_environment_light_input.layers[LAYER_CLEARCOAT].roughness = 0.0;
 }
 
-    let transmitted_environment_light = environment_map::environment_map_light(
+    // Diffuse transmission takes the diffuse part alone.
+    @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+    let transmits_specular = true;
+    @else   // STANDARD_MATERIAL_SPECULAR_TRANSMISSION
+    let transmits_specular = false;
+    let transmitted_environment_light = environment_map::environment_map_light_parts(
         &transmissive_environment_light_input,
         &clusterable_object_index_ranges,
         false,
+        transmits_specular,
     );
 
     @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)

@@ -136,6 +136,23 @@ pub struct EnvironmentMapLight {
     ///
     /// By default, this is set to true.
     pub affects_lightmapped_mesh_diffuse: bool,
+
+    /// Whether the diffuse map holds light. Set this to false for an environment map that only
+    /// reflects (its diffuse map is black): the shaders then do not read the diffuse map.
+    ///
+    /// Note: This only has an effect if attached to a view.
+    ///
+    /// By default, this is set to true.
+    pub affects_diffuse: bool,
+
+    /// The perceptual roughness from which on the specular map holds no light: its mip levels
+    /// from there on are black. The shaders do not read it for surfaces that are at least this
+    /// rough.
+    ///
+    /// Note: This only has an effect if attached to a view.
+    ///
+    /// By default, this is `f32::MAX`: the map is read at every roughness.
+    pub specular_roughness_limit: f32,
 }
 
 impl EnvironmentMapLight {
@@ -220,6 +237,8 @@ impl Default for EnvironmentMapLight {
             intensity: 0.0,
             rotation: Quat::IDENTITY,
             affects_lightmapped_mesh_diffuse: true,
+            affects_diffuse: true,
+            specular_roughness_limit: f32::MAX,
         }
     }
 }
