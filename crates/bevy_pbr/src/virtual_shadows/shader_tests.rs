@@ -100,3 +100,28 @@ fn the_mips_of_a_mask_block_follow_each_other() {
     }
     assert_eq!(next, 85);
 }
+
+/// The cascades' constant world-space depth bias is not a virtual shadow map's: with a texel about a
+/// pixel wide, 2 cm would move the receiver 2.5 to 40 texels towards the light up close. Only the
+/// normal bias, scaled by the read level's texel size, moves it.
+#[test]
+fn the_virtual_shadow_map_has_no_depth_bias() {
+    for source in [
+        include_str!("sample.wesl"),
+        include_str!("types.wesl"),
+        include_str!("projection.wesl"),
+    ] {
+        assert!(
+            !source.contains("shadow_depth_bias"),
+            "a depth bias in a virtual shadow shader"
+        );
+    }
+    let shadows = include_str!("../render/shadows.wesl");
+    let (_, call) = shadows.split_once("fetch_virtual_shadow(").unwrap();
+    let (arguments, _) = call.split_once(");").unwrap();
+    assert!(!arguments.contains("shadow_depth_bias"), "{arguments}");
+    assert!(
+        shadows.contains("(*light).shadow_depth_bias"),
+        "the cascades keep theirs"
+    );
+}

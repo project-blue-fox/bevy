@@ -104,10 +104,10 @@ struct VirtualShadowUniform {
     /// Texel rows from a page in the pool's combined layer to the same page in its static layer
     /// (`FLAG_STATIC_SEPARATION`), 0 without.
     static_row_offset: u32,
-    /// The light's direction towards it, and its normal and depth biases (those of its cascades).
+    /// The light's direction towards it, and its normal bias (the directional light's, scaled by √2).
+    /// No depth bias: a world-space offset would be several texels of a level whose texel is a pixel.
     direction_to_light: vec3<f32>,
     shadow_normal_bias: f32,
-    shadow_depth_bias: f32,
     levels: array<VirtualShadowLevel, MAX_LEVELS>,
 }
 

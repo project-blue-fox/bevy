@@ -39,8 +39,6 @@ fn project(@builtin(global_invocation_id) id: vec3<u32>) {
             vec4(world, 1.0),
             normal,
             virtual_shadow.shadow_normal_bias,
-            virtual_shadow.shadow_depth_bias,
-            virtual_shadow.direction_to_light,
             vec2<f32>(pixel) + 0.5,
         );
     }
