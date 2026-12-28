@@ -162,6 +162,10 @@ struct FragmentOutput {
     @if(DEFERRED_PREPASS)
     @location(3) deferred_lighting_pass_id: u32,
 
+    // Albedo and perceptual roughness, by the materials that store them (`SurfacePrepass`).
+    @if(WRITE_SURFACE_PREPASS)
+    @location(4) surface: vec4<f32>,
+
     @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
     @builtin(frag_depth) frag_depth: f32,
 }

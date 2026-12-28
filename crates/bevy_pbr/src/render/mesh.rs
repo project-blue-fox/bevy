@@ -99,7 +99,7 @@ use crate::{
     *,
 };
 use bevy_core_pipeline::oit::OrderIndependentTransparencySettings;
-use bevy_core_pipeline::prepass::{DeferredPrepass, DepthPrepass, NormalPrepass};
+use bevy_core_pipeline::prepass::{DeferredPrepass, DepthPrepass, NormalPrepass, SurfacePrepass};
 use bevy_core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy_render::camera::{DirtySpecializations, ExtractedCamera, TemporalJitter};
 use bevy_render::prelude::Msaa;
@@ -377,6 +377,7 @@ pub fn check_views_need_specialization(
             Has<DepthPrepass>,
             Has<MotionVectorPrepass>,
             Has<DeferredPrepass>,
+            Has<SurfacePrepass>,
         ),
         Option<&ScreenSpaceTransmission>,
         Has<TemporalJitter>,
@@ -407,7 +408,7 @@ pub fn check_views_need_specialization(
         (tonemapping, dither),
         shadow_filter_method,
         ssao,
-        (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
+        (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass, surface_prepass),
         transmission,
         temporal_jitter,
         projection,
@@ -439,6 +440,10 @@ pub fn check_views_need_specialization(
 
         if motion_vector_prepass {
             view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
+        }
+
+        if surface_prepass {
+            view_key |= MeshPipelineKey::SURFACE_PREPASS;
         }
 
         if deferred_prepass {
@@ -3239,12 +3244,14 @@ bitflags::bitflags! {
         const VIRTUAL_SHADOW_MASK               = 1 << 27; // The view's virtual shadow map is projected into a screen-space mask
         const DIFFUSE_INDIRECT                  = 1 << 28; // The view has a texture of diffuse indirect light (`ViewDiffuseIndirect`)
         const SUN_TRANSMITTANCE                 = 1 << 29; // A map takes from the light of one directional light (`SunTransmittance`)
-        const LAST_FLAG                         = Self::SUN_TRANSMITTANCE.bits();
+        const SURFACE_PREPASS                   = 1 << 30; // Materials store their albedo and roughness in the prepass (`SurfacePrepass`)
+        const LAST_FLAG                         = Self::SURFACE_PREPASS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
                                                 | Self::DEFERRED_PREPASS.bits()
                                                 | Self::MOTION_VECTOR_PREPASS.bits()
+                                                | Self::SURFACE_PREPASS.bits()
                                                 | Self::MAY_DISCARD.bits()
                                                 | Self::PREPASS_READS_MATERIAL.bits();
 
@@ -3735,6 +3742,10 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::NORMAL_PREPASS) && key.msaa_samples() == 1 {
             shader_defs.push("LOAD_PREPASS_NORMALS".into());
+        }
+
+        if key.contains(MeshPipelineKey::SURFACE_PREPASS) {
+            shader_defs.push("LOAD_SURFACE_PREPASS".into());
         }
 
         let view_projection = key.intersection(MeshPipelineKey::VIEW_PROJECTION_RESERVED_BITS);

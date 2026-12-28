@@ -589,6 +589,9 @@ impl PrepassPipeline {
         if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
             shader_defs.push("DEFERRED_PREPASS".into());
         }
+        if mesh_key.contains(MeshPipelineKey::SURFACE_PREPASS) {
+            shader_defs.push("SURFACE_PREPASS".into());
+        }
         if mesh_key.contains(MeshPipelineKey::LIGHTMAPPED) {
             shader_defs.push("LIGHTMAP".into());
         }
@@ -644,6 +647,7 @@ impl PrepassPipeline {
             mesh_key.contains(MeshPipelineKey::NORMAL_PREPASS),
             mesh_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS),
             mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS),
+            mesh_key.contains(MeshPipelineKey::SURFACE_PREPASS),
         );
 
         if targets.iter().all(Option::is_none) {
@@ -993,9 +997,12 @@ pub fn check_prepass_views_need_specialization(
         Option<&DepthPrepass>,
         Option<&NormalPrepass>,
         Option<&MotionVectorPrepass>,
+        Has<SurfacePrepass>,
     )>,
 ) {
-    for (view, msaa, depth_prepass, normal_prepass, motion_vector_prepass) in views.iter_mut() {
+    for (view, msaa, depth_prepass, normal_prepass, motion_vector_prepass, surface_prepass) in
+        views.iter_mut()
+    {
         let mut view_key = MeshPipelineKey::from_msaa_samples(msaa.samples());
         if depth_prepass.is_some() {
             view_key |= MeshPipelineKey::DEPTH_PREPASS;
@@ -1005,6 +1012,9 @@ pub fn check_prepass_views_need_specialization(
         }
         if motion_vector_prepass.is_some() {
             view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
+        }
+        if surface_prepass {
+            view_key |= MeshPipelineKey::SURFACE_PREPASS;
         }
 
         if let Some(current_key) = view_key_cache.get_mut(&view.retained_view_entity) {
