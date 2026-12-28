@@ -275,4 +275,146 @@ mod tests {
         assert_eq!(small.len(), 32, "a cell holds two segments");
         assert!((area(&small, &small_indices) - 0.0016).abs() < 1e-7);
     }
+
+    fn point_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> f32 {
+        let (ab, ac, ap) = (b - a, c - a, p - a);
+        let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+        if d1 <= 0.0 && d2 <= 0.0 {
+            return ap.length();
+        }
+        let bp = p - b;
+        let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+        if d3 >= 0.0 && d4 <= d3 {
+            return bp.length();
+        }
+        let vc = d1 * d4 - d3 * d2;
+        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            return (ap - ab * (d1 / (d1 - d3))).length();
+        }
+        let cp = p - c;
+        let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+        if d6 >= 0.0 && d5 <= d6 {
+            return cp.length();
+        }
+        let vb = d5 * d2 - d1 * d6;
+        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            return (ap - ac * (d2 / (d2 - d6))).length();
+        }
+        let va = d3 * d6 - d5 * d4;
+        if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+            return (p - (b + (c - b) * ((d4 - d3) / (d4 - d3 + d5 - d6)))).length();
+        }
+        let denom = 1.0 / (va + vb + vc);
+        (ap - ab * (vb * denom) - ac * (vc * denom)).length()
+    }
+
+    /// Distances of the points to the nearest of the triangles, sorted.
+    fn distances(points: &[Vec3], triangles: &[[Vec3; 3]]) -> Vec<f32> {
+        let mut out: Vec<f32> = points
+            .iter()
+            .map(|&p| {
+                triangles
+                    .iter()
+                    .map(|&t| point_triangle(p, t))
+                    .fold(f32::MAX, f32::min)
+            })
+            .collect();
+        out.sort_by(f32::total_cmp);
+        out
+    }
+
+    /// Corners, edge middles and centres: enough points for a distance between two surfaces.
+    fn samples(triangles: &[[Vec3; 3]]) -> Vec<Vec3> {
+        triangles
+            .iter()
+            .flat_map(|&[a, b, c]| {
+                [a, b, c, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0, (a + b + c) / 3.0]
+            })
+            .collect()
+    }
+
+    fn random(state: &mut u32) -> f32 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*state >> 8) as f32 / 16_777_216.0
+    }
+
+    /// Grass: bent blades 8 mm wide and about 30 cm tall in a circle of 20 cm.
+    fn tuft(blades: u32) -> Vec<[Vertex; 3]> {
+        let mut seed = 7;
+        let mut out = Vec::new();
+        for _ in 0..blades {
+            let foot = Vec3::new(random(&mut seed) - 0.5, 0.0, random(&mut seed) - 0.5) * 0.4;
+            let turn = random(&mut seed) * core::f32::consts::TAU;
+            let (side, lean) = (
+                Vec3::new(ops::cos(turn), 0.0, ops::sin(turn)),
+                Vec3::new(-ops::sin(turn), 0.0, ops::cos(turn)),
+            );
+            let height = 0.2 + 0.2 * random(&mut seed);
+            let at = |i: u32, right: f32| {
+                let t = i as f32 / 6.0;
+                vertex(foot + Vec3::Y * (height * t) + lean * (0.12 * t * t) + side * (right * 0.004 * (1.0 - t)))
+            };
+            for i in 0..6 {
+                let [a, b, c, d] = [at(i, -1.0), at(i, 1.0), at(i + 1, 1.0), at(i + 1, -1.0)];
+                out.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        out
+    }
+
+    /// A bush: leaves 4 cm long and 2 cm wide, turned at random, in a ball of 30 cm radius.
+    fn bush(leaves: u32) -> Vec<[Vertex; 3]> {
+        let mut seed = 11;
+        let mut out = Vec::new();
+        while out.len() < leaves as usize * 2 {
+            let mut unit = || Vec3::new(random(&mut seed), random(&mut seed), random(&mut seed)) * 2.0 - 1.0;
+            let centre = unit();
+            let (long, other) = (unit().normalize_or(Vec3::X), unit());
+            if centre.length() > 1.0 {
+                continue;
+            }
+            let centre = centre * 0.3;
+            let wide = long.cross(other).normalize_or(Vec3::Y);
+            let [a, b, c, d] = [long * 0.02, wide * 0.01, long * -0.02, wide * -0.01]
+                .map(|offset| vertex(centre + offset));
+            out.extend([[a, b, c], [a, c, d]]);
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "measures: how far the levels of thin geometry lie from their source"]
+    fn error_against_distance() {
+        for (name, source) in [("tuft", tuft(200)), ("bush", bush(1000))] {
+            let original: Vec<[Vec3; 3]> = source.iter().map(|t| t.map(|v| v.position)).collect();
+            let mut level = source;
+            for step in 1..=5 {
+                let Some(next) = half(&level) else { break };
+                level = next
+                    .indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|t| t.map(|i| next.vertices[i as usize]))
+                    .collect();
+                let now: Vec<[Vec3; 3]> = level.iter().map(|t| t.map(|v| v.position)).collect();
+                let lost = distances(&samples(&original), &now);
+                let added = distances(&samples(&now), &original);
+                let at = |d: &[f32], share: f32| d[((d.len() - 1) as f32 * share) as usize] / next.error;
+                println!(
+                    "{name} level {step}: {} triangles, error {:.4} m; source to level / error: p50 {:.2} p95 {:.2} p99 {:.2} max {:.2}; level to source / error: p50 {:.2} p95 {:.2} p99 {:.2} max {:.2}",
+                    now.len(),
+                    next.error,
+                    at(&lost, 0.5),
+                    at(&lost, 0.95),
+                    at(&lost, 0.99),
+                    at(&lost, 1.0),
+                    at(&added, 0.5),
+                    at(&added, 0.95),
+                    at(&added, 0.99),
+                    at(&added, 1.0),
+                );
+            }
+        }
+    }
 }
