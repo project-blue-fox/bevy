@@ -464,7 +464,10 @@ impl Plugin for MeshletPlugin {
                         .after(meshlet_prepass)
                         .before(early_prepass)
                         .in_set(Core3dSystems::Prepass),
+                    // After the screen space reflections, as the standard opaque pass: they write the
+                    // whole view from the G-buffer, which holds no forward meshlets.
                     meshlet_main_opaque_pass
+                        .after(crate::ssr::screen_space_reflections)
                         .before(main_opaque_pass_3d)
                         .in_set(Core3dSystems::MainPass),
                     virtual_shadow::meshlet_virtual_shadow_raster
