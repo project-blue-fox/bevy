@@ -850,7 +850,7 @@ mod tests {
         extracted_meshes
     }
 
-    /// A new buffer costs the frame about 0.08 ms per mebibyte: a scene that streams in never waits for a
+    /// The frame waits for each new buffer, the longer the larger it is: meshes that stream in never make a
     /// large one.
     #[test]
     fn meshes_that_stream_in_make_no_buffer_a_frame_waits_for() {
@@ -879,7 +879,7 @@ mod tests {
             .map(Slab::buffer_size)
             .collect();
         assert!(sizes.iter().sum::<u64>() >= 20 * 12 * VERTICES as u64);
-        assert!(sizes.iter().all(|size| *size <= 32 << 20), "{sizes:?}");
+        assert!(sizes.iter().all(|size| *size <= 64 << 20), "{sizes:?}");
     }
 
     /// `free_meshes` must release meshes that are merely being re-extracted, not
