@@ -59,8 +59,9 @@ pub struct WgpuSettings {
     pub instance_flags: InstanceFlags,
     /// This hints to the WGPU device about the preferred memory allocation strategy.
     ///
-    /// By default memory comes in blocks of 64 MiB. A buffer or texture that needs a new block waits for
-    /// all of it, also when it is small itself.
+    /// By default memory comes in blocks of 16 MiB, and what is larger gets memory of its own. A buffer or
+    /// texture that needs a new block waits for all of it, also when it is small itself, and a block goes back
+    /// to the system only once nothing is left in it.
     pub memory_hints: MemoryHints,
     /// The thresholds for device memory budget.
     pub instance_memory_budget_thresholds: MemoryBudgetThresholds,
@@ -70,9 +71,9 @@ pub struct WgpuSettings {
     pub adapter_name: Option<String>,
 }
 
-/// The bytes of device memory allocated at a time for buffers and textures, 64 MiB; host memory comes in
+/// The bytes of device memory allocated at a time for buffers and textures, 16 MiB; host memory comes in
 /// blocks half as large.
-const MEMORY_BLOCK_SIZE: u64 = 64 << 20;
+const MEMORY_BLOCK_SIZE: u64 = 16 << 20;
 
 impl Default for WgpuSettings {
     fn default() -> Self {
