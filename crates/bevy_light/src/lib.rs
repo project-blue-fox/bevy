@@ -61,7 +61,7 @@ pub use kept_shadows::{
 pub use virtual_shadow::{
     classify_animated_shadow_casters, classify_moving_shadow_casters, AnimatedShadowCaster,
     DynamicShadowCaster, MovingShadowCaster, VirtualShadowDebugView, VirtualShadowFilter,
-    VirtualShadowMap,
+    VirtualShadowMap, VirtualShadowRotation,
 };
 mod point_light;
 pub use point_light::{

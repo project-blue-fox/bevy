@@ -40,7 +40,7 @@
 //! coarse ones hold the whole scene.
 
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
+use bevy_math::{ops, IVec2, Mat4, Quat, UVec2, Vec2, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 
 use bevy_camera::{primitives::Aabb, Camera};
@@ -233,6 +233,26 @@ impl VirtualShadowMap {
             },
             ..self.clone()
         }
+    }
+}
+
+/// The rotation a light's [`VirtualShadowMap`] is drawn and sampled with, in place of the light's own.
+///
+/// Every page of the map is cached for one rotation of the light, so a light that turns draws all of
+/// them again. A host that turns its light smoothly holds this rotation still and moves it in steps:
+/// the pages stay cached between two steps, while the light's shading follows its transform. Without
+/// the component the map follows the light.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Component, Debug, Clone, PartialEq)]
+pub struct VirtualShadowRotation(pub Quat);
+
+impl VirtualShadowRotation {
+    /// The rotation the map of the light at `light` uses: the held one, else the light's own. A held
+    /// rotation that is not of unit length is ignored.
+    pub fn of(held: Option<&Self>, light: &GlobalTransform) -> Quat {
+        held.map(|held| held.0)
+            .filter(|rotation| rotation.is_normalized())
+            .unwrap_or_else(|| light.rotation())
     }
 }
 
@@ -1197,6 +1217,30 @@ mod tests {
         assert_eq!(max, (center + radius) * level.page_size);
         // Without coarse levels it renders nothing.
         assert_eq!(map.culling_rect(last, 0, &far_away), None);
+    }
+
+    #[test]
+    fn a_held_rotation_replaces_the_lights_own() {
+        let turned = Quat::from_euler(bevy_math::EulerRot::YXZ, 1.9, -0.4, 0.0);
+        let held = Quat::from_euler(bevy_math::EulerRot::YXZ, 0.8, -0.7, 0.0);
+        let light =
+            GlobalTransform::from(bevy_transform::components::Transform::from_rotation(turned));
+        assert_eq!(VirtualShadowRotation::of(None, &light), light.rotation());
+        assert_eq!(
+            VirtualShadowRotation::of(Some(&VirtualShadowRotation(held)), &light),
+            held
+        );
+        // Not a rotation: the map follows the light.
+        for broken in [
+            Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            Quat::from_xyzw(0.0, 3.0, 0.0, 0.0),
+            Quat::NAN,
+        ] {
+            assert_eq!(
+                VirtualShadowRotation::of(Some(&VirtualShadowRotation(broken)), &light),
+                light.rotation()
+            );
+        }
     }
 
     #[test]

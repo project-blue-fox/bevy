@@ -8,7 +8,7 @@ use bevy_transform::components::GlobalTransform;
 
 use crate::{
     virtual_shadow::virtual_shadow_culling_cascade, DirectionalLight, DirectionalLightShadowMap,
-    ShadowCasterChanges, VirtualShadowMap,
+    ShadowCasterChanges, VirtualShadowMap, VirtualShadowRotation,
 };
 
 /// Controls how cascaded shadow mapping works.
@@ -630,6 +630,48 @@ mod tests {
         fn set_sun(&mut self, degrees: f32) {
             *self.world.get_mut::<GlobalTransform>(self.light).unwrap() = sun(degrees).into();
         }
+    }
+
+    /// The world-to-light rotation of the last cascade: a virtual shadow map's culling volume.
+    fn volume_rotation(cascades: &[Cascade]) -> Mat4 {
+        cascades.last().unwrap().world_from_cascade
+    }
+
+    #[test]
+    fn a_virtual_shadow_volume_keeps_its_held_rotation_while_the_light_turns() {
+        let mut scene = Scene::new(None);
+        let held = sun(0.0).rotation;
+        scene
+            .world
+            .entity_mut(scene.light)
+            .insert((VirtualShadowMap::default(), VirtualShadowRotation(held)));
+        scene.set_sun(30.0);
+        let cascades = scene.frame();
+        let config = CascadeShadowConfig::default();
+        assert_eq!(cascades.len(), config.bounds.len() + 1);
+        // The map's volume stays where its pages were drawn; the cascades follow the light.
+        assert_eq!(volume_rotation(&cascades), Mat4::from_quat(held));
+        let turned = Mat4::from_quat(sun(30.0).rotation);
+        for cascade in &cascades[..config.bounds.len()] {
+            // A cascade's matrix also holds where it is centred.
+            let light_z = cascade.world_from_cascade.z_axis;
+            assert!(light_z.abs_diff_eq(turned.z_axis, 1e-6), "{light_z}");
+        }
+        // A step of the held rotation moves the volume.
+        scene
+            .world
+            .entity_mut(scene.light)
+            .insert(VirtualShadowRotation(sun(20.0).rotation));
+        assert_eq!(
+            volume_rotation(&scene.frame()),
+            Mat4::from_quat(sun(20.0).rotation)
+        );
+        // Without a held rotation the volume follows the light.
+        scene
+            .world
+            .entity_mut(scene.light)
+            .remove::<VirtualShadowRotation>();
+        assert!(volume_rotation(&scene.frame()).abs_diff_eq(turned, 1e-6));
     }
 
     /// A sun 50 degrees up, turned about the vertical axis by `degrees`.
