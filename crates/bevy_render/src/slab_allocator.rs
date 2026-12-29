@@ -157,7 +157,11 @@ pub struct SlabAllocatorSettings {
     ///
     /// When a slab reaches this limit, a new slab is created.
     ///
-    /// The default value is 512 MiB.
+    /// The frame waits while a slab's buffer is created, on a desktop card 20 to 45 ms for 512 MiB.
+    /// Slabs up to this size take a few milliseconds as long as the memory blocks behind them are no
+    /// larger ([`WgpuSettings::memory_hints`](crate::settings::WgpuSettings::memory_hints)).
+    ///
+    /// The default value is 64 MiB.
     pub max_slab_size: u64,
 
     /// The maximum size of vertex or index data that can be placed in a general
@@ -167,7 +171,7 @@ pub struct SlabAllocatorSettings {
     /// slab. This reduces fragmentation at the cost of more buffer management
     /// overhead.
     ///
-    /// The default value is 256 MiB.
+    /// The default value is 32 MiB.
     pub large_threshold: u64,
 
     /// The factor by which we scale a slab when growing it.
@@ -185,10 +189,10 @@ impl Default for SlabAllocatorSettings {
         Self {
             // 1 MiB
             min_slab_size: 1024 * 1024,
-            // 512 MiB
-            max_slab_size: 1024 * 1024 * 512,
-            // 256 MiB
-            large_threshold: 1024 * 1024 * 256,
+            // 64 MiB
+            max_slab_size: 1024 * 1024 * 64,
+            // 32 MiB
+            large_threshold: 1024 * 1024 * 32,
             // 1.5× growth
             growth_factor: 1.5,
         }

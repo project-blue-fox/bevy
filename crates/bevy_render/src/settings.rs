@@ -58,6 +58,9 @@ pub struct WgpuSettings {
     /// These are for controlling WGPU's debug information to eg. enable validation and shader debug info in release builds.
     pub instance_flags: InstanceFlags,
     /// This hints to the WGPU device about the preferred memory allocation strategy.
+    ///
+    /// By default memory comes in blocks of 64 MiB. A buffer or texture that needs a new block waits for
+    /// all of it, also when it is small itself.
     pub memory_hints: MemoryHints,
     /// The thresholds for device memory budget.
     pub instance_memory_budget_thresholds: MemoryBudgetThresholds,
@@ -66,6 +69,10 @@ pub struct WgpuSettings {
     /// The name of the adapter to use.
     pub adapter_name: Option<String>,
 }
+
+/// The bytes of device memory allocated at a time for buffers and textures, 64 MiB; host memory comes in
+/// blocks half as large.
+const MEMORY_BLOCK_SIZE: u64 = 64 << 20;
 
 impl Default for WgpuSettings {
     fn default() -> Self {
@@ -153,7 +160,9 @@ impl Default for WgpuSettings {
             dx12_shader_compiler,
             gles3_minor_version,
             instance_flags,
-            memory_hints: MemoryHints::default(),
+            memory_hints: MemoryHints::Manual {
+                suballocated_device_memory_block_size: MEMORY_BLOCK_SIZE..MEMORY_BLOCK_SIZE,
+            },
             instance_memory_budget_thresholds: MemoryBudgetThresholds::default(),
             force_fallback_adapter: false,
             adapter_name: None,
