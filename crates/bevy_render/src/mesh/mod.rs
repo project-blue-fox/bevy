@@ -1,6 +1,7 @@
 pub mod allocator;
 #[cfg(feature = "morph")]
 pub mod morph;
+pub mod vertex_patches;
 
 use crate::{
     mesh::allocator::{ElementClass, MeshAllocationKey, MeshAllocator, MeshSlabId},
@@ -13,6 +14,7 @@ use crate::{
     Render, RenderApp, RenderSystems,
 };
 use allocator::MeshAllocatorPlugin;
+pub use vertex_patches::MeshVertexPatches;
 use bevy_app::{App, Plugin};
 use bevy_asset::{AssetId, Assets, Handle, RenderAssetUsages};
 use bevy_camera::primitives::MeshAabb;

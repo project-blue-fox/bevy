@@ -13,7 +13,10 @@ use core::{
 };
 use nonmax::NonMaxU32;
 use offset_allocator::{Allocation, Allocator};
-use wgpu::{BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor, WriteOnly};
+use wgpu::{
+    BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor, WriteOnly,
+    COPY_BUFFER_ALIGNMENT,
+};
 
 use crate::{
     render_resource::Buffer,
@@ -1078,6 +1081,58 @@ where
             }
         }
     }
+
+    /// Replaces the data of a resident object where it is.
+    ///
+    /// The new data must have the length of the old: the object keeps its place, so whatever refers to that
+    /// place stays right.
+    pub fn overwrite_element_data(
+        &self,
+        key: &I::Key,
+        data: &[u8],
+        render_queue: &RenderQueue,
+    ) -> Result<(), OverwriteError> {
+        let (slice, element_size) = self
+            .key_to_slab
+            .get(key)
+            .and_then(|slab_id| {
+                Some((
+                    self.slab_allocation_slice(key, *slab_id)?,
+                    self.slabs.get(slab_id)?.element_layout().size(),
+                ))
+            })
+            .ok_or(OverwriteError::NotResident)?;
+        let expected = slice.range.len() as u64 * element_size;
+        let given = data.len() as u64;
+        if given != expected {
+            return Err(OverwriteError::WrongLength { expected, given });
+        }
+
+        // Elements are padded up to whole slots, so the rounded up size is still the object's own.
+        let Some(size) = BufferSize::new(given.next_multiple_of(COPY_BUFFER_ALIGNMENT)) else {
+            return Ok(());
+        };
+        let _span = info_span!("overwrite_slab_data", bytes = given).entered();
+        let offset = slice.range.start as u64 * element_size;
+        if let Some(mut staged) = render_queue.write_buffer_with(slice.buffer, offset, size) {
+            staged.slice(..data.len()).copy_from_slice(data);
+        }
+        Ok(())
+    }
+}
+
+/// Why [`SlabAllocator::overwrite_element_data`] wrote nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverwriteError {
+    /// Nothing is resident under the key.
+    NotResident,
+    /// The new data has another length than the data it replaces (both in bytes).
+    WrongLength {
+        /// The length of the resident data.
+        expected: u64,
+        /// The length of the new data.
+        given: u64,
+    },
 }
 
 /// The results of [`GeneralSlab::grow_if_necessary`].

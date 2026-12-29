@@ -20,14 +20,20 @@ use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
 use bevy_mesh::morph::MorphAttributes;
 
 use crate::{
-    mesh::{Mesh, MeshMetadata, MeshVertexBufferLayouts, RenderMesh},
+    mesh::{
+        vertex_patches::{
+            extract_mesh_vertex_patches, write_mesh_vertex_patches, ExtractedMeshVertexPatches,
+            MeshVertexPatches,
+        },
+        Mesh, MeshMetadata, MeshVertexBufferLayouts, RenderMesh,
+    },
     render_asset::{prepare_assets, ExtractedAssets},
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
         Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabId, SlabItem,
         SlabItemLayout,
     },
-    GpuResourceAppExt, Render, RenderApp, RenderSystems,
+    ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 
 /// A plugin that manages GPU memory for mesh data.
@@ -202,12 +208,17 @@ impl Plugin for MeshAllocatorPlugin {
 
         render_app
             .init_resource::<MeshAllocatorSettings>()
+            .init_resource::<ExtractedMeshVertexPatches>()
+            .add_systems(ExtractSchedule, extract_mesh_vertex_patches)
             .add_systems(
                 Render,
-                allocate_and_free_meshes
-                    .in_set(RenderSystems::PrepareAssets)
-                    .before(prepare_assets::<RenderMesh>),
+                (
+                    allocate_and_free_meshes.before(prepare_assets::<RenderMesh>),
+                    write_mesh_vertex_patches.after(allocate_and_free_meshes),
+                )
+                    .in_set(RenderSystems::PrepareAssets),
             );
+        app.init_resource::<MeshVertexPatches>();
     }
 
     fn finish(&self, app: &mut App) {
@@ -751,10 +762,14 @@ impl ElementClass {
 mod tests {
     use super::*;
     use crate::test_utils::create_dummy_device;
+    use crate::MainWorld;
+    use alloc::sync::Arc;
     use bevy_asset::{uuid::Uuid, RenderAssetUsages};
     use bevy_mesh::PrimitiveTopology;
     use bevy_shape::Aabb3d;
+    use bevy_utils::default;
     use glam::{Vec2, Vec3};
+    use wgpu::{BufferDescriptor, MapMode, PollType};
 
     fn test_mesh() -> Mesh {
         let mut mesh = Mesh::new(
@@ -1220,5 +1235,223 @@ mod tests {
             },
             32,
         );
+    }
+
+    /// Settings with room for a few test meshes in one slab, which grows with the second of them.
+    fn growing_slab_settings() -> MeshAllocatorSettings {
+        MeshAllocatorSettings {
+            slab_allocator_settings: SlabAllocatorSettings {
+                min_slab_size: 1024,
+                max_slab_size: 1 << 16,
+                large_threshold: 1 << 15,
+                growth_factor: 1.5,
+            },
+            extra_buffer_usages: BufferUsages::empty(),
+        }
+    }
+
+    /// A render world that holds what the systems of the mesh allocator work on.
+    fn patch_world(settings: MeshAllocatorSettings) -> World {
+        let (render_device, render_queue) = create_dummy_device();
+        let mut world = World::new();
+        world.insert_resource(render_device);
+        world.insert_resource(render_queue);
+        world.insert_resource(settings);
+        world.insert_resource(mesh_allocator(true));
+        world.init_resource::<MeshVertexBufferLayouts>();
+        world.init_resource::<ExtractedAssets<RenderMesh>>();
+        world.init_resource::<ExtractedMeshVertexPatches>();
+        world.init_resource::<MainWorld>();
+        world
+            .resource_mut::<MainWorld>()
+            .init_resource::<MeshVertexPatches>();
+        world
+    }
+
+    /// One frame: the extracted meshes and the patches the main world gave go through the systems.
+    fn patch_frame(
+        world: &mut World,
+        extracted_meshes: ExtractedAssets<RenderMesh>,
+        patches: &[(AssetId<Mesh>, &Mesh)],
+    ) {
+        for (mesh_id, mesh) in patches {
+            let vertices = Arc::new(mesh.create_packed_vertex_buffer_data());
+            world
+                .resource_mut::<MainWorld>()
+                .resource_mut::<MeshVertexPatches>()
+                .set(*mesh_id, vertices);
+        }
+        world.insert_resource(extracted_meshes);
+        world
+            .run_system_cached(extract_mesh_vertex_patches)
+            .unwrap();
+        world.run_system_cached(allocate_and_free_meshes).unwrap();
+        world.run_system_cached(write_mesh_vertex_patches).unwrap();
+    }
+
+    /// A [`test_mesh`] with all vertices at `x`.
+    fn mesh_at(x: f32) -> Mesh {
+        let mut mesh = test_mesh();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[x, 0.0, 0.0]; 64]);
+        mesh
+    }
+
+    /// The vertex data the GPU holds for the mesh.
+    fn vertices_on_the_gpu(world: &World, mesh_id: AssetId<Mesh>) -> Vec<u8> {
+        let render_device = world.resource::<RenderDevice>();
+        let slice = world
+            .resource::<MeshAllocator>()
+            .mesh_vertex_slice(&mesh_id)
+            .expect("the mesh is allocated");
+        const STRIDE: u64 = 12;
+        let size = slice.range.len() as u64 * STRIDE;
+        let copy = render_device.create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = render_device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            slice.buffer,
+            slice.range.start as u64 * STRIDE,
+            &copy,
+            0,
+            size,
+        );
+        world.resource::<RenderQueue>().submit([encoder.finish()]);
+        copy.slice(..)
+            .map_async(MapMode::Read, |result| result.unwrap());
+        render_device.poll(PollType::wait_indefinitely()).unwrap();
+        let bytes = copy.slice(..).get_mapped_range().unwrap().to_vec();
+        bytes
+    }
+
+    fn packed(mesh: &Mesh) -> Vec<u8> {
+        mesh.create_packed_vertex_buffer_data()
+    }
+
+    #[test]
+    fn a_patch_lands_in_the_slice_of_its_mesh() {
+        for settings in [growing_slab_settings(), small_slab_settings()] {
+            let mut world = patch_world(settings);
+            let ids = [1, 2, 3].map(mesh_id);
+            for id in ids {
+                patch_frame(&mut world, extracted_mesh(id, mesh_at(0.0)), &[]);
+            }
+            let place = |world: &World| {
+                world
+                    .resource::<MeshAllocator>()
+                    .mesh_vertex_slice(&ids[1])
+                    .map(|slice| (slice.buffer.id(), slice.range))
+            };
+            let before = place(&world);
+
+            patch_frame(&mut world, default(), &[(ids[1], &mesh_at(5.0))]);
+
+            assert_eq!(vertices_on_the_gpu(&world, ids[1]), packed(&mesh_at(5.0)));
+            for other in [ids[0], ids[2]] {
+                assert_eq!(vertices_on_the_gpu(&world, other), packed(&mesh_at(0.0)));
+            }
+            assert_eq!(place(&world), before, "the mesh keeps its place");
+        }
+    }
+
+    #[test]
+    fn a_patch_survives_its_slab_growing() {
+        let mut world = patch_world(growing_slab_settings());
+        let ids = [1, 2].map(mesh_id);
+        patch_frame(&mut world, extracted_mesh(ids[0], mesh_at(0.0)), &[]);
+        patch_frame(&mut world, default(), &[(ids[0], &mesh_at(5.0))]);
+
+        patch_frame(&mut world, extracted_mesh(ids[1], mesh_at(1.0)), &[]);
+        let grown: Vec<_> = world
+            .resource::<MeshAllocator>()
+            .meshes_displaced_by_slab_growth()
+            .collect();
+        assert_eq!(grown, [ids[0]], "the slab grew");
+        assert_eq!(vertices_on_the_gpu(&world, ids[0]), packed(&mesh_at(5.0)));
+
+        // A patch in the very frame of the growth goes into the new buffer.
+        let more = (3..12).map(mesh_id);
+        let mut extracted_meshes = ExtractedAssets::<RenderMesh>::default();
+        for id in more {
+            extracted_meshes.extracted.push((id, mesh_at(1.0)));
+            extracted_meshes.added.insert(id);
+        }
+        patch_frame(&mut world, extracted_meshes, &[(ids[0], &mesh_at(6.0))]);
+        assert!(world
+            .resource::<MeshAllocator>()
+            .meshes_displaced_by_slab_growth()
+            .any(|id| id == ids[0]));
+        assert_eq!(vertices_on_the_gpu(&world, ids[0]), packed(&mesh_at(6.0)));
+    }
+
+    /// The asset is the truth of a mesh that is extracted again; a patch of the same frame comes after it.
+    #[test]
+    fn a_patch_lands_in_the_new_place_of_a_mesh_that_is_allocated_anew() {
+        let mut world = patch_world(growing_slab_settings());
+        let id = mesh_id(1);
+        patch_frame(&mut world, extracted_mesh(id, mesh_at(0.0)), &[]);
+        patch_frame(&mut world, default(), &[(id, &mesh_at(5.0))]);
+
+        patch_frame(
+            &mut world,
+            modified_mesh(id, mesh_at(6.0)),
+            &[(id, &mesh_at(7.0))],
+        );
+        assert_eq!(vertices_on_the_gpu(&world, id), packed(&mesh_at(7.0)));
+
+        patch_frame(&mut world, modified_mesh(id, mesh_at(8.0)), &[]);
+        assert_eq!(vertices_on_the_gpu(&world, id), packed(&mesh_at(8.0)));
+    }
+
+    #[test]
+    fn a_patch_goes_with_its_mesh() {
+        let mut world = patch_world(growing_slab_settings());
+        let id = mesh_id(1);
+        patch_frame(&mut world, extracted_mesh(id, mesh_at(0.0)), &[]);
+
+        let mut gone = ExtractedAssets::<RenderMesh>::default();
+        gone.removed.insert(id);
+        patch_frame(&mut world, gone, &[(id, &mesh_at(5.0))]);
+        assert_eq!(world.resource::<MeshAllocator>().slab_count(), 0);
+
+        // The same mesh comes back: nothing of the patch is left.
+        patch_frame(&mut world, extracted_mesh(id, mesh_at(1.0)), &[]);
+        assert_eq!(vertices_on_the_gpu(&world, id), packed(&mesh_at(1.0)));
+    }
+
+    #[test]
+    fn a_patch_of_the_wrong_length_is_refused() {
+        let mut world = patch_world(growing_slab_settings());
+        let ids = [1, 2].map(mesh_id);
+        for id in ids {
+            patch_frame(&mut world, extracted_mesh(id, mesh_at(0.0)), &[]);
+        }
+        let mut longer = mesh_at(5.0);
+        longer.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[5.0f32; 3]; 65]);
+        for wrong in [longer, wider_vertex_mesh()] {
+            patch_frame(&mut world, default(), &[(ids[0], &wrong)]);
+            for id in ids {
+                assert_eq!(vertices_on_the_gpu(&world, id), packed(&mesh_at(0.0)));
+            }
+        }
+    }
+
+    /// Whoever fills the same memory again every frame waits for this.
+    #[test]
+    fn the_renderer_lets_go_of_a_patch_once_it_is_written() {
+        let mut world = patch_world(growing_slab_settings());
+        let id = mesh_id(1);
+        patch_frame(&mut world, extracted_mesh(id, mesh_at(0.0)), &[]);
+        let vertices = Arc::new(packed(&mesh_at(5.0)));
+        world
+            .resource_mut::<MainWorld>()
+            .resource_mut::<MeshVertexPatches>()
+            .set(id, vertices.clone());
+        patch_frame(&mut world, default(), &[]);
+        assert_eq!(Arc::strong_count(&vertices), 1);
+        assert_eq!(vertices_on_the_gpu(&world, id), *vertices);
     }
 }
