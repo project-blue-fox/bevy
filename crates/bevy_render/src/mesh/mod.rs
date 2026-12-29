@@ -14,7 +14,6 @@ use crate::{
     Render, RenderApp, RenderSystems,
 };
 use allocator::MeshAllocatorPlugin;
-pub use vertex_patches::MeshVertexPatches;
 use bevy_app::{App, Plugin};
 use bevy_asset::{AssetId, Assets, Handle, RenderAssetUsages};
 use bevy_camera::primitives::MeshAabb;
@@ -30,6 +29,7 @@ pub use bevy_mesh::*;
 use bevy_shader::load_shader_library;
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, Vec4};
+pub use vertex_patches::MeshVertexPatches;
 use wgpu::IndexFormat;
 
 #[cfg(feature = "morph")]

@@ -1323,8 +1323,7 @@ mod tests {
         copy.slice(..)
             .map_async(MapMode::Read, |result| result.unwrap());
         render_device.poll(PollType::wait_indefinitely()).unwrap();
-        let bytes = copy.slice(..).get_mapped_range().unwrap().to_vec();
-        bytes
+        copy.slice(..).get_mapped_range().unwrap().to_vec()
     }
 
     fn packed(mesh: &Mesh) -> Vec<u8> {
@@ -1333,7 +1332,9 @@ mod tests {
 
     #[test]
     fn a_patch_lands_in_the_slice_of_its_mesh() {
-        for settings in [growing_slab_settings(), small_slab_settings()] {
+        for mut settings in [growing_slab_settings(), small_slab_settings()] {
+            // The test reads the buffers, also those of a mesh with a slab of its own.
+            settings.extra_buffer_usages |= BufferUsages::COPY_SRC;
             let mut world = patch_world(settings);
             let ids = [1, 2, 3].map(mesh_id);
             for id in ids {
