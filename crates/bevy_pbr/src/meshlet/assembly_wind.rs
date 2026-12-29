@@ -251,7 +251,7 @@ mod tests {
     use crate::meshlet::MeshletAssemblyBone;
     use alloc::{vec, vec::Vec};
     use bevy_ecs::entity::Entity;
-    use bevy_math::{Quat, Vec3};
+    use bevy_math::{Quat, Vec3, Vec3Swizzles};
 
     fn storm(time: f32) -> MeshletAssemblyWind {
         MeshletAssemblyWind {
@@ -367,6 +367,36 @@ mod tests {
         let moved = wind.world_from_part(&tree, &part(2, 1.0, point), &at, 1.0);
         assert!((moved.translation - rest.translation).length() < 1e-5);
         assert!(!moved.matrix3.abs_diff_eq(rest.matrix3, 1e-3));
+    }
+
+    #[test]
+    fn the_parts_of_a_tree_do_not_flutter_in_step() {
+        let (tree, at) = (tree(), placed());
+        let wind = MeshletAssemblyWind {
+            sway: 0.0,
+            branch: 0.0,
+            ..storm(3.0)
+        };
+        // Leaves of one crown, some of them right above each other.
+        let turns: Vec<f32> = (0..64)
+            .map(|i| {
+                let point = Vec3::new((i % 4) as f32, 3.0 + (i / 16) as f32, (i / 4 % 4) as f32);
+                let rest = at * part(2, 0.0, point).transform;
+                let moved = wind.world_from_part(&tree, &part(2, 1.0, point), &at, 1.0);
+                // Of all of them about one axis: its sign says to which side.
+                let (axis, angle) =
+                    Quat::from_mat3a(&(moved.matrix3 * rest.matrix3.inverse())).to_axis_angle();
+                angle
+                    * axis
+                        .dot(Vec3::Y.cross(wind.velocity.extend(0.0).xzy()))
+                        .signum()
+            })
+            .collect();
+        let most = turns.iter().fold(0.0f32, |most, turn| most.max(turn.abs()));
+        let above = (0..16).filter(|i| (turns[*i] - turns[i + 16]).abs() > 0.2 * most);
+        assert!(above.count() > 8, "leaves above each other: {turns:?}");
+        let to_one_side = turns.iter().filter(|turn| **turn > 0.0).count();
+        assert!((20..=44).contains(&to_one_side), "{turns:?}");
     }
 
     #[test]
