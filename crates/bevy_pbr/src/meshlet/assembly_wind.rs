@@ -11,7 +11,8 @@
 //!    height above it.
 //!
 //! All three read the same waves, whose phase is the place in the world, so neighbours sway together
-//! and nothing is stored per assembly.
+//! and nothing is stored per assembly. The flutter alone starts elsewhere for every part and bone
+//! ([`flutter_start`]): the leaves of a crown do not move as one.
 
 use super::{MeshletAssembly, MeshletPartPlacement};
 use bevy_ecs::{
@@ -122,21 +123,35 @@ impl From<&MeshletAssemblyWind> for GpuWind {
 }
 
 impl GpuWind {
-    /// The sway and gusts at `at`, and the flutter (-1 to 1): `bluefox-scenery`'s waves.
-    fn waves(&self, at: Vec3A) -> (f32, f32) {
+    /// The sway and gusts at `at`, and the flutter (-1 to 1) of what starts at `start` radians:
+    /// `bluefox-scenery`'s waves.
+    fn waves(&self, at: Vec3A, start: f32) -> (f32, f32) {
         let t = self.time * self.frequency;
         let phase = at.x * 0.37 + at.z * 0.21;
         let sway = ops::sin(t + phase) * 0.6 + ops::sin(t * 2.3 + phase * 1.7) * 0.3;
         let gust = 0.5 + 0.5 * ops::sin(self.time * 0.37 + at.x * 0.05 + at.z * 0.03);
         (
             0.4 + 0.5 * sway + self.gust * gust,
-            ops::sin(t * 5.1 + phase * 3.3),
+            ops::sin(t * 5.1 + phase * 3.3 + start),
         )
     }
 
     fn push(&self) -> Vec3A {
         Vec3A::new(self.direction.x, -SAG, self.direction.y)
     }
+}
+
+/// Where in its wave, in radians, the flutter of a part or bone starts: a hash of the bits of its
+/// origin or joint in the assembly's space, which the shader has bit for bit too.
+fn flutter_start(at: Vec3A) -> f32 {
+    let mut hash = 0u32;
+    for word in at.to_array().map(f32::to_bits) {
+        hash = (hash ^ word).wrapping_mul(0x9e37_79b1);
+        hash ^= hash >> 15;
+    }
+    hash = hash.wrapping_mul(0x85eb_ca6b);
+    // The upper 24 bits: a whole number an `f32` holds exactly.
+    (hash >> 8) as f32 * (core::f32::consts::TAU / 16_777_216.0)
 }
 
 /// Turns by the rotation vector `turn` about `pivot`.
@@ -183,7 +198,7 @@ impl MeshletAssemblyWind {
 
         if part.flutter != 0.0 {
             let origin = rest.translation;
-            let (_, flutter) = wind.waves(origin);
+            let (_, flutter) = wind.waves(origin, flutter_start(part.transform.translation));
             let angle = wind.flutter * part.flutter * amplitude * flutter;
             moved = turn_about(origin, Vec3A::Y.cross(push) * angle) * moved;
         }
@@ -198,7 +213,7 @@ impl MeshletAssemblyWind {
             let direction = world_from_assembly
                 .transform_vector3a(bone.direction.into())
                 .normalize_or_zero();
-            let (sway, flutter) = wind.waves(joint);
+            let (sway, flutter) = wind.waves(joint, flutter_start(bone.pivot.into()));
             let angle = wind.branch * bone.give() * amplitude * (sway + 0.15 * flutter);
             moved = turn_about(joint, direction.cross(push) * angle) * moved;
             below = index;
@@ -206,7 +221,7 @@ impl MeshletAssemblyWind {
         }
 
         let root = world_from_assembly.translation;
-        let lean = push * (wind.sway * amplitude * wind.waves(root).0);
+        let lean = push * (wind.sway * amplitude * wind.waves(root, 0.0).0);
         let shear = Affine3A {
             matrix3: Mat3A::from_cols(Vec3A::X, Vec3A::Y + lean, Vec3A::Z),
             translation: -lean * root.y,

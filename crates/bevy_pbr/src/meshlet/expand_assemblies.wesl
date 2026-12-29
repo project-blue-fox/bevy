@@ -322,13 +322,27 @@ fn affine_mul(a: mat3x4<f32>, b: mat3x4<f32>) -> mat3x4<f32> {
     );
 }
 
-/// The sway with its gusts at `at` (x), and the flutter, -1 to 1 (y).
-fn waves(wind: Wind, at: vec3<f32>) -> vec2<f32> {
+/// Where in its wave the flutter of a part or bone starts, from its origin or joint in the assembly's
+/// space: see `assembly_wind.rs`.
+fn flutter_start(at: vec3<f32>) -> f32 {
+    let words = bitcast<vec3<u32>>(at);
+    var hash = words.x * 0x9e3779b1u;
+    hash ^= hash >> 15u;
+    hash = (hash ^ words.y) * 0x9e3779b1u;
+    hash ^= hash >> 15u;
+    hash = (hash ^ words.z) * 0x9e3779b1u;
+    hash ^= hash >> 15u;
+    hash *= 0x85ebca6bu;
+    return f32(hash >> 8u) * (6.2831853 / 16777216.0);
+}
+
+/// The sway with its gusts at `at` (x), and the flutter, -1 to 1, of what starts at `start` radians (y).
+fn waves(wind: Wind, at: vec3<f32>, start: f32) -> vec2<f32> {
     let t = wind.time * wind.frequency;
     let phase = dot(at.xz, vec2(0.37, 0.21));
     let sway = sin(t + phase) * 0.6 + sin(t * 2.3 + phase * 1.7) * 0.3;
     let gust = 0.5 + 0.5 * sin(wind.time * 0.37 + at.x * 0.05 + at.z * 0.03);
-    return vec2(0.4 + 0.5 * sway + wind.gust * gust, sin(t * 5.1 + phase * 3.3));
+    return vec2(0.4 + 0.5 * sway + wind.gust * gust, sin(t * 5.1 + phase * 3.3 + start));
 }
 
 /// Turns the affine transform `m` (as `affine_mul`) by the rotation vector `turn` about `pivot`.
@@ -364,7 +378,9 @@ fn swayed(
     var m = rest;
     if part.flutter != 0.0 {
         let origin = vec3(rest[0].w, rest[1].w, rest[2].w);
-        let angle = wind.flutter * part.flutter * amplitude * waves(wind, origin).y;
+        let own = part.assembly_from_part;
+        let start = flutter_start(vec3(own[0].w, own[1].w, own[2].w));
+        let angle = wind.flutter * part.flutter * amplitude * waves(wind, origin, start).y;
         m = turn_about(m, origin, cross(vec3(0.0, 1.0, 0.0), push) * angle);
     }
     for (var i = part.bone; i != NO_BONE; i = bones[i].parent) {
@@ -372,12 +388,12 @@ fn swayed(
         let direction = vec4(bone.direction, 0.0) * world_from_assembly;
         if bone.give == 0.0 || all(direction == vec3(0.0)) { continue; }
         let joint = vec4(bone.pivot, 1.0) * world_from_assembly;
-        let wave = waves(wind, joint);
+        let wave = waves(wind, joint, flutter_start(bone.pivot));
         let angle = wind.branch * bone.give * amplitude * (wave.x + 0.15 * wave.y);
         m = turn_about(m, joint, cross(normalize(direction), push) * angle);
     }
     let root = vec3(world_from_assembly[0].w, world_from_assembly[1].w, world_from_assembly[2].w);
-    let lean = push * (wind.sway * amplitude * waves(wind, root).x);
+    let lean = push * (wind.sway * amplitude * waves(wind, root, 0.0).x);
     let height = m[1] - vec4(0.0, 0.0, 0.0, root.y);
     return mat3x4(m[0] + lean.x * height, m[1] + lean.y * height, m[2] + lean.z * height);
 }
