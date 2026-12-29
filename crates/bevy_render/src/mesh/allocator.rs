@@ -1257,7 +1257,10 @@ mod tests {
         world.insert_resource(render_device);
         world.insert_resource(render_queue);
         world.insert_resource(settings);
-        world.insert_resource(mesh_allocator(true));
+        let mut allocator = mesh_allocator(true);
+        // The tests read the buffers, also that of a mesh with a slab of its own.
+        allocator.slab_allocator.extra_buffer_usages = BufferUsages::COPY_SRC;
+        world.insert_resource(allocator);
         world.init_resource::<MeshVertexBufferLayouts>();
         world.init_resource::<ExtractedAssets<RenderMesh>>();
         world.init_resource::<ExtractedMeshVertexPatches>();
@@ -1332,9 +1335,7 @@ mod tests {
 
     #[test]
     fn a_patch_lands_in_the_slice_of_its_mesh() {
-        for mut settings in [growing_slab_settings(), small_slab_settings()] {
-            // The test reads the buffers, also those of a mesh with a slab of its own.
-            settings.extra_buffer_usages |= BufferUsages::COPY_SRC;
+        for settings in [growing_slab_settings(), small_slab_settings()] {
             let mut world = patch_world(settings);
             let ids = [1, 2, 3].map(mesh_id);
             for id in ids {
