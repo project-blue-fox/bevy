@@ -291,6 +291,7 @@ pub fn build_directional_light_cascades(
         &mut Cascades,
         Option<&StaggeredCascades>,
         Option<&VirtualShadowMap>,
+        Option<&VirtualShadowRotation>,
     )>,
     caster_changes: Option<Res<ShadowCasterChanges>>,
     mut frame: Local<u64>,
@@ -309,8 +310,15 @@ pub fn build_directional_light_cascades(
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades, staggered, virtual_shadow) in
-        &mut lights
+    for (
+        transform,
+        directional_light,
+        cascades_config,
+        mut cascades,
+        staggered,
+        virtual_shadow,
+        held_rotation,
+    ) in &mut lights
     {
         if !directional_light.shadow_maps_enabled {
             // Shadows that are switched on again after this system ran find no cascades of an
@@ -337,6 +345,9 @@ pub fn build_directional_light_cascades(
         let world_from_light = Mat4::from_quat(transform.rotation());
         // The transpose is the inverse for orthogonal matrices.
         let light_from_world = world_from_light.transpose();
+        // A virtual shadow map culls with the rotation its pages are drawn with.
+        let map_light_from_world =
+            Mat4::from_quat(VirtualShadowRotation::of(held_rotation, transform)).transpose();
 
         for (view_entity, projection, world_from_view) in views.iter().copied() {
             let light_view_from_camera = light_from_world * world_from_view;
@@ -410,7 +421,7 @@ pub fn build_directional_light_cascades(
             if let Some(virtual_shadow) = virtual_shadow {
                 view_cascades.push(virtual_shadow_culling_cascade(
                     virtual_shadow,
-                    light_from_world,
+                    map_light_from_world,
                     world_from_view,
                     &**projection,
                 ));

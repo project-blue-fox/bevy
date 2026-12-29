@@ -56,9 +56,10 @@ use bevy_ecs::prelude::*;
 use bevy_light::{
     virtual_shadow::{VirtualShadowClipmap, VSM_MAX_LEVELS, VSM_PAGE_SIZE},
     Cascades, DirectionalLight, ShadowCasterChanges, VirtualShadowFilter, VirtualShadowMap,
+    VirtualShadowRotation,
 };
 use bevy_log::{info_once, warn_once};
-use bevy_math::{ops, IVec2, Mat4, UVec2, Vec2, Vec3, Vec4Swizzles};
+use bevy_math::{ops, IVec2, Mat4, Quat, UVec2, Vec2, Vec3, Vec4Swizzles};
 use bevy_render::{
     render_resource::{binding_types::*, *},
     renderer::{
@@ -402,11 +403,13 @@ pub struct ViewVirtualShadowMap {
     pub light: Entity,
     /// The light's settings, sanitized.
     pub settings: VirtualShadowMap,
-    /// World to light space (rotation only).
+    /// World to the map's light space (rotation only): the light's rotation, or its
+    /// [`VirtualShadowRotation`] while it has one.
     pub light_from_world: Mat4,
     /// The camera's world position.
     pub camera_position: Vec3,
-    /// The light's direction towards it, and its normal bias as its cascades get it
+    /// The direction towards the light as the map has it (the +z of its light space; the light's
+    /// shading has its own), and the light's normal bias as its cascades get it
     /// (`DirectionalLight::shadow_normal_bias` scaled by √2). There is no depth bias: the cascades'
     /// world-space offset would be several texels of a clipmap level, whose texel is about a pixel.
     pub direction_to_light: Vec3,
@@ -622,6 +625,7 @@ fn extract_virtual_shadow_views(
             &Cascades,
             &GlobalTransform,
             Option<&RenderLayers>,
+            Option<&VirtualShadowRotation>,
         )>,
     >,
     changes: Extract<Res<ShadowCasterChanges>>,
@@ -648,26 +652,28 @@ fn extract_virtual_shadow_views(
         let camera_layers = camera_layers.cloned().unwrap_or_default();
         let light = (supported && camera.is_active && depth_prepass)
             .then(|| {
-                lights.iter().find(|(_, light, _, cascades, _, layers)| {
+                lights.iter().find(|(_, light, _, cascades, _, layers, _)| {
                     shadows_camera(light, cascades, *layers, camera_main_entity, &camera_layers)
                 })
             })
             .flatten();
         let mut entity = commands.entity(camera_entity);
         match light {
-            Some((light_entity, light, settings, _, light_transform, _)) => {
+            Some((light_entity, light, settings, _, light_transform, _, held_rotation)) => {
                 let settings = settings.sanitized();
                 // The lighting reads a projected mask when the map traces and the camera has the
                 // prepass normals, without multisampling.
                 let traces = !matches!(settings.filter, VirtualShadowFilter::Hard);
                 let single_sample = msaa.is_none_or(|msaa| msaa.samples() == 1);
                 let projected = traces && normal_prepass && single_sample;
+                let (light_from_world, direction_to_light) =
+                    map_light_space(VirtualShadowRotation::of(held_rotation, light_transform));
                 entity.insert(ViewVirtualShadowMap {
                     light: light_entity,
                     settings,
-                    light_from_world: Mat4::from_quat(light_transform.rotation()).transpose(),
+                    light_from_world,
                     camera_position: camera_transform.translation(),
-                    direction_to_light: light_transform.back().into(),
+                    direction_to_light,
                     shadow_normal_bias: light.shadow_normal_bias * core::f32::consts::SQRT_2,
                 });
                 if projected {
@@ -695,6 +701,12 @@ fn extract_virtual_shadow_views(
             }
         }
     }
+}
+
+/// A map's world-to-light matrix and the direction towards its light, of the rotation it is drawn
+/// with.
+fn map_light_space(rotation: Quat) -> (Mat4, Vec3) {
+    (Mat4::from_quat(rotation).transpose(), rotation * Vec3::Z)
 }
 
 /// Compute pipelines of the page management.
@@ -1742,6 +1754,19 @@ mod tests {
         assert!(shader.contains(&format!(
             "const INVALIDATIONS_PER_ROW = {INVALIDATIONS_PER_ROW}u;"
         )));
+    }
+
+    #[test]
+    fn the_light_space_of_a_map_looks_along_its_rotation() {
+        let rotation = Quat::from_euler(bevy_math::EulerRot::YXZ, 0.8, -0.7, 0.0);
+        let (light_from_world, direction_to_light) = map_light_space(rotation);
+        // Towards the light is +z of light space, and world to light undoes the rotation.
+        let up = light_from_world.transform_vector3(direction_to_light);
+        assert!(up.abs_diff_eq(Vec3::Z, 1e-6), "{up}");
+        let back = light_from_world.transform_vector3(rotation * Vec3::new(1.0, 2.0, 3.0));
+        assert!(back.abs_diff_eq(Vec3::new(1.0, 2.0, 3.0), 1e-5), "{back}");
+        // The sun of this rotation stands 0.7 rad above the horizon.
+        assert!((direction_to_light.y - ops::sin(0.7)).abs() < 1e-6);
     }
 
     #[test]
