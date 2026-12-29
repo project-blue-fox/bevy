@@ -24,7 +24,7 @@ use bevy_render::{
 };
 use core::ops::Range;
 use thiserror::Error;
-use tracing::error;
+use tracing::{error, info_span};
 
 /// Manages uploading [`MeshletMesh`] asset data to the GPU: the tables of each mesh in buffers that grow
 /// with them. The payload goes to the page pool ([`MeshletPages`]).
@@ -325,6 +325,7 @@ impl MeshletMeshManager {
         if new.is_empty() {
             return;
         }
+        let _span = info_span!("upload_meshlet_meshes", meshes = new.len()).entered();
         let sizes: Vec<_> = new
             .iter()
             .map(|id| {

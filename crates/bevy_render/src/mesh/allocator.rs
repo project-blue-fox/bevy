@@ -850,6 +850,38 @@ mod tests {
         extracted_meshes
     }
 
+    /// The frame waits for each new buffer, the longer the larger it is: meshes that stream in never make a
+    /// large one.
+    #[test]
+    fn meshes_that_stream_in_make_no_buffer_a_frame_waits_for() {
+        let (render_device, render_queue) = create_dummy_device();
+        let settings = MeshAllocatorSettings::default();
+        let mut mesh_vertex_buffer_layouts = MeshVertexBufferLayouts::default();
+        let mut mesh_allocator = mesh_allocator(true);
+
+        const VERTICES: usize = 350_000;
+        let mut mesh = test_mesh();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; VERTICES]);
+        // 80 MB of vertices, 4 MB a frame.
+        for id in 1..=20 {
+            mesh_allocator.allocate_meshes(
+                &settings,
+                &extracted_mesh(mesh_id(id), mesh.clone()),
+                &mut mesh_vertex_buffer_layouts,
+                &render_device,
+                &render_queue,
+            );
+        }
+
+        let sizes: Vec<u64> = mesh_allocator
+            .slabs
+            .values()
+            .map(Slab::buffer_size)
+            .collect();
+        assert!(sizes.iter().sum::<u64>() >= 20 * 12 * VERTICES as u64);
+        assert!(sizes.iter().all(|size| *size <= 64 << 20), "{sizes:?}");
+    }
+
     /// `free_meshes` must release meshes that are merely being re-extracted, not
     /// only those flagged `removed` or `modified`.
     #[test]

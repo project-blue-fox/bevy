@@ -2,7 +2,7 @@
 
 use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
-use bevy_log::error;
+use bevy_log::{error, info_span};
 use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
 use core::{
     cmp::Ordering,
@@ -157,7 +157,11 @@ pub struct SlabAllocatorSettings {
     ///
     /// When a slab reaches this limit, a new slab is created.
     ///
-    /// The default value is 512 MiB.
+    /// The frame waits while a slab's buffer is created, on a desktop card 20 to 45 ms for 512 MiB.
+    /// Slabs up to this size take a few milliseconds as long as the memory blocks behind them are no
+    /// larger ([`WgpuSettings::memory_hints`](crate::settings::WgpuSettings::memory_hints)).
+    ///
+    /// The default value is 64 MiB.
     pub max_slab_size: u64,
 
     /// The maximum size of vertex or index data that can be placed in a general
@@ -167,7 +171,7 @@ pub struct SlabAllocatorSettings {
     /// slab. This reduces fragmentation at the cost of more buffer management
     /// overhead.
     ///
-    /// The default value is 256 MiB.
+    /// The default value is 32 MiB.
     pub large_threshold: u64,
 
     /// The factor by which we scale a slab when growing it.
@@ -185,10 +189,10 @@ impl Default for SlabAllocatorSettings {
         Self {
             // 1 MiB
             min_slab_size: 1024 * 1024,
-            // 512 MiB
-            max_slab_size: 1024 * 1024 * 512,
-            // 256 MiB
-            large_threshold: 1024 * 1024 * 256,
+            // 64 MiB
+            max_slab_size: 1024 * 1024 * 64,
+            // 32 MiB
+            large_threshold: 1024 * 1024 * 32,
             // 1.5× growth
             growth_factor: 1.5,
         }
@@ -876,7 +880,10 @@ where
             | slab.element_layout.buffer_usages()
             | self.extra_buffer_usages;
 
+        let size = slab.current_slot_capacity as u64 * slab.element_layout.slot_size();
+
         // Create the buffer.
+        let create_span = info_span!("create_slab_buffer", bytes = size).entered();
         let new_buffer = render_device.create_buffer(&BufferDescriptor {
             label: Some(&format!(
                 "general {} slab {} ({}buffer)",
@@ -884,14 +891,17 @@ where
                 slab_id,
                 buffer_usages_to_str(buffer_usages)
             )),
-            size: slab.current_slot_capacity as u64 * slab.element_layout.slot_size(),
+            size,
             usage: buffer_usages,
             mapped_at_creation: false,
         });
+        drop(create_span);
 
         slab.buffer = Some(new_buffer.clone());
 
         let Some(old_buffer) = old_buffer else { return };
+
+        let _copy_span = info_span!("copy_slab_buffer", bytes = size).entered();
 
         // In order to do buffer copies, we need a command encoder.
         let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
@@ -1022,6 +1032,7 @@ where
                 // round up size to a multiple of the slot size to satisfy wgpu
                 // alignment requirements
                 if let Some(size) = BufferSize::new((len as u64).next_multiple_of(slot_size)) {
+                    let _span = info_span!("write_slab_data", bytes = len).entered();
                     // Write the data in.
                     if let Some(mut buffer) = render_queue.write_buffer_with(
                         buffer,

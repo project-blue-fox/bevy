@@ -41,6 +41,7 @@ use core::{
     mem,
     sync::atomic::{AtomicU64, Ordering},
 };
+use tracing::info_span;
 
 /// A [`MeshletInstanceAabb::visibility_slot`] of an instance no view draws itself
 /// (`INSTANCE_NOT_DRAWN` in `bindings.wesl`).
@@ -1123,6 +1124,7 @@ pub fn extract_meshlet_mesh_entities(
         again.sort_unstable();
         again.dedup();
     }
+    let _rescan_span = full_rescan.then(|| info_span!("read_all_meshlet_instances").entered());
     let read: Vec<_> = if full_rescan {
         all_instances.iter().collect()
     } else {
