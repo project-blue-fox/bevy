@@ -79,7 +79,6 @@ pub(crate) fn write_mesh_vertex_patches(
     mut patches: ResMut<ExtractedMeshVertexPatches>,
     render_queue: Res<RenderQueue>,
 ) {
-    patches.0.clear();
     for (mesh_id, vertices) in patches.0.drain() {
         if let Err(OverwriteError::WrongLength { expected, given }) =
             mesh_allocator.patch_vertices(mesh_id, &vertices, &render_queue)
