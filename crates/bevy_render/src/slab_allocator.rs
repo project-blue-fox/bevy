@@ -2,7 +2,7 @@
 
 use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
-use bevy_log::error;
+use bevy_log::{error, info_span};
 use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
 use core::{
     cmp::Ordering,
@@ -876,7 +876,10 @@ where
             | slab.element_layout.buffer_usages()
             | self.extra_buffer_usages;
 
+        let size = slab.current_slot_capacity as u64 * slab.element_layout.slot_size();
+
         // Create the buffer.
+        let create_span = info_span!("create_slab_buffer", bytes = size).entered();
         let new_buffer = render_device.create_buffer(&BufferDescriptor {
             label: Some(&format!(
                 "general {} slab {} ({}buffer)",
@@ -884,14 +887,17 @@ where
                 slab_id,
                 buffer_usages_to_str(buffer_usages)
             )),
-            size: slab.current_slot_capacity as u64 * slab.element_layout.slot_size(),
+            size,
             usage: buffer_usages,
             mapped_at_creation: false,
         });
+        drop(create_span);
 
         slab.buffer = Some(new_buffer.clone());
 
         let Some(old_buffer) = old_buffer else { return };
+
+        let _copy_span = info_span!("copy_slab_buffer", bytes = size).entered();
 
         // In order to do buffer copies, we need a command encoder.
         let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
@@ -1022,6 +1028,7 @@ where
                 // round up size to a multiple of the slot size to satisfy wgpu
                 // alignment requirements
                 if let Some(size) = BufferSize::new((len as u64).next_multiple_of(slot_size)) {
+                    let _span = info_span!("write_slab_data", bytes = len).entered();
                     // Write the data in.
                     if let Some(mut buffer) = render_queue.write_buffer_with(
                         buffer,
