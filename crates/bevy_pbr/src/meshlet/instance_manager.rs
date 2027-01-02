@@ -1070,13 +1070,14 @@ pub fn extract_meshlet_mesh_entities(
         mut removed_not_decal_receivers,
     ) = system_state.get_mut(&mut main_world).unwrap();
 
-    // Free GPU buffer space for any modified or dropped MeshletMesh assets; the instances are
-    // extracted again then (their BVH roots move).
+    // Free GPU buffer space for any modified or dropped MeshletMesh assets. All instances are
+    // extracted again after a modified one, whose BVH root moves. No instance shows an unused one,
+    // and the roots of the others stay where they are.
     let mut full_rescan = first_run;
     for asset_event in asset_events.read() {
         if let AssetEvent::Unused { id } | AssetEvent::Modified { id } = asset_event {
             meshlet_mesh_manager.remove(id, &mut meshlet_pages);
-            full_rescan = true;
+            full_rescan |= matches!(asset_event, AssetEvent::Modified { .. });
         }
     }
 
@@ -2071,5 +2072,147 @@ mod tests {
         manager.track_materials(&materials);
         assert_eq!(frame(&mut manager), 0);
         assert_eq!(manager.get_material_id(material), id);
+    }
+
+    #[cfg(feature = "meshlet_processor")]
+    mod extraction {
+        use super::*;
+        use crate::meshlet::{pages::tests::terrain, test_device::with_buffers_up_to};
+        use bevy_app::{App, TaskPoolPlugin};
+        use bevy_asset::{AssetApp, AssetPlugin};
+        use bevy_ecs::{change_detection::DetectChangesMut, system::SystemId, world::World};
+        use bevy_transform::components::Transform;
+        use std::sync::LazyLock;
+
+        /// A root block of 512 KiB and several pages.
+        static MESH: LazyLock<MeshletMesh> =
+            LazyLock::new(|| MeshletMesh::from_flat(&terrain(220, 40.0)).unwrap());
+
+        /// A render world with its main world, and the extraction between them.
+        struct Fixture {
+            render: World,
+            extract: SystemId,
+        }
+
+        /// Meshes have `pool` bytes of room.
+        fn fixture(pool: u64) -> Fixture {
+            let mut app = App::new();
+            app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
+                .init_asset::<MeshletMesh>();
+            let (device, queue) = with_buffers_up_to(256 << 20);
+            let mut pages = MeshletPages::new(256 << 20, &device);
+            pages.set_budget(pool);
+            let mut render = World::new();
+            let mut main = MainWorld::default();
+            *main = mem::take(app.world_mut());
+            render.insert_resource(main);
+            render.insert_resource(MeshletMeshManager::new(
+                256 << 20,
+                Default::default(),
+                &device,
+            ));
+            render.insert_resource(pages);
+            render.insert_resource(InstanceManager::new());
+            render.insert_resource(MeshletCapacityReport::default());
+            render.insert_resource(device);
+            render.insert_resource(queue);
+            let extract = render.register_system(extract_meshlet_mesh_entities);
+            Fixture { render, extract }
+        }
+
+        impl Fixture {
+            fn main(&mut self) -> &mut World {
+                self.render.resource_mut::<MainWorld>().into_inner()
+            }
+
+            /// An instance of a mesh of its own, at `x`.
+            fn spawn(&mut self, x: f32) -> (Entity, AssetId<MeshletMesh>) {
+                let main = self.main();
+                let mesh = main.resource_mut::<Assets<MeshletMesh>>().add(MESH.clone());
+                let id = mesh.id();
+                let at = GlobalTransform::from(Transform::from_xyz(x, 0.0, 0.0));
+                let entity = main
+                    .spawn((MeshletMesh3d(mesh), InheritedVisibility::VISIBLE, at))
+                    .id();
+                (entity, id)
+            }
+
+            /// Moves an instance behind the back of change detection: only who reads it without a
+            /// change sees it.
+            fn move_unseen(&mut self, entity: Entity, x: f32) {
+                let mut entity = self.main().entity_mut(entity);
+                let mut at = entity.get_mut::<GlobalTransform>().unwrap();
+                *at.bypass_change_detection() = Transform::from_xyz(x, 0.0, 0.0).into();
+            }
+
+            fn event(&mut self, event: AssetEvent<MeshletMesh>) {
+                self.main().write_message(event);
+            }
+
+            fn frame(&mut self) {
+                self.render.run_system(self.extract).unwrap();
+                self.main().clear_trackers();
+            }
+
+            /// Where the renderer has an instance, or `None` without a slot.
+            fn x(&self, entity: Entity) -> Option<f32> {
+                let manager = self.render.resource::<InstanceManager>();
+                let (slot, _) = manager.slot(entity.into())?;
+                let state = &manager.slot_states[slot as usize];
+                Some(state.caster_box.as_ref().unwrap().min.x)
+            }
+        }
+
+        #[test]
+        fn an_unused_mesh_goes_and_no_other_instance_is_read_again() {
+            let mut f = fixture(64 << 20);
+            let (stays, kept) = f.spawn(0.0);
+            let (goes, unused) = f.spawn(0.0);
+            f.frame();
+            let at = f.x(stays).expect("it is drawn");
+            f.move_unseen(stays, 100.0);
+            f.main().despawn(goes);
+            f.event(AssetEvent::Unused { id: unused });
+            f.frame();
+            assert_eq!(f.x(goes), None);
+            assert_eq!(f.x(stays), Some(at), "nobody read it");
+            let meshes = f.render.resource::<MeshletMeshManager>();
+            assert!(meshes.get(unused).is_none(), "its room is free");
+            assert!(meshes.get(kept).is_some());
+        }
+
+        #[test]
+        fn a_modified_mesh_has_every_instance_read_again() {
+            let mut f = fixture(64 << 20);
+            let (stays, _) = f.spawn(0.0);
+            let (_, modified) = f.spawn(0.0);
+            f.frame();
+            let at = f.x(stays).expect("it is drawn");
+            f.move_unseen(stays, 100.0);
+            f.main()
+                .resource_mut::<Assets<MeshletMesh>>()
+                .insert(modified, MESH.clone())
+                .unwrap();
+            f.event(AssetEvent::Modified { id: modified });
+            f.frame();
+            assert_eq!(f.x(stays), Some(at + 100.0));
+            let meshes = f.render.resource::<MeshletMeshManager>();
+            assert!(meshes.get(modified).is_some(), "uploaded again");
+        }
+
+        #[test]
+        fn an_instance_without_room_gets_its_mesh_after_an_unused_one_went() {
+            // Room for one root block.
+            let mut f = fixture(768 << 10);
+            let (first, unused) = f.spawn(0.0);
+            f.frame();
+            let (waits, _) = f.spawn(0.0);
+            f.frame();
+            assert!(f.x(first).is_some() && f.x(waits).is_none());
+            f.main().despawn(first);
+            f.event(AssetEvent::Unused { id: unused });
+            f.frame();
+            assert!(f.x(waits).is_some());
+        }
     }
 }
