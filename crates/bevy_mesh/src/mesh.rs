@@ -1421,23 +1421,30 @@ impl Mesh {
 
         let vertex_size = self.get_vertex_size() as usize;
         let vertex_count = self.count_vertices();
-        // bundle into interleaved buffers
-        let mut attribute_offset = 0;
-        for attribute_data in mesh_attributes.values() {
-            let attribute_size = attribute_data.attribute.format.size() as usize;
-            let attributes_bytes = attribute_data.values.get_bytes();
-            for (vertex_index, attribute_bytes) in attributes_bytes
-                .chunks_exact(attribute_size)
-                .take(vertex_count)
-                .enumerate()
-            {
-                let offset = vertex_index * vertex_size + attribute_offset;
-                slice
-                    .slice(offset..offset + attribute_size)
-                    .copy_from_slice(attribute_bytes);
+        // Bundle into interleaved buffers, some vertices at a time in a buffer of our own: `slice` may be
+        // memory the CPU does not cache, where many small writes are many times slower than one copy.
+        const VERTICES_PER_COPY: usize = 256;
+        let mut packed = vec![0; VERTICES_PER_COPY.min(vertex_count) * vertex_size];
+        for start in (0..vertex_count).step_by(VERTICES_PER_COPY) {
+            let vertices = VERTICES_PER_COPY.min(vertex_count - start);
+            let packed = &mut packed[..vertices * vertex_size];
+            let mut attribute_offset = 0;
+            for attribute_data in mesh_attributes.values() {
+                let attribute_size = attribute_data.attribute.format.size() as usize;
+                let attributes_bytes = &attribute_data.values.get_bytes()
+                    [start * attribute_size..(start + vertices) * attribute_size];
+                for (vertex, attribute_bytes) in packed
+                    .chunks_exact_mut(vertex_size)
+                    .zip(attributes_bytes.chunks_exact(attribute_size))
+                {
+                    vertex[attribute_offset..attribute_offset + attribute_size]
+                        .copy_from_slice(attribute_bytes);
+                }
+                attribute_offset += attribute_size;
             }
-
-            attribute_offset += attribute_size;
+            slice
+                .slice(start * vertex_size..(start + vertices) * vertex_size)
+                .copy_from_slice(packed);
         }
     }
 
@@ -3290,6 +3297,32 @@ mod tests {
             RenderAssetUsages::default(),
         )
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn packed_vertices_hold_every_attribute_of_every_vertex() {
+        // More than one copy, the last one not full; one attribute is longer than the others.
+        for count in [1, 256, 700] {
+            let position = |i: usize| [i as f32, 0.5, -(i as f32)];
+            let uv = |i: usize| [i as f32 * 2.0, 7.0];
+            let mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            )
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                (0..count).map(position).collect::<Vec<_>>(),
+            )
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_UV_0,
+                (0..count + 3).map(uv).collect::<Vec<_>>(),
+            );
+            let expected: Vec<f32> = (0..count)
+                .flat_map(|i| position(i).into_iter().chain(uv(i)))
+                .collect();
+            let packed = mesh.create_packed_vertex_buffer_data();
+            assert_eq!(packed, bytemuck::cast_slice::<f32, u8>(&expected));
+        }
     }
 
     #[test]
