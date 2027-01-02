@@ -571,7 +571,19 @@ impl MeshAllocator {
         self.copy_element_data(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
             mesh.get_vertex_buffer_size(),
-            |slice| mesh.write_packed_vertex_buffer_data(slice),
+            |slice| {
+                let began = std::time::Instant::now();
+                let old = std::env::var_os("BF_PACK_OLD").is_some();
+                if old {
+                    mesh.write_packed_old(slice);
+                } else {
+                    mesh.write_packed_vertex_buffer_data(slice);
+                }
+                let ms = began.elapsed().as_secs_f64() * 1e3;
+                if mesh.get_vertex_buffer_size() > 1_000_000 {
+                    tracing::info!("BF_PACK old={old} {} bytes {ms:.1} ms", mesh.get_vertex_buffer_size());
+                }
+            },
             render_device,
             render_queue,
         );
